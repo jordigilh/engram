@@ -38,8 +38,8 @@ pub mod transcript_ingest;
 pub mod worker;
 
 pub use audit::{
-    bounded_detail, AuditMetrics, IngestEvent, EVENT_DOCUMENT_REJECTED, EVENT_SOURCE_SKIPPED,
-    MAX_DETAIL_BYTES,
+    bounded_detail, retention_cutoff, AuditMetrics, IngestEvent, EVENT_DOCUMENT_REJECTED,
+    EVENT_SOURCE_SKIPPED, MAX_DETAIL_BYTES,
 };
 pub use boards::{
     board_content, board_slug, plan_board, python_now_local_timestamp, Board, BoardItem,

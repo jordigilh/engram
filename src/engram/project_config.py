@@ -630,7 +630,7 @@ def _include_targets_only_pdf(pattern: str) -> bool:
         return False
     if extension.startswith("{") and extension.endswith("}"):
         extension = extension[1:-1]
-    return all(item.strip().lstrip("*").lstrip(".").lower() == "pdf" for item in extension.split(","))
+    return all(item.strip().lower() == "pdf" for item in extension.split(","))
 
 
 def _load_sources(settings: ProjectSettings) -> tuple[ProjectSource, ...]:

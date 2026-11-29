@@ -552,12 +552,30 @@ same counters are included in the process metrics output at shutdown. This
 keeps the metric visible in a resident process's log stream before exit.
 
 The table is append-only: updates, ordinary deletes, and truncation are refused
-by triggers. Retention is the supported delete path and defaults to 90 days;
-override it per run with `--audit-retention-days`. `migrate()` + the retention
-prune run at startup, and the periodic scan repeats the prune best-effort before
-processing sources. The retention window is a cooperative guard, not an
-authorization boundary: for tamper resistance, deny the runtime DB role
-UPDATE/DELETE/TRUNCATE on this table and keep a separate retention role.
+by triggers. Retention defaults to 90 days and is a database-wide window: use
+the same `--audit-retention-days` value for every runtime that shares the
+ledger, or omit the flag everywhere. A shorter window in one run would
+otherwise prune events still inside another run's window. `migrate()` + the
+retention prune run at startup, and the periodic scan repeats the prune
+best-effort before processing sources.
+
+Two privilege paths are supported:
+
+- **Single role:** grant the runtime role DELETE on `ingest_events`; automatic
+  retention works as described.
+- **Split role (tamper resistance):** deny the runtime role
+  UPDATE/DELETE/TRUNCATE on `ingest_events`. The runtime logs prune failures
+  and keeps ingesting. Run the retention step under a separate role on a
+  schedule:
+
+  ```bash
+  engram-ingest prune-audit \
+    --database-url postgresql://retention@db/hindsight \
+    --older-than-days 90
+  ```
+
+The triggers are a cooperative integrity guard, not an authorization boundary;
+the split-role deployment supplies that boundary.
 
 ```sql
 SELECT occurred_at, project, tag, relative_path, error_class, encode(content_sha256, 'hex')

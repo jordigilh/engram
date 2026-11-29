@@ -565,8 +565,9 @@ pub fn record_ingest_event(
 
 /// Delete audit events older than `before`. This is the supported delete path
 /// (NIST AU-11; ASVS 14.2.7): it enters the trigger's cooperative retention
-/// window in the same transaction. Tamper resistance needs DB role separation
-/// on top of this guard.
+/// window in the same transaction. Split-role deployments call this from the
+/// `prune-audit` subcommand under a role that holds DELETE; the trigger is not
+/// an authorization boundary by itself.
 pub fn prune_ingest_events(client: &mut Client, before: DateTime<Utc>) -> Result<u64, StoreError> {
     let mut transaction = client.transaction()?;
     transaction.batch_execute("SET LOCAL engram_ingest.audit_retention = 'on'")?;

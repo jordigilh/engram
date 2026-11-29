@@ -10,7 +10,7 @@
 //! Run with:
 //! `cargo test --release -p engram-ingest --test packaged_binary_smoke -- --ignored`
 //! and `ENGRAM_INGEST_TEST_DATABASE_URL` pointing at a disposable database
-//! whose name contains `test`.
+//! named exactly `engram_ingest_test` (the harness refuses any other name).
 
 mod support;
 

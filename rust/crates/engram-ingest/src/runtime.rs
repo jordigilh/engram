@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::Utc;
 use postgres::Client;
 
 use crate::audit::AuditMetrics;
@@ -230,7 +230,9 @@ impl Runtime {
         // generous lock budget; the scan connection then gets tight timeouts.
         let mut migration = connect(&self.config.database_url)?;
         migrate(&mut migration)?;
-        self.prune_audit_retention(&mut migration)?;
+        if let Err(error) = self.prune_audit_retention(&mut migration) {
+            eprintln!("engram-ingest: audit retention prune failed: {error}");
+        }
         drop(migration);
         let mut client = self.connect_for_scan()?;
         let outcomes = self.scan_sources(&mut client, shutdown)?;
@@ -259,7 +261,13 @@ impl Runtime {
     }
 
     fn prune_audit_retention(&self, client: &mut Client) -> Result<(), RuntimeError> {
-        let cutoff = Utc::now() - ChronoDuration::days(i64::from(self.config.audit_retention_days));
+        let cutoff = crate::audit::retention_cutoff(Utc::now(), self.config.audit_retention_days)
+            .ok_or_else(|| {
+            RuntimeError::Config(ConfigError::Invalid(format!(
+                "audit retention of {} days is outside the supported date range",
+                self.config.audit_retention_days
+            )))
+        })?;
         prune_ingest_events(client, cutoff)?;
         Ok(())
     }

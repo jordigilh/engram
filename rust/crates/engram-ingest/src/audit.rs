@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 
 use crate::hashing::ContentHash;
 
@@ -117,6 +117,13 @@ pub fn bounded_detail(value: &str) -> String {
     format!("{}…", &value[..end])
 }
 
+/// UTC cutoff for a retention window. `None` means the requested window falls
+/// outside Chrono's representable range; callers must reject it instead of
+/// panicking in the subtraction (issue #263 review).
+pub fn retention_cutoff(now: DateTime<Utc>, days: u32) -> Option<DateTime<Utc>> {
+    now.checked_sub_signed(ChronoDuration::days(i64::from(days)))
+}
+
 /// Per-process counters by `(event_type, error_class)`.
 #[derive(Debug, Default)]
 pub struct AuditMetrics {
@@ -217,6 +224,18 @@ mod tests {
         assert_eq!(value["size_bytes"], 9);
         assert_eq!(value["error_class"], "pdf_parse");
         assert_eq!(value["occurred_at"], "2026-11-28T00:00:00+00:00");
+    }
+
+    #[test]
+    fn retention_cutoff_rejects_out_of_range_windows() {
+        let now = DateTime::parse_from_rfc3339("2026-11-28T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            retention_cutoff(now, 90),
+            Some(now - ChronoDuration::days(90))
+        );
+        assert_eq!(retention_cutoff(now, u32::MAX), None);
     }
 
     #[test]

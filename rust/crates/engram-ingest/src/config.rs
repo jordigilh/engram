@@ -20,6 +20,8 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use chrono::Utc;
+
 use crate::transcript_ingest::TranscriptSource;
 
 pub const DEFAULT_HINDSIGHT_URL: &str = "http://localhost:8888";
@@ -369,6 +371,11 @@ impl RuntimeConfig {
                 "audit retention must be at least 1 day".to_string(),
             ));
         }
+        if crate::audit::retention_cutoff(Utc::now(), days).is_none() {
+            return Err(ConfigError::Invalid(format!(
+                "audit retention of {days} days is outside the supported date range"
+            )));
+        }
         self.audit_retention_days = days;
         Ok(self)
     }
@@ -646,10 +653,7 @@ fn include_targets_only_pdf(pattern: &str) -> bool {
     let mut seen = false;
     for alternative in alternatives {
         seen = true;
-        let candidate = alternative
-            .trim()
-            .trim_start_matches('*')
-            .trim_start_matches('.');
+        let candidate = alternative.trim();
         if !candidate.eq_ignore_ascii_case("pdf") {
             return false;
         }
@@ -1236,7 +1240,7 @@ docs_format = "md"
 
     #[test]
     fn pdf_sources_reject_include_patterns_that_can_match_non_pdf_files() {
-        for pattern in ["**/*", "**/*.md", "docs/**", "*"] {
+        for pattern in ["**/*", "**/*.md", "docs/**", "*", "**/*.*pdf"] {
             let (_dir, path) = write_config(&format!(
                 r#"
 [projects.example]
@@ -1660,7 +1664,8 @@ docs_include = ["**/*.md"]
         assert_eq!(config.audit_retention_days, 30);
         assert!(config.clone().with_scan_interval(Duration::ZERO).is_err());
         assert!(config.clone().with_concurrency(0).is_err());
-        assert!(config.with_audit_retention_days(0).is_err());
+        assert!(config.clone().with_audit_retention_days(0).is_err());
+        assert!(config.with_audit_retention_days(u32::MAX).is_err());
     }
 
     #[test]

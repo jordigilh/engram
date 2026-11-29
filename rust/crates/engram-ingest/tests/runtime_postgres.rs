@@ -1548,3 +1548,79 @@ fn periodic_scan_prunes_expired_audit_events_and_still_scans() {
         .get(0);
     assert_eq!(remaining, 0, "the periodic scan must prune expired events");
 }
+
+#[test]
+fn cli_prune_audit_enforces_the_retention_window() {
+    let Some((database_url, mut client)) = setup() else {
+        return;
+    };
+    let server = TestServer::start(200, Duration::ZERO);
+    let root = temp_dir("prune-audit-docs");
+    let disorder = temp_dir("prune-audit-config");
+    write_doc(&root, "a.md", "# A\n\nalpha content");
+    let config_path = write_config(&root, &disorder, &database_url, server.url());
+    Runtime::new(load_config(&config_path))
+        .expect("runtime")
+        .prepare()
+        .expect("prepare");
+    let source_id: i64 = client
+        .query_one(
+            "SELECT id FROM engram_ingest.sources WHERE project = 'example' AND tag = 'repo'",
+            &[],
+        )
+        .expect("source")
+        .get(0);
+    let old_id = record_ingest_event(
+        &mut client,
+        source_id,
+        &IngestEvent::rejected_pdf(
+            "old.pdf",
+            ContentHash::of(b"old"),
+            3,
+            "pdf_parse",
+            "old failure",
+        ),
+        Utc::now() - LedgerDuration::days(120),
+    )
+    .expect("old event");
+    let recent_id = record_ingest_event(
+        &mut client,
+        source_id,
+        &IngestEvent::rejected_pdf(
+            "recent.pdf",
+            ContentHash::of(b"recent"),
+            6,
+            "pdf_parse",
+            "recent failure",
+        ),
+        Utc::now(),
+    )
+    .expect("recent event");
+
+    let output = std::process::Command::new(binary())
+        .args([
+            "prune-audit",
+            "--database-url",
+            &database_url,
+            "--older-than-days",
+            "90",
+        ])
+        .output()
+        .expect("run prune-audit");
+    assert!(
+        output.status.success(),
+        "prune-audit failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let remaining: Vec<i64> = client
+        .query(
+            "SELECT id FROM engram_ingest.ingest_events ORDER BY id",
+            &[],
+        )
+        .expect("remaining")
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(remaining, vec![recent_id]);
+    assert!(!remaining.contains(&old_id));
+}

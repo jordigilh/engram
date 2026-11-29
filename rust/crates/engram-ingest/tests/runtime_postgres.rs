@@ -12,7 +12,9 @@ use std::time::Duration;
 use engram_ingest::config::RuntimeConfig;
 use engram_ingest::runtime::{Runtime, RuntimeError, SourceOutcome};
 use engram_ingest::worker::Shutdown;
-use engram_ingest::{claim_job, connect, count_drain_jobs, migrate};
+use engram_ingest::{
+    claim_job, connect, count_drain_jobs, migrate, record_ingest_event, ContentHash, IngestEvent,
+};
 use postgres::Client;
 use support::TestServer;
 
@@ -59,10 +61,12 @@ fn temp_dir(label: &str) -> TempDir {
 fn truncate(client: &mut Client) {
     client
         .batch_execute(
-            "TRUNCATE engram_ingest.leases, engram_ingest.jobs,
+            "SET engram_ingest.audit_retention = 'on';
+             TRUNCATE engram_ingest.leases, engram_ingest.jobs,
                       engram_ingest.tombstones, engram_ingest.chunks,
                       engram_ingest.documents, engram_ingest.sources
-             RESTART IDENTITY CASCADE",
+             RESTART IDENTITY CASCADE;
+             RESET engram_ingest.audit_retention",
         )
         .expect("truncate");
 }
@@ -452,6 +456,38 @@ fn corrupt_pdf_skips_the_source_and_leaves_the_manifest_untouched() {
         ),
         "outcomes: {outcomes:?}"
     );
+    let audit_metrics = handle.audit_metrics();
+    assert!(
+        audit_metrics.contains(
+            "engram_ingest_audit_events_total{event_type=\"document_rejected\",error_class=\"pdf_parse\"} 1"
+        ),
+        "{audit_metrics}"
+    );
+    let event = client
+        .query_one(
+            "SELECT e.event_type, e.relative_path, e.content_sha256, e.size_bytes,
+                    e.error_class, s.project, s.tag, s.document_format
+               FROM engram_ingest.ingest_events e
+               JOIN engram_ingest.sources s ON s.id = e.source_id",
+            &[],
+        )
+        .expect("audit event row");
+    assert_eq!(event.get::<_, String>(0), "document_rejected");
+    assert_eq!(event.get::<_, String>(1), "manual/guide.pdf");
+    assert_eq!(
+        event.get::<_, Vec<u8>>(2),
+        ContentHash::of(include_bytes!("../fixtures/pdf/broken.pdf"))
+            .as_bytes()
+            .to_vec()
+    );
+    assert_eq!(
+        event.get::<_, i64>(3),
+        include_bytes!("../fixtures/pdf/broken.pdf").len() as i64
+    );
+    assert_eq!(event.get::<_, String>(4), "pdf_parse");
+    assert_eq!(event.get::<_, String>(5), "example");
+    assert_eq!(event.get::<_, String>(6), "repo");
+    assert_eq!(event.get::<_, String>(7), "pdf");
     handle.drain(Duration::from_secs(30)).expect("drain");
 
     assert_eq!(
@@ -1458,4 +1494,57 @@ fn cli_resident_exits_zero_on_sigterm() {
         .expect("leased count")
         .get(0);
     assert_eq!(leased, 0, "shutdown must drain leases");
+}
+
+#[test]
+fn periodic_scan_prunes_expired_audit_events_and_still_scans() {
+    let Some((database_url, mut client)) = setup() else {
+        return;
+    };
+    let server = TestServer::start(200, Duration::ZERO);
+    let root = temp_dir("audit-retention-docs");
+    let disorder = temp_dir("audit-retention-config");
+    write_doc(&root, "a.md", "# A\n\nalpha content");
+    let config_path = write_config(&root, &disorder, &database_url, server.url());
+    let runtime = Runtime::new(load_config(&config_path)).expect("runtime");
+    let report = runtime.prepare().expect("prepare");
+    assert!(matches!(
+        report.outcomes.as_slice(),
+        [SourceOutcome::Applied { .. }]
+    ));
+
+    let source_id: i64 = client
+        .query_one(
+            "SELECT id FROM engram_ingest.sources WHERE project = 'example' AND tag = 'repo'",
+            &[],
+        )
+        .expect("source")
+        .get(0);
+    let old_id = record_ingest_event(
+        &mut client,
+        source_id,
+        &IngestEvent::rejected_pdf(
+            "old.pdf",
+            ContentHash::of(b"old"),
+            3,
+            "pdf_parse",
+            "old failure",
+        ),
+        Utc::now() - LedgerDuration::days(120),
+    )
+    .expect("old event");
+
+    let outcomes = runtime.scan_once().expect("periodic scan");
+    assert!(matches!(
+        outcomes.as_slice(),
+        [SourceOutcome::Applied { .. }]
+    ));
+    let remaining: i64 = client
+        .query_one(
+            "SELECT count(*) FROM engram_ingest.ingest_events WHERE id = $1",
+            &[&old_id],
+        )
+        .expect("count")
+        .get(0);
+    assert_eq!(remaining, 0, "the periodic scan must prune expired events");
 }

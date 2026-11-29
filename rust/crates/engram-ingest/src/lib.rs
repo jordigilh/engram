@@ -9,6 +9,7 @@
 //! polls a full snapshot, reconciles it into the same ledger, and reuses the
 //! worker supervisor for retain and delete jobs.
 
+pub mod audit;
 pub mod boards;
 pub mod chunking;
 pub mod config;
@@ -36,12 +37,19 @@ pub mod transcript;
 pub mod transcript_ingest;
 pub mod worker;
 
+pub use audit::{
+    bounded_detail, AuditMetrics, IngestEvent, EVENT_DOCUMENT_REJECTED, EVENT_SOURCE_SKIPPED,
+    MAX_DETAIL_BYTES,
+};
 pub use boards::{
     board_content, board_slug, plan_board, python_now_local_timestamp, Board, BoardItem,
     BOARD_STATUS_ORDER,
 };
 pub use chunking::{split_fixed_window, split_markdown_sections};
-pub use config::{DocsSource, DocumentFormat, RuntimeConfig, DEFAULT_SCAN_INTERVAL_SECS};
+pub use config::{
+    DocsSource, DocumentFormat, RuntimeConfig, DEFAULT_AUDIT_RETENTION_DAYS,
+    DEFAULT_SCAN_INTERVAL_SECS,
+};
 pub use discussions::{discussion_header, plan_discussion, Discussion, DiscussionComment};
 pub use document::{
     file_timestamp_from_metadata_with_offset, format_local_timestamp, plan_document, relative_path,
@@ -88,12 +96,12 @@ pub use store::{
     count_stranded_expired_leases, delete_transcript_watermark, delete_transcript_windows,
     fail_job, heartbeat_job, lease_is_active, load_issue_cursor, load_manifest,
     load_source_revision, load_transcript_watermark, load_transcript_watermark_paths,
-    load_transcript_window_owners, mark_transcript_invalidation_done, migrate,
-    recover_expired_leases, recover_expired_leases_for_banks, recover_expired_leases_in_bank,
-    recover_expired_leases_outside_banks, redrive_dead_transcript_jobs,
-    refresh_transcript_watermark, save_issue_cursor, upsert_source, ApplySummary, ClaimedJob,
-    DrainCounts, FailDisposition, IssueCursor, PendingInvalidation, RecoveryReport, StoreError,
-    TranscriptWatermark, TranscriptWatermarkUpdate, RECOVERY_BATCH,
+    load_transcript_window_owners, mark_transcript_invalidation_done, migrate, prune_ingest_events,
+    record_ingest_event, recover_expired_leases, recover_expired_leases_for_banks,
+    recover_expired_leases_in_bank, recover_expired_leases_outside_banks,
+    redrive_dead_transcript_jobs, refresh_transcript_watermark, save_issue_cursor, upsert_source,
+    ApplySummary, ClaimedJob, DrainCounts, FailDisposition, IssueCursor, PendingInvalidation,
+    RecoveryReport, StoreError, TranscriptWatermark, TranscriptWatermarkUpdate, RECOVERY_BATCH,
 };
 pub use synthesis::{
     analyze, split_sentences, synthesize_document, Analysis, Stats, Synthesis, SynthesisError,

@@ -10,6 +10,7 @@ use chrono::{DateTime, Duration, Utc};
 use postgres::{Client, NoTls};
 use serde_json::Value;
 
+use crate::audit::IngestEvent;
 use crate::hashing::{ContentHash, HashError};
 use crate::jobs::RETRY_BASE_MS;
 use crate::ledger::{
@@ -529,6 +530,52 @@ pub fn upsert_source(client: &mut Client, source: &SourceRecord) -> Result<i64, 
     let id = row.get(0);
     transaction.commit()?;
     Ok(id)
+}
+
+/// Append one ingest audit event (issue #263 / C5). The table trigger refuses
+/// updates and ordinary deletes; retention goes through [`prune_ingest_events`].
+pub fn record_ingest_event(
+    client: &mut Client,
+    source_id: i64,
+    event: &IngestEvent,
+    occurred_at: DateTime<Utc>,
+) -> Result<i64, StoreError> {
+    let content_sha256 = event.content_sha256.map(|hash| hash.as_bytes().to_vec());
+    let event_type = event.event_type;
+    let error_class = event.error_class;
+    let row = client.query_one(
+        "INSERT INTO engram_ingest.ingest_events
+             (source_id, event_type, relative_path, content_sha256, size_bytes,
+              error_class, detail, occurred_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         RETURNING id",
+        &[
+            &source_id,
+            &event_type,
+            &event.relative_path,
+            &content_sha256,
+            &event.size_bytes,
+            &error_class,
+            &event.detail,
+            &occurred_at,
+        ],
+    )?;
+    Ok(row.get(0))
+}
+
+/// Delete audit events older than `before`. This is the supported delete path
+/// (NIST AU-11; ASVS 14.2.7): it enters the trigger's cooperative retention
+/// window in the same transaction. Tamper resistance needs DB role separation
+/// on top of this guard.
+pub fn prune_ingest_events(client: &mut Client, before: DateTime<Utc>) -> Result<u64, StoreError> {
+    let mut transaction = client.transaction()?;
+    transaction.batch_execute("SET LOCAL engram_ingest.audit_retention = 'on'")?;
+    let deleted = transaction.execute(
+        "DELETE FROM engram_ingest.ingest_events WHERE occurred_at < $1",
+        &[&before],
+    )?;
+    transaction.commit()?;
+    Ok(deleted)
 }
 
 pub fn load_source_revision(client: &mut Client, source_id: i64) -> Result<i64, StoreError> {
@@ -1954,6 +2001,7 @@ mod tests {
             "issue_cursors",
             "transcript_watermarks",
             "transcript_windows",
+            "ingest_events",
         ] {
             assert!(
                 MIGRATIONS
@@ -1971,7 +2019,7 @@ mod tests {
             .all(|pair| pair[0].version < pair[1].version));
         assert_eq!(
             MIGRATIONS.last().map(|migration| migration.version),
-            Some(7)
+            Some(9)
         );
     }
 

@@ -58,6 +58,17 @@ pub enum PdfError {
     Panic,
 }
 
+impl PdfError {
+    /// Stable audit taxonomy for rejection records (issue #263 / C5). Keep
+    /// these values lowercase and unchanged so external queries stay useful.
+    pub const fn class(&self) -> &'static str {
+        match self {
+            Self::Extract(_) => "pdf_parse",
+            Self::Panic => "pdf_panic",
+        }
+    }
+}
+
 /// Extract and render one PDF from bytes already read by the scanner.
 ///
 /// `None` means the document has no non-whitespace text (Python's
@@ -1074,6 +1085,8 @@ mod tests {
     fn malformed_pdf_is_an_error_not_a_panic() {
         let error = render_pdf(b"not a pdf").expect_err("invalid");
         assert!(matches!(error, PdfError::Extract(_)));
+        assert_eq!(error.class(), "pdf_parse");
+        assert_eq!(PdfError::Panic.class(), "pdf_panic");
         assert!(render_pdf(b"").is_err());
     }
 

@@ -26,6 +26,7 @@ use std::os::unix::ffi::OsStrExt;
 
 use globset::{GlobBuilder, GlobMatcher};
 
+use crate::audit::IngestEvent;
 use crate::config::{DocsSource, DocumentFormat};
 #[cfg(not(unix))]
 use crate::document::file_timestamp;
@@ -40,6 +41,16 @@ compile_error!(
     "engram-ingest filesystem ingestion requires a Unix target (Linux/macOS); \
      non-Unix handle-based traversal is not implemented"
 );
+
+/// Audit identity for a rejected PDF. Boxed inside [`ScanError::Extract`] so
+/// every `Result<_, ScanError>` stays cheap to move.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanAudit {
+    pub relative_path: String,
+    pub content_sha256: ContentHash,
+    pub size_bytes: u64,
+    pub error_class: &'static str,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ScanError {
@@ -76,15 +87,46 @@ pub enum ScanError {
     #[error("cannot extract PDF document {path}: {source}")]
     Extract {
         path: PathBuf,
+        /// Boxed so the error enum stays small enough for `Result` returns.
+        audit: Box<ScanAudit>,
         #[source]
         source: crate::pdf::PdfError,
     },
     #[error("PDF document {path} is {size} bytes, above the {limit}-byte ingest limit")]
     TooLarge {
         path: PathBuf,
+        relative_path: String,
         size: u64,
         limit: u64,
     },
+}
+
+impl ScanError {
+    /// Persistent audit record for a rejected document. Walk/read/plan errors
+    /// are not input-validation rejections and stay log-only.
+    pub fn audit_event(&self) -> Option<IngestEvent> {
+        match self {
+            Self::Extract { audit, source, .. } => Some(IngestEvent::rejected_pdf(
+                &audit.relative_path,
+                audit.content_sha256,
+                i64::try_from(audit.size_bytes).unwrap_or(i64::MAX),
+                audit.error_class,
+                &source.to_string(),
+            )),
+            Self::TooLarge {
+                relative_path,
+                size,
+                limit,
+                ..
+            } => Some(IngestEvent::rejected_pdf_unread(
+                relative_path,
+                i64::try_from(*size).unwrap_or(i64::MAX),
+                "pdf_too_large",
+                &format!("PDF is {size} bytes, above the {limit}-byte ingest limit"),
+            )),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -285,6 +327,7 @@ impl UnixWalker<'_> {
             {
                 return Err(ScanError::TooLarge {
                     path: self.root.join(&child),
+                    relative_path: child,
                     size: metadata.len(),
                     limit: crate::pdf::MAX_INPUT_BYTES,
                 });
@@ -324,6 +367,12 @@ fn plan_scanned_file(
         DocumentFormat::Pdf => crate::pdf::render_pdf(bytes)
             .map_err(|source| ScanError::Extract {
                 path: path.to_path_buf(),
+                audit: Box::new(ScanAudit {
+                    relative_path: relative.to_string(),
+                    content_sha256: ContentHash::of(bytes),
+                    size_bytes: bytes.len() as u64,
+                    error_class: source.class(),
+                }),
                 source,
             })?
             .unwrap_or_default(),
@@ -928,6 +977,14 @@ mod tests {
         ))
         .expect_err("size limit");
         assert!(matches!(error, ScanError::TooLarge { .. }), "{error}");
+        let event = error.audit_event().expect("size cap is audited");
+        assert_eq!(event.relative_path.as_deref(), Some("huge.pdf"));
+        assert_eq!(event.error_class, "pdf_too_large");
+        assert_eq!(event.content_sha256, None);
+        assert_eq!(
+            event.size_bytes,
+            Some((crate::pdf::MAX_INPUT_BYTES + 1) as i64)
+        );
     }
 
     #[test]
@@ -946,6 +1003,20 @@ mod tests {
         ))
         .expect_err("malformed PDF must fail the snapshot");
         assert!(matches!(error, ScanError::Extract { .. }), "{error}");
+        let event = error.audit_event().expect("extract is audited");
+        assert_eq!(event.event_type, crate::audit::EVENT_DOCUMENT_REJECTED);
+        assert_eq!(event.relative_path.as_deref(), Some("broken.pdf"));
+        assert_eq!(event.error_class, "pdf_parse");
+        assert_eq!(
+            event.content_sha256,
+            Some(ContentHash::of(include_bytes!(
+                "../fixtures/pdf/broken.pdf"
+            )))
+        );
+        assert_eq!(
+            event.size_bytes,
+            Some(include_bytes!("../fixtures/pdf/broken.pdf").len() as i64)
+        );
     }
 
     #[test]

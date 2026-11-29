@@ -7,16 +7,17 @@
 
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{Duration as ChronoDuration, Utc};
 use postgres::Client;
 
+use crate::audit::AuditMetrics;
 use crate::config::{ConfigError, DocsSource, RuntimeConfig};
 use crate::reconcile::{reconcile, Reconciliation};
 use crate::scan::{scan_source_with_shutdown, ScanError};
 use crate::sink::{HindsightSink, SinkError};
 use crate::store::{
-    apply_reconciliation, connect, count_drain_jobs, load_manifest, migrate, upsert_source,
-    ApplySummary, DrainCounts, RecoveryReport, StoreError,
+    apply_reconciliation, connect, count_drain_jobs, load_manifest, migrate, prune_ingest_events,
+    record_ingest_event, upsert_source, ApplySummary, DrainCounts, RecoveryReport, StoreError,
 };
 use crate::transcript::{discover_transcripts, TranscriptError};
 use crate::transcript_ingest::{
@@ -194,16 +195,26 @@ pub struct PrepareReport {
 pub struct Runtime {
     config: RuntimeConfig,
     sink: HindsightSink,
+    audit: AuditMetrics,
 }
 
 impl Runtime {
     pub fn new(config: RuntimeConfig) -> Result<Self, RuntimeError> {
         let sink = HindsightSink::new(&config.hindsight_url)?;
-        Ok(Self { config, sink })
+        Ok(Self {
+            config,
+            sink,
+            audit: AuditMetrics::default(),
+        })
     }
 
     pub fn config(&self) -> &RuntimeConfig {
         &self.config
+    }
+
+    /// Prometheus counters for rejected inputs recorded by this process.
+    pub fn audit_metrics(&self) -> String {
+        self.audit.prometheus()
     }
 
     /// Fail-loud ledger guard plus the startup scan/apply pass.
@@ -219,6 +230,7 @@ impl Runtime {
         // generous lock budget; the scan connection then gets tight timeouts.
         let mut migration = connect(&self.config.database_url)?;
         migrate(&mut migration)?;
+        self.prune_audit_retention(&mut migration)?;
         drop(migration);
         let mut client = self.connect_for_scan()?;
         let outcomes = self.scan_sources(&mut client, shutdown)?;
@@ -236,7 +248,20 @@ impl Runtime {
         shutdown: Option<&Shutdown>,
     ) -> Result<Vec<SourceOutcome>, RuntimeError> {
         let mut client = self.connect_for_scan()?;
+        // AU-11: retention is evaluated on every periodic pass, not only at
+        // startup, so a long-running resident process cannot accumulate audit
+        // rows past its defined window. Pruning is best-effort: an audit-table
+        // lock or statement timeout must not stop the ingestion scan.
+        if let Err(error) = self.prune_audit_retention(&mut client) {
+            eprintln!("engram-ingest: audit retention prune failed: {error}");
+        }
         self.scan_sources(&mut client, shutdown)
+    }
+
+    fn prune_audit_retention(&self, client: &mut Client) -> Result<(), RuntimeError> {
+        let cutoff = Utc::now() - ChronoDuration::days(i64::from(self.config.audit_retention_days));
+        prune_ingest_events(client, cutoff)?;
+        Ok(())
     }
 
     /// Prepare and start serving the configured banks.
@@ -480,6 +505,7 @@ impl Runtime {
                 | ScanError::PathCollision(_)),
             ) => return Err(RuntimeError::Scan(error)),
             Err(error) => {
+                self.persist_rejection(client, source_id, source, &root, &error)?;
                 return Ok(Some(SourceOutcome::Skipped {
                     project: source.project.clone(),
                     tag: source.tag.clone(),
@@ -487,7 +513,7 @@ impl Runtime {
                     reason: format!(
                         "scan aborted to protect the manifest from a partial snapshot: {error}"
                     ),
-                }))
+                }));
             }
         };
         let active_documents = manifest
@@ -524,6 +550,37 @@ impl Runtime {
             })),
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// Persist and log one rejected-document audit record. The write happens
+    /// before the skip is reported, so the operator never sees a silent
+    /// rejection: if the ledger cannot record the event the scan surfaces the
+    /// store error instead of downgrading it to a skip (AU-12, ASVS 16.3.4).
+    fn persist_rejection(
+        &self,
+        client: &mut Client,
+        source_id: i64,
+        source: &DocsSource,
+        root: &str,
+        error: &ScanError,
+    ) -> Result<(), RuntimeError> {
+        let Some(event) = error.audit_event() else {
+            return Ok(());
+        };
+        let occurred_at = Utc::now();
+        record_ingest_event(client, source_id, &event, occurred_at)?;
+        self.audit.record(event.event_type, event.error_class);
+        eprintln!(
+            "{}",
+            event.log_json(&source.project, &source.tag, root, occurred_at)
+        );
+        if let Some(line) = self
+            .audit
+            .prometheus_counter_line(event.event_type, event.error_class)
+        {
+            eprint!("{line}");
+        }
+        Ok(())
     }
 }
 
@@ -570,7 +627,17 @@ impl RuntimeHandle {
     }
 
     pub fn metrics(&self) -> String {
-        self.worker.prometheus()
+        let worker = self.worker.prometheus();
+        let audit = self.runtime.audit_metrics();
+        if worker.is_empty() {
+            audit
+        } else {
+            format!("{worker}{audit}")
+        }
+    }
+
+    pub fn audit_metrics(&self) -> String {
+        self.runtime.audit_metrics()
     }
 
     pub fn startup_recovery(&self) -> RecoveryReport {
@@ -675,10 +742,15 @@ impl RuntimeHandle {
 
     fn finish_inner(self, failure: Option<RuntimeError>) -> Result<(), RuntimeError> {
         let metrics = self.worker.prometheus();
+        let audit = self.runtime.audit_metrics();
+        let audit_empty = self.runtime.audit.is_empty();
         self.worker.shutdown();
         let joined = self.worker.join_timeout(WORKER_JOIN_TIMEOUT);
         if !metrics.is_empty() {
             eprintln!("{metrics}");
+        }
+        if !audit_empty {
+            eprintln!("{audit}");
         }
         match (failure, joined) {
             (Some(error), _) => Err(error),

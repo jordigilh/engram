@@ -1,0 +1,41 @@
+# Rust supply-chain policy (issue #263 / E1; NIST RA-5, SR-3, SR-4;
+# OWASP ASVS 15.1.1, 15.1.2, 15.2.1, 15.2.4).
+#
+# `cargo deny check` is the CI gate. Vulnerabilities and unknown sources are
+# denied. Two unmaintained advisories are explicitly accepted below because
+# neither crate has a safe upgrade in the current dependency tree; they stay
+# visible in `cargo audit` and are re-checked on every Dependabot update.
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4 is unmaintained upstream; it is pre-existing and pinned by the workspace. Re-evaluate when a maintained 0.4.x or a migration path lands." },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser 0.25 is unmaintained; it is a transitive dependency of pdf-extract 0.12 and has no safe upgrade in that tree. Re-evaluate on the next pdf-extract release (skrifa migration)." },
+]
+
+[licenses]
+version = 2
+# Permissive licenses compatible with this Apache-2.0 workspace. Every listed
+# identifier is required by at least one current dependency; additions should
+# be reviewed with the same care as a dependency change.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

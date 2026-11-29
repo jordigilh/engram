@@ -51,6 +51,9 @@ struct RunArgs {
     /// Allow an empty existing root to delete every active document.
     #[arg(long)]
     allow_empty_root: bool,
+    /// Days to retain append-only ingest audit events (default 90).
+    #[arg(long)]
+    audit_retention_days: Option<u32>,
 }
 
 fn main() -> ExitCode {
@@ -76,6 +79,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             if args.allow_empty_root {
                 config = config.with_allow_empty_root(true);
+            }
+            if let Some(days) = args.audit_retention_days {
+                config = config.with_audit_retention_days(days)?;
             }
 
             let runtime = Runtime::new(config)?;

@@ -1624,3 +1624,26 @@ fn cli_prune_audit_enforces_the_retention_window() {
     assert_eq!(remaining, vec![recent_id]);
     assert!(!remaining.contains(&old_id));
 }
+
+#[test]
+fn cli_prune_audit_rejects_a_zero_window() {
+    let Some((database_url, _client)) = setup() else {
+        return;
+    };
+    let output = std::process::Command::new(binary())
+        .args([
+            "prune-audit",
+            "--database-url",
+            &database_url,
+            "--older-than-days",
+            "0",
+        ])
+        .output()
+        .expect("run prune-audit");
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("at least 1"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

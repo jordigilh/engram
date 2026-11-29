@@ -12,6 +12,10 @@ module = "http"
 reason = "HTTP transport adapter; behavior is exercised by sink/worker integration tests."
 
 [[exceptions]]
+module = "main"
+reason = "CLI entrypoint adapter; argument handling and run/prune-audit behavior are covered by CLI integration tests, not unit tests."
+
+[[exceptions]]
 module = "runtime"
 reason = "Process orchestration and I/O; covered by the real-Postgres runtime integration tier."
 

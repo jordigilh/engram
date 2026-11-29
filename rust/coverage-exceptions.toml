@@ -22,7 +22,3 @@ reason = "Hindsight HTTP adapter; covered by sink and worker integration tests."
 [[exceptions]]
 module = "shadow"
 reason = "Developer-only shadow harness; not a production business path."
-
-[[exceptions]]
-module = "store"
-reason = "Postgres adapter; covered by the real-Postgres ledger/runtime integration tier."

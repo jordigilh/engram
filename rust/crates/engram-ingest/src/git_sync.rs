@@ -1348,7 +1348,8 @@ mod tests {
     #[test]
     fn process_runner_cancels_an_in_flight_pull() {
         let base = temp_dir("cancel");
-        let program = script(&base, "sleep 5");
+        let pid_path = base.join("pid");
+        let program = script(&base, &format!("echo $$ > {}; sleep 5", pid_path.display()));
         let runner = ProcessGitRunner::with_program(program);
         let shutdown = Shutdown::default();
         let cancel = shutdown.clone();
@@ -1363,6 +1364,16 @@ mod tests {
             .to_string();
         assert!(error.contains("cancelled"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(50));
+        let pid: i32 = std::fs::read_to_string(&pid_path)
+            .expect("pid file")
+            .trim()
+            .parse()
+            .expect("pid");
+        assert!(
+            unsafe { libc::kill(pid, 0) } != 0,
+            "cancel must kill the process group, pid {pid} survived"
+        );
         let _ = std::fs::remove_dir_all(base);
     }
 

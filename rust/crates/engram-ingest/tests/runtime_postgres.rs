@@ -1551,6 +1551,22 @@ fn periodic_scan_prunes_expired_audit_events_and_still_scans() {
     assert_eq!(remaining, 0, "the periodic scan must prune expired events");
 }
 
+struct AlwaysFailRunner {
+    calls: AtomicU64,
+}
+
+impl GitRunner for AlwaysFailRunner {
+    fn pull(
+        &self,
+        _root: &Path,
+        _timeout: Duration,
+        _shutdown: Option<&Shutdown>,
+    ) -> Result<(), GitPullError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(GitPullError::Failed("simulated safe failure".to_string()))
+    }
+}
+
 #[test]
 fn a_failed_git_pull_does_not_block_startup_ingestion() {
     let Some((database_url, mut client)) = setup() else {
@@ -1563,15 +1579,22 @@ fn a_failed_git_pull_does_not_block_startup_ingestion() {
     std::fs::create_dir_all(root.join(".git")).expect("fake git dir");
     let config_path = write_config(&root, &disorder, &database_url, server.url());
     let mut config = load_config(&config_path);
-    config.git_sync = vec![GitSyncGroup {
+    let group = GitSyncGroup {
         project: "example".to_string(),
         interval: Duration::from_secs(3600),
         roots: vec![root.path().to_path_buf()],
-    }];
+    };
+    config.git_sync = vec![group.clone()];
     config.git_sync_enabled = true;
 
-    let runtime = Runtime::new(config).expect("runtime");
+    let runner = Arc::new(AlwaysFailRunner {
+        calls: AtomicU64::new(0),
+    });
+    let runtime = Runtime::new(config)
+        .expect("runtime")
+        .with_git_sync(Arc::new(GitSync::with_runner(vec![group], runner.clone())));
     let report = runtime.prepare().expect("prepare");
+    assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
     assert!(matches!(
         report.outcomes.as_slice(),
         [SourceOutcome::Applied { .. }]

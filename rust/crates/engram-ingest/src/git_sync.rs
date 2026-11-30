@@ -221,10 +221,13 @@ impl GitRunner for ProcessGitRunner {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_ASKPASS", "/bin/false")
             .env("GIT_EDITOR", "true");
-        // A service must never inherit a caller's alternate repository. The
-        // checkout under `root` is the only intended target.
-        for (key, value) in &self.env {
-            command.env(key, value);
+        // A service must never inherit a caller's alternate repository or
+        // command-scope config. The checkout under `root` is the only intended
+        // target; explicit test/deployment overrides are applied afterwards.
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("GIT_CONFIG_") {
+                command.env_remove(key);
+            }
         }
         for key in [
             "GIT_DIR",
@@ -235,6 +238,9 @@ impl GitRunner for ProcessGitRunner {
             "GIT_COMMON_DIR",
         ] {
             command.env_remove(key);
+        }
+        for (key, value) in &self.env {
+            command.env(key, value);
         }
         #[cfg(unix)]
         {

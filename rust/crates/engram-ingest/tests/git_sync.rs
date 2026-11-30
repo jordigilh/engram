@@ -49,6 +49,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_COUNT", "0")
         .env("GIT_AUTHOR_NAME", "Engram Test")
         .env("GIT_AUTHOR_EMAIL", "engram@example.invalid")
         .env("GIT_COMMITTER_NAME", "Engram Test")
@@ -98,6 +99,7 @@ fn pulls_new_commits_and_deletions_and_rejects_non_fast_forward() {
     let runner = ProcessGitRunner::new()
         .with_env("GIT_CONFIG_NOSYSTEM", "1")
         .with_env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .with_env("GIT_CONFIG_COUNT", "0")
         .with_env("HOME", base.as_os_str());
     let sync = GitSync::with_runner(
         vec![GitSyncGroup {

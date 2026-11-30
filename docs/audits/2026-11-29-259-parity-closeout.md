@@ -18,12 +18,11 @@ ID appears below without its text being recalled from that record.
 
 **Parity is complete for the native docs/issues/transcripts/PDF ingestion
 features; the removal gate is not closed.** Four of the eleven unchecked #259
-items now have an explicit
-disposition (G1–G4). Three are accepted behavior decisions with pinned
-evidence; the git-sync drop was rejected. The remaining seven are open and
-blocked on the project cutover, soak, or #212/#213/#215 and the Hindsight proxy
-cutover. No production behavior was dropped silently, and every blocked gate
-names its blocker.
+items now have an explicit disposition (G1–G4). Three are accepted behavior
+decisions with pinned evidence; the git-sync drop was rejected and replaced by
+a Rust owner (#272). The remaining seven are open and blocked on the project
+cutover, soak, or #212/#213/#215 and the Hindsight proxy cutover. No production
+behavior was dropped silently, and every blocked gate names its blocker.
 
 The recommended next slice is the remaining deployment cutover (G5), not more
 ingestion code.
@@ -34,7 +33,7 @@ ingestion code.
 |---|---|---|---|---|
 | G1 | Heading-less docs/PDF `chunk{i}` key | **Accept renumbering.** Keep the Python-compatible positional keys; do not introduce a content-addressed rekey now. The same positional rule covers `part{n}` for the empty-key first section and `-part{n}` inside a hashed heading section. | `split_markdown_sections` returns `""`, then `chunk1…` when a document has no heading (`chunking.rs`); frozen goldens `plain_long` pin the same keys; `tests/parity.rs::headingless_chunk_ids_renumber_but_heading_ids_stay_stable` pins heading-less churn and heading-key stability outside the first section; `tests/parity.rs::heading_part_suffixes_are_positional_inside_an_oversized_section` pins the hashed-heading part case; `tests/parity.rs::empty_key_part_suffixes_are_positional` pins the leading-heading empty-key `part{n}` case; `tests/parity.rs::oversized_preamble_part_suffixes_are_positional` pins the oversized-preamble case; `tests/parity.rs::first_heading_key_changes_when_preamble_is_removed` pins the first-heading transition. Vanished ids are tombstoned through apply (`ledger_postgres::one_root_convergence_and_lease_exclusivity` asserts the `chunk_removed` tombstone row). | Decided |
 | G2 | Filesystem watcher hints | **Accept latency divergence.** Periodic hash reconciliation is the source of truth; no event-driven watcher is required for parity. | `runtime.rs` scans, then sleeps for `scan_interval`; default 300 s, valid range 1–86400 s (`config.rs`). The interval is the delay between scans, not a maximum freshness bound: a change can wait the interval plus the next scan's duration and retain time. Reconciliation compares SHA-256 and active chunk sets and converges on the final file state. A write racing a scan can produce a transient partial snapshot that the next pass repairs; a create/delete entirely between passes is the accepted latency loss. Operators can lower the interval to 1 s at higher CPU cost. | Decided |
-| G3 | git-sync Rust owner or drop | **Drop rejected; no owner yet.** git-sync is still active for an onboarded project and has no replacement; removing the Python flow without an owner would silently stop repository freshness. Native-ingestion maintainers must name a Rust owner or a deployment-level pull scheduler. | `src/engram/flows/configured.py` runs `git pull --ff-only --quiet` on a timer; the reviewed deployment enables `git-sync` for a configured project and its flow service starts the app explicitly. The native runtime has no git owner. | Blocked |
+| G3 | git-sync Rust owner or drop | **Drop rejected; Rust owner implemented in #272.** The native runtime pulls configured checkouts with `--git-sync`, so removing the Python flow no longer silently stops repository freshness. | `rust/crates/engram-ingest/src/git_sync.rs` runs `git pull --ff-only --quiet` with a 120 s process-group timeout, deduped roots, `.git` file/directory support, redacted bounded stderr, per-root failure isolation, and `engram_ingest_git_sync_*` metrics. `RuntimeConfig` merges `git_sync`/`git_sync_seconds` from defaults+project, collects docs/code-only roots, and stays fail-closed until `--git-sync` sets `git_sync_enabled`. The runner emits structured UTC JSON with duration and redacted detail plus `engram_ingest_git_sync_*` counters/freshness metrics. A per-root generation/in-flight guard (including canonicalized overlapping ancestor/descendant/symlink git roots and a dirty state after timeout/shutdown kills) makes a same-process scan that overlaps a pull return `Deferred` instead of reconciling transient deletions; a dirty root retries after 60 s and the deferral is bounded to 15 min. Cross-process safety is the documented single-writer rule. Freshness metrics advance only after a complete successful pass, and a one-shot failed pull does not fail the run. Tests: `tests/git_sync.rs::pulls_new_commits_and_deletions_and_rejects_non_fast_forward`, `runtime_postgres::a_failed_git_pull_does_not_block_startup_ingestion`, `runtime_postgres::a_scan_overlapping_a_pull_defers_without_tombstoning`, `git_sync::tests::*`, config `git_sync_*` tests. | Decided |
 | G4 | Structural pattern search | **Accept drop with usage evidence.** The legacy AST-shape tool is not mounted by the Rust gateway; its Python registration remains until #232/G9 removes `src/engram/search/*`. Literal/regex and semantic/graph search remain. | Gateway log snapshot filtered to `ts <= 2026-11-30T03:32:27` (132,957 valid records, 8 malformed; 2026-08-30 to 2026-11-30): 1,440 calls across `cocoindex_pattern_search` and every `*_code_pattern_search`, last on 2026-11-02T23:07:44, zero after; 532 `zvec_grep_rg`; 29,682 `search_for_pattern` (Serena plus the new zvec alias); 22,296 `zvec_grep_search`. See the reproducible filter below. | Decided |
 | G5 | No enabled Python flow/search service | **Open, deployment item.** Ingestion is not cut over for every project; the reviewed deployment still enables Python flow services. | Deployment inventory on 2026-11-29 found five enabled `cocoindex.*` flow services and no enabled `cocoindex` search service. Rust `engram-ingest` serves the cut-over sources only. | Open |
 | G6 | Rollback documented and tested, or window closed | **Documented; window stays open.** The Python artifacts remain the rollback until G5 completes and the soak passes. | `docs/COCOINDEX_DEPRECATION.md` still defines the Python flow as the rollback; the docs shadow oracle runs the real `engram-flows-configured --apps docs` path against a capture sink and matched 2,709 retains with zero unexpected divergences at `2fe0bce` (`docs/findings/214-docs-shadow-gate.md`). A live switch-back rehearsal is not performed in this record. | Open |
@@ -129,7 +128,7 @@ PY
 | Area | NIST SP 800-53 Rev.5 | OWASP ASVS 5.0 | Evidence | Status |
 |---|---|---|---|---|
 | Stable identity / integrity of retained content | SI-7 | 14.2.4, 11.4.1, 11.4.3 | Base IDs and heading SHA-1 keys are identifiers, not the integrity mechanism; SHA-256 reconciliation, ledger revision/fingerprint fencing and tombstoning are the integrity controls. Heading-less renumbering is explicit in G1. | Satisfied with accepted G1 exception |
-| Configuration baseline / change control / least functionality | CM-2, CM-3, CM-6, CM-7 | 15.2.3 | Scan interval documented and bounded; removal decisions recorded; Python services stay enabled until the cutover gate passes; structural search retired from the native catalog | Partially satisfied (G3/G5 open) |
+| Configuration baseline / change control / least functionality | CM-2, CM-3, CM-6, CM-7 | 15.2.3 | Scan interval documented and bounded; removal decisions recorded; git-sync has an explicit `--git-sync` activation selector; Python services stay enabled until the cutover gate passes; structural search retired from the native catalog | Partially satisfied (G5 open) |
 | Input validation / bounded resource use | SI-10, SC-5 | 2.1.1, 2.2.1, 5.1.1, 5.2.1, 5.2.2, 5.2.3, 5.3.2 | Existing docs/PDF config, size, type and path guards; no new input surface in this decision record | Satisfied |
 | Auditability / retention of state | AU-2, AU-3, AU-11, AU-12, SI-12 | 14.2.7, 16.2.1, 16.3.3, 16.3.4 | Existing ingestion audit events and retention; accepted behavior and open gates are recorded here rather than only in PR discussion | Satisfied for the decision record |
 | Availability / recovery | SC-5, SI-12 | 13.1.3, 15.1.3, 15.2.2 | Periodic scan continues after a failed pass; rollback artifacts remain installed; no window closed before the soak | Partially satisfied (G6 open) |
@@ -193,8 +192,10 @@ parity pins passed after.
 3. **Structural search gap (G4):** AST-by-example search is no longer
    available. Accepted; literal/regex and semantic/graph search cover the
    measured replacement usage.
-4. **git-sync (G3):** open. A Rust owner or a documented deployment-level pull
-   scheduler is required before the Python flow is removed.
+4. **git-sync (G3):** Rust owner implemented in #272. Activation requires
+   `--git-sync` (all configured groups) or `--git-sync-project` (per project).
+   Remove the Python `git-sync` app from a service **before** enabling the
+   native flag on the same roots, to avoid double pulls.
 5. **Uncut projects (G5/G6):** open. Python flow services remain the production
    ingress and the rollback until every project is cut over and soaked.
 6. **Python removal and state archive (G7–G11):** open and blocked by the

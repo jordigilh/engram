@@ -7,9 +7,11 @@ use chrono::{Duration as LedgerDuration, Utc};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use engram_ingest::config::RuntimeConfig;
+use engram_ingest::git_sync::{GitPullError, GitRunner, GitSync, GitSyncGroup};
 use engram_ingest::runtime::{Runtime, RuntimeError, SourceOutcome};
 use engram_ingest::worker::Shutdown;
 use engram_ingest::{
@@ -1547,6 +1549,149 @@ fn periodic_scan_prunes_expired_audit_events_and_still_scans() {
         .expect("count")
         .get(0);
     assert_eq!(remaining, 0, "the periodic scan must prune expired events");
+}
+
+#[test]
+fn a_failed_git_pull_does_not_block_startup_ingestion() {
+    let Some((database_url, mut client)) = setup() else {
+        return;
+    };
+    let server = TestServer::start(200, Duration::ZERO);
+    let root = temp_dir("git-sync-failure-docs");
+    let disorder = temp_dir("git-sync-failure-config");
+    write_doc(&root, "a.md", "# A\n\nalpha content");
+    std::fs::create_dir_all(root.join(".git")).expect("fake git dir");
+    let config_path = write_config(&root, &disorder, &database_url, server.url());
+    let mut config = load_config(&config_path);
+    config.git_sync = vec![GitSyncGroup {
+        project: "example".to_string(),
+        interval: Duration::from_secs(3600),
+        roots: vec![root.path().to_path_buf()],
+    }];
+    config.git_sync_enabled = true;
+
+    let runtime = Runtime::new(config).expect("runtime");
+    let report = runtime.prepare().expect("prepare");
+    assert!(matches!(
+        report.outcomes.as_slice(),
+        [SourceOutcome::Applied { .. }]
+    ));
+    let jobs: i64 = client
+        .query_one(
+            "SELECT count(*) FROM engram_ingest.jobs WHERE source_id = (
+                SELECT id FROM engram_ingest.sources WHERE project = 'example' AND tag = 'repo'
+             )",
+            &[],
+        )
+        .expect("jobs")
+        .get(0);
+    assert!(
+        jobs > 0,
+        "the failed pull must not suppress the startup scan"
+    );
+}
+
+struct MutatingRunner {
+    calls: AtomicU64,
+    doc: PathBuf,
+}
+
+impl GitRunner for MutatingRunner {
+    fn pull(
+        &self,
+        _root: &Path,
+        _timeout: Duration,
+        _shutdown: Option<&Shutdown>,
+    ) -> Result<(), GitPullError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            std::fs::remove_file(&self.doc).expect("transient delete");
+            Err(GitPullError::TimedOut("simulated timeout".to_string()))
+        } else {
+            std::fs::write(&self.doc, "# A\n\nalpha content").expect("restore");
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn a_scan_overlapping_a_pull_defers_without_tombstoning() {
+    let Some((database_url, mut client)) = setup() else {
+        return;
+    };
+    let server = TestServer::start(200, Duration::ZERO);
+    let root = temp_dir("git-sync-race-docs");
+    let disorder = temp_dir("git-sync-race-config");
+    write_doc(&root, "a.md", "# A\n\nalpha content");
+    std::fs::create_dir_all(root.join(".git")).expect("fake git dir");
+    let config_path = write_config(&root, &disorder, &database_url, server.url());
+    let mut config = load_config(&config_path);
+    let group = GitSyncGroup {
+        project: "example".to_string(),
+        interval: Duration::from_secs(3600),
+        roots: vec![root.path().to_path_buf()],
+    };
+    config.git_sync = vec![group.clone()];
+    config.git_sync_enabled = true;
+
+    let sync = Arc::new(GitSync::with_runner(
+        vec![group],
+        Arc::new(MutatingRunner {
+            calls: AtomicU64::new(0),
+            doc: root.join("a.md"),
+        }),
+    ));
+    let runtime = Runtime::new(config)
+        .expect("runtime")
+        .with_git_sync(Arc::clone(&sync));
+
+    let outcomes = runtime.scan_once().expect("seed scan");
+    assert!(matches!(
+        outcomes.as_slice(),
+        [SourceOutcome::Applied { .. }]
+    ));
+    let active_documents: i64 = client
+        .query_one(
+            "SELECT count(*) FROM engram_ingest.documents WHERE state = 'active'",
+            &[],
+        )
+        .expect("active documents")
+        .get(0);
+    assert_eq!(active_documents, 1, "the seed scan must retain a.md");
+
+    let outcomes = sync.sync_group(0, None);
+    assert!(
+        outcomes[0].error.is_some(),
+        "first pull simulates a timeout"
+    );
+    let outcomes = runtime.scan_once().expect("scan");
+    assert!(matches!(
+        outcomes.as_slice(),
+        [SourceOutcome::Deferred { .. }]
+    ));
+    let tombstones: i64 = client
+        .query_one("SELECT count(*) FROM engram_ingest.tombstones", &[])
+        .expect("tombstones")
+        .get(0);
+    assert_eq!(tombstones, 0, "a racing pull must not tombstone documents");
+    let still_active: i64 = client
+        .query_one(
+            "SELECT count(*) FROM engram_ingest.documents WHERE state = 'active'",
+            &[],
+        )
+        .expect("active documents")
+        .get(0);
+    assert_eq!(
+        still_active, 1,
+        "the deferred scan must not delete the document"
+    );
+
+    let outcomes = sync.sync_group(0, None);
+    assert!(outcomes[0].error.is_none(), "second pull restores the file");
+    let outcomes = runtime.scan_once().expect("recovery scan");
+    assert!(matches!(
+        outcomes.as_slice(),
+        [SourceOutcome::Applied { .. }]
+    ));
 }
 
 #[test]

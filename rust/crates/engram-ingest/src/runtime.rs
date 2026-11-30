@@ -5,6 +5,7 @@
 //! shared Hindsight sink. `RuntimeHandle::run` owns the bounded periodic scan
 //! and converts SIGINT/SIGTERM cancellation into a worker drain and join.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -12,6 +13,7 @@ use postgres::Client;
 
 use crate::audit::AuditMetrics;
 use crate::config::{ConfigError, DocsSource, RuntimeConfig};
+use crate::git_sync::{GitSync, GitSyncHandle, GitSyncOutcome};
 use crate::reconcile::{reconcile, Reconciliation};
 use crate::scan::{scan_source_with_shutdown, ScanError};
 use crate::sink::{HindsightSink, SinkError};
@@ -114,6 +116,16 @@ pub enum SourceOutcome {
 }
 
 impl SourceOutcome {
+    /// One-shot mode treats a git-overlap deferral as a non-fatal, retryable
+    /// condition; keep the check in one place instead of matching display text
+    /// at the CLI.
+    pub fn is_git_sync_deferral(&self) -> bool {
+        matches!(
+            self,
+            Self::Deferred { reason, .. } if reason.starts_with("git sync changed")
+        )
+    }
+
     pub fn label(&self) -> String {
         match self {
             Self::Applied {
@@ -197,6 +209,7 @@ pub struct Runtime {
     config: RuntimeConfig,
     sink: HindsightSink,
     audit: AuditMetrics,
+    git_sync: Arc<GitSync>,
 }
 
 impl Runtime {
@@ -216,15 +229,28 @@ impl Runtime {
             ))));
         }
         let sink = HindsightSink::new(&config.hindsight_url)?;
+        let git_sync = Arc::new(GitSync::new(if config.git_sync_enabled {
+            config.git_sync.clone()
+        } else {
+            Vec::new()
+        }));
         Ok(Self {
             config,
             sink,
             audit: AuditMetrics::default(),
+            git_sync,
         })
     }
 
     pub fn config(&self) -> &RuntimeConfig {
         &self.config
+    }
+
+    /// Replace the configured git-sync owner. Used by embedders and the
+    /// runtime harness to inject a deterministic runner.
+    pub fn with_git_sync(mut self, git_sync: Arc<GitSync>) -> Self {
+        self.git_sync = git_sync;
+        self
     }
 
     /// Prometheus counters for rejected inputs recorded by this process.
@@ -241,6 +267,10 @@ impl Runtime {
         &self,
         shutdown: Option<&Shutdown>,
     ) -> Result<PrepareReport, RuntimeError> {
+        // Refresh checkouts before the startup scan, matching Python's
+        // backfill/live startup pass. This runs before the ledger connection so
+        // repository freshness does not depend on Postgres availability.
+        log_git_outcomes(&self.git_sync.sync_all(shutdown));
         // Migrations get their own connection with the ledger guard's own
         // generous lock budget; the scan connection then gets tight timeouts.
         let mut migration = connect(&self.config.database_url)?;
@@ -372,6 +402,7 @@ impl Runtime {
         source: &TranscriptSource,
     ) -> Result<Option<SourceOutcome>, RuntimeError> {
         let root = source.root.to_string_lossy().to_string();
+        let git_state = self.git_sync.scan_state(&source.root);
         let discovery = match discover_transcripts(&source.root, &source.workspace_prefixes) {
             Ok(discovery) => discovery,
             Err(TranscriptError::MissingRoot(_)) => {
@@ -398,6 +429,16 @@ impl Runtime {
                 }));
             }
         };
+        if git_state.overlaps(&self.git_sync.scan_state(&source.root)) {
+            return Ok(Some(SourceOutcome::Deferred {
+                project: source.project.clone(),
+                tag: source.tag.clone(),
+                root,
+                reason: "git sync changed the worktree during transcript discovery; \
+                         retrying next scan"
+                    .to_string(),
+            }));
+        }
         // An existing root whose complete discovery matches no files while the
         // manifest still has active documents is the transcript shape of an
         // unmounted docs root (usually a workspace_prefixes typo). Guard it
@@ -513,6 +554,10 @@ impl Runtime {
         // commits during the walk, apply sees the advanced revision and defers
         // this plan instead of deleting a file the other runtime added.
         let manifest = load_manifest(client, source_id)?;
+        // A concurrent git pull rewrites the worktree file-by-file. If it
+        // overlaps this walk, a file can be transiently absent and look
+        // deleted; never reconcile that snapshot into a Hindsight DELETE.
+        let git_state = self.git_sync.scan_state(&source.root);
         let (files, report) = match scan_source_with_shutdown(source, shutdown) {
             Ok(result) => result,
             Err(ScanError::Cancelled) => return Ok(None),
@@ -542,6 +587,15 @@ impl Runtime {
                 }));
             }
         };
+        if git_state.overlaps(&self.git_sync.scan_state(&source.root)) {
+            return Ok(Some(SourceOutcome::Deferred {
+                project: source.project.clone(),
+                tag: source.tag.clone(),
+                root,
+                reason: "git sync changed the worktree during the scan; retrying next scan"
+                    .to_string(),
+            }));
+        }
         let active_documents = manifest
             .documents
             .values()
@@ -655,11 +709,8 @@ impl RuntimeHandle {
     pub fn metrics(&self) -> String {
         let worker = self.worker.prometheus();
         let audit = self.runtime.audit_metrics();
-        if worker.is_empty() {
-            audit
-        } else {
-            format!("{worker}{audit}")
-        }
+        let git_sync = self.runtime.git_sync.metrics();
+        format!("{worker}{audit}{git_sync}")
     }
 
     pub fn audit_metrics(&self) -> String {
@@ -672,6 +723,11 @@ impl RuntimeHandle {
 
     /// Resident mode: scan on every interval until shutdown, then drain.
     pub fn run(self) -> Result<(), RuntimeError> {
+        // Resident mode owns the git-sync scheduler. `--once` uses the forced
+        // startup pass and never starts background pulls during drain.
+        let git_sync = (!self.runtime.git_sync.is_empty()).then(|| {
+            GitSyncHandle::spawn(Arc::clone(&self.runtime.git_sync), self.shutdown.clone())
+        });
         let mut failure = None;
         loop {
             if !self.shutdown.sleep(self.runtime.config.scan_interval) {
@@ -687,6 +743,9 @@ impl RuntimeHandle {
                 }
                 Err(error) => eprintln!("engram-ingest: periodic scan failed: {error}"),
             }
+        }
+        if let Some(git_sync) = git_sync {
+            git_sync.stop();
         }
         self.finish()?;
         match failure {
@@ -770,6 +829,8 @@ impl RuntimeHandle {
         let metrics = self.worker.prometheus();
         let audit = self.runtime.audit_metrics();
         let audit_empty = self.runtime.audit.is_empty();
+        let git_sync = self.runtime.git_sync.metrics();
+        self.shutdown.cancel();
         self.worker.shutdown();
         let joined = self.worker.join_timeout(WORKER_JOIN_TIMEOUT);
         if !metrics.is_empty() {
@@ -777,6 +838,9 @@ impl RuntimeHandle {
         }
         if !audit_empty {
             eprintln!("{audit}");
+        }
+        if !git_sync.is_empty() {
+            eprintln!("{git_sync}");
         }
         match (failure, joined) {
             (Some(error), _) => Err(error),
@@ -788,6 +852,12 @@ impl RuntimeHandle {
 fn log_outcomes(outcomes: &[SourceOutcome]) {
     for outcome in outcomes {
         eprintln!("engram-ingest: {}", outcome.label());
+    }
+}
+
+fn log_git_outcomes(outcomes: &[GitSyncOutcome]) {
+    for outcome in outcomes {
+        eprintln!("{}", outcome.log_json());
     }
 }
 
@@ -808,6 +878,8 @@ mod tests {
                 audit_retention_days: days,
                 sources: Vec::new(),
                 transcripts: Vec::new(),
+                git_sync: Vec::new(),
+                git_sync_enabled: false,
             };
             assert!(
                 matches!(
@@ -817,6 +889,29 @@ mod tests {
                 "days={days} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn runtime_does_not_activate_configured_git_groups_without_the_selector() {
+        let config = RuntimeConfig {
+            config_path: std::path::PathBuf::from("/tmp/projects.toml"),
+            hindsight_url: "http://localhost:8888".to_string(),
+            database_url: "postgresql://localhost/hindsight".to_string(),
+            scan_interval: Duration::from_secs(1),
+            concurrency: 1,
+            allow_empty_root: false,
+            audit_retention_days: 90,
+            sources: Vec::new(),
+            transcripts: Vec::new(),
+            git_sync: vec![crate::git_sync::GitSyncGroup {
+                project: "example".to_string(),
+                interval: Duration::from_secs(60),
+                roots: vec![std::path::PathBuf::from("/tmp/repo")],
+            }],
+            git_sync_enabled: false,
+        };
+        let runtime = Runtime::new(config).expect("runtime");
+        assert!(runtime.git_sync.is_empty());
     }
 
     #[test]

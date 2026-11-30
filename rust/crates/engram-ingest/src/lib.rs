@@ -15,6 +15,7 @@ pub mod chunking;
 pub mod config;
 pub mod discussions;
 pub mod document;
+pub mod git_sync;
 pub mod hashing;
 pub mod http;
 pub mod ids;
@@ -54,6 +55,10 @@ pub use discussions::{discussion_header, plan_discussion, Discussion, Discussion
 pub use document::{
     file_timestamp_from_metadata_with_offset, format_local_timestamp, plan_document, relative_path,
     RetainCall,
+};
+pub use git_sync::{
+    pullable_roots, GitRunner, GitSync, GitSyncGroup, GitSyncHandle, GitSyncOutcome,
+    ProcessGitRunner, DEFAULT_GIT_SYNC_SECONDS, GIT_PULL_TIMEOUT,
 };
 pub use hashing::{sha256_hex, ContentHash, HashError};
 pub use http::{HttpResponse, HttpTransport, ReqwestTransport};

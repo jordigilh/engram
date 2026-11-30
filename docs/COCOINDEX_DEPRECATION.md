@@ -192,9 +192,14 @@ Sink: Hindsight retain API.
 ### Git sync
 
 - `_git_pull_one` runs `git pull --ff-only --quiet` (120s timeout) on every
-  deduplicated source root that has a `.git` directory, every
+  deduplicated source root that has a `.git` entry (file or directory), every
   `git_sync_seconds`. `--mode backfill` performs one pass.
-- Retiring the Python service without a Rust owner silently stops repo sync.
+- The native owner is `engram-ingest --git-sync` (#272). It parses the same
+  `git_sync`/`git_sync_seconds` settings, runs one pass before the startup scan,
+  schedules per-project background passes, and defers a scan that overlaps a
+  pull instead of reconciling transient worktree churn. During cutover, remove
+  `git-sync` from the Python service before enabling the native flag on the same
+  roots.
 
 ### Hindsight boundary
 
@@ -257,8 +262,10 @@ backout before dropping anything.
 - Structural pattern search is the accepted drop (#259 / G4), and the legacy
   `engram_code_pattern_search` registration is removed with
   `src/engram/search/*` in #232.
-- Git sync has a Rust owner or a documented deployment-level pull scheduler.
-  The accepted-drop option is rejected (#259 / G3).
+- Git sync has a Rust owner: `engram-ingest --git-sync` (#272). The
+  accepted-drop option is rejected (#259 / G3); remove the Python app only
+  after the project moves to native ingestion (G5) and the roots are not pulled
+  by both processes.
 - Rollback to the last Python artifact is documented and tested, or the window
   is explicitly closed.
 

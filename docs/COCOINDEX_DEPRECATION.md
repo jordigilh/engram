@@ -277,13 +277,16 @@ backout before dropping anything.
   `tests/parity.rs::headingless_chunk_ids_renumber_but_heading_ids_stay_stable`;
   positional part suffixes are pinned by
   `tests/parity.rs::heading_part_suffixes_are_positional_inside_an_oversized_section`,
-  `tests/parity.rs::empty_key_part_suffixes_are_positional`, and
-  `tests/parity.rs::oversized_preamble_part_suffixes_are_positional`.
-- Filesystem changes present during a scan appear up to one scan interval late.
-  Accepted (#259 / G2): the native runtime has no event watcher; periodic
-  SHA-256 reconciliation is the source of truth and repairs a read that raced a
-  write on the next pass. A create/delete wholly between passes is not
-  observed. Default 300 s, supported minimum 1 s.
+  `tests/parity.rs::empty_key_part_suffixes_are_positional`,
+  `tests/parity.rs::oversized_preamble_part_suffixes_are_positional`, and
+  `tests/parity.rs::first_heading_key_changes_when_preamble_is_removed`. The
+  first heading's key also depends on preamble presence.
+- Filesystem changes can wait the configured scan delay plus the next scan and
+  retain time; `scan_interval` is the sleep between scans, not a maximum
+  freshness bound. Accepted (#259 / G2): the native runtime has no event
+  watcher; periodic SHA-256 reconciliation is the source of truth and repairs a
+  read that raced a write on the next pass. A create/delete wholly between
+  passes is not observed. Default 300 s, supported minimum 1 s.
 - git-sync has no native owner. The drop is **rejected** (#259 / G3): an
   onboarded project still relies on the Python timer, so the flow cannot be
   removed until a Rust owner or a documented deployment-level pull scheduler

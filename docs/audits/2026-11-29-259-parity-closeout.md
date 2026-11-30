@@ -32,8 +32,8 @@ ingestion code.
 
 | ID | #259 item | Decision | Evidence | Status |
 |---|---|---|---|---|
-| G1 | Heading-less docs/PDF `chunk{i}` key | **Accept renumbering.** Keep the Python-compatible positional keys; do not introduce a content-addressed rekey now. The same positional rule covers `part{n}` for the empty-key first section and `-part{n}` inside a hashed heading section. | `split_markdown_sections` returns `""`, then `chunk1…` when a document has no heading (`chunking.rs`); frozen goldens `plain_long` pin the same keys; `tests/parity.rs::headingless_chunk_ids_renumber_but_heading_ids_stay_stable` pins heading-less churn and heading-key stability; `tests/parity.rs::heading_part_suffixes_are_positional_inside_an_oversized_section` pins the hashed-heading part case; `tests/parity.rs::empty_key_part_suffixes_are_positional` pins the leading-heading empty-key `part{n}` case; `tests/parity.rs::oversized_preamble_part_suffixes_are_positional` pins the oversized-preamble case. Vanished ids are tombstoned through apply (`ledger_postgres::one_root_convergence_and_lease_exclusivity` asserts the `chunk_removed` tombstone row). | Decided |
-| G2 | Filesystem watcher hints | **Accept latency divergence.** Periodic hash reconciliation is the source of truth; no event-driven watcher is required for parity. | `runtime.rs` scans on the configured interval; default 300 s, valid range 1–86400 s (`config.rs`); reconciliation compares SHA-256 and active chunk sets and converges on the final file state. A write racing a scan can produce a transient partial snapshot that the next pass repairs; a create/delete entirely between passes is the accepted latency loss. Operators can lower the interval to 1 s at higher CPU cost. | Decided |
+| G1 | Heading-less docs/PDF `chunk{i}` key | **Accept renumbering.** Keep the Python-compatible positional keys; do not introduce a content-addressed rekey now. The same positional rule covers `part{n}` for the empty-key first section and `-part{n}` inside a hashed heading section. | `split_markdown_sections` returns `""`, then `chunk1…` when a document has no heading (`chunking.rs`); frozen goldens `plain_long` pin the same keys; `tests/parity.rs::headingless_chunk_ids_renumber_but_heading_ids_stay_stable` pins heading-less churn and heading-key stability outside the first section; `tests/parity.rs::heading_part_suffixes_are_positional_inside_an_oversized_section` pins the hashed-heading part case; `tests/parity.rs::empty_key_part_suffixes_are_positional` pins the leading-heading empty-key `part{n}` case; `tests/parity.rs::oversized_preamble_part_suffixes_are_positional` pins the oversized-preamble case; `tests/parity.rs::first_heading_key_changes_when_preamble_is_removed` pins the first-heading transition. Vanished ids are tombstoned through apply (`ledger_postgres::one_root_convergence_and_lease_exclusivity` asserts the `chunk_removed` tombstone row). | Decided |
+| G2 | Filesystem watcher hints | **Accept latency divergence.** Periodic hash reconciliation is the source of truth; no event-driven watcher is required for parity. | `runtime.rs` scans, then sleeps for `scan_interval`; default 300 s, valid range 1–86400 s (`config.rs`). The interval is the delay between scans, not a maximum freshness bound: a change can wait the interval plus the next scan's duration and retain time. Reconciliation compares SHA-256 and active chunk sets and converges on the final file state. A write racing a scan can produce a transient partial snapshot that the next pass repairs; a create/delete entirely between passes is the accepted latency loss. Operators can lower the interval to 1 s at higher CPU cost. | Decided |
 | G3 | git-sync Rust owner or drop | **Drop rejected; no owner yet.** git-sync is still active for an onboarded project and has no replacement; removing the Python flow without an owner would silently stop repository freshness. Native-ingestion maintainers must name a Rust owner or a deployment-level pull scheduler. | `src/engram/flows/configured.py` runs `git pull --ff-only --quiet` on a timer; the reviewed deployment enables `git-sync` for a configured project and its flow service starts the app explicitly. The native runtime has no git owner. | Blocked |
 | G4 | Structural pattern search | **Accept drop with usage evidence.** The legacy AST-shape tool is not mounted by the Rust gateway; its Python registration remains until #232/G9 removes `src/engram/search/*`. Literal/regex and semantic/graph search remain. | Gateway log snapshot filtered to `ts <= 2026-11-30T03:32:27` (132,957 valid records, 8 malformed; 2026-08-30 to 2026-11-30): 1,440 calls across `cocoindex_pattern_search` and every `*_code_pattern_search`, last on 2026-11-02T23:07:44, zero after; 532 `zvec_grep_rg`; 29,682 `search_for_pattern` (Serena plus the new zvec alias); 22,296 `zvec_grep_search`. See the reproducible filter below. | Decided |
 | G5 | No enabled Python flow/search service | **Open, deployment item.** Ingestion is not cut over for every project; the reviewed deployment still enables Python flow services. | Deployment inventory on 2026-11-29 found five enabled `cocoindex.*` flow services and no enabled `cocoindex` search service. Rust `engram-ingest` serves the cut-over sources only. | Open |
@@ -59,12 +59,16 @@ operationally expensive.
 The same positional rule applies to oversized sections: the empty-key first
 section (a leading heading with no preamble, or an oversized non-empty
 preamble) uses bare `part{n}`, and a hashed heading section uses
-`{key}-part{n}`. The heading-derived prefix is stable, but the ordinal suffix
-follows position and an edit inside that section can change it. This is part of the same accepted
-positional-ID class, not an additional exception. Renumbering is bounded and
-lossless: reconciliation re-emits every chunk of the changed document
-(file-scoped), Hindsight skips unchanged same-id content, and the IDs that no
-longer exist are tombstoned
+`{key}-part{n}`. The heading-derived prefix is stable from the second heading
+onward, but the ordinal suffix follows position and an edit inside that section
+can change it. The first heading is the documented exception: it carries the
+bare `""` key when there is no non-empty preamble, so removing the preamble
+changes it from `stable_section_key(...)` to `""` (and an oversized first
+section from `{key}-part{n}` to `part{n}`) even though the heading text is
+unchanged. This is part of the same accepted positional-ID class, not an
+additional exception. Renumbering is bounded and lossless: reconciliation
+re-emits every chunk of the changed document (file-scoped), Hindsight skips
+unchanged same-id content, and the IDs that no longer exist are tombstoned
 (`ledger_postgres::one_root_convergence_and_lease_exclusivity`).
 Per-chunk retain skipping remains deferred.
 
@@ -74,10 +78,11 @@ current file on every pass. A read racing an in-place write can capture a
 transient partial file; the next hash-diff pass repairs it, which is why the
 crate contract treats unchanged files as the only no-op. A file created and
 deleted entirely between two passes is never observed; that is the accepted
-latency loss. For changes present during a scan, the accepted bound is the
-configured scan interval. The default is 300 s; the supported minimum is 1 s
-for deployments that need near-real-time freshness. This is an
-availability/latency trade, not a data-integrity trade.
+latency loss. `scan_interval` is the sleep between scans, not a maximum
+freshness bound: a change present during one scan can wait the interval plus
+the next scan's duration, and retain completion adds more. The default is
+300 s; the supported minimum is 1 s for deployments that need near-real-time
+freshness. This is an availability/latency trade, not a data-integrity trade.
 
 **G4 — structural pattern search.** The legacy tool matched tree-sitter AST
 shape, not text or regex. Usage was concentrated in the retired code backends
@@ -141,7 +146,7 @@ does not lower any gate.
 | Tier | Evidence |
 |---|---|
 | Unit (Rust `engram-ingest`) | Existing chunking/ID behavior and docs/PDF/transcript policy tests; no library code changed in this slice |
-| Integration | New `tests/parity.rs` pins for heading-less renumbering, hashed-heading part suffixes, leading-heading empty-key parts, and oversized-preamble parts; frozen docs shadow gate (2,709 retains, 12 expected deletes derived from the oracle snapshot delta and all emitted by the native ledger, zero unexpected divergences, measured on CocoIndex 1.0.26 against a 1.2.0 pin as the report states); issue/discussion/board and transcript parity suites |
+| Integration | New `tests/parity.rs` pins for heading-less renumbering, hashed-heading part suffixes, leading-heading empty-key parts, oversized-preamble parts, and the first-heading preamble transition; frozen docs shadow gate (2,709 retains, 12 expected deletes derived from the oracle snapshot delta and all emitted by the native ledger, zero unexpected divergences, measured on CocoIndex 1.0.26 against a 1.2.0 pin as the report states); issue/discussion/board and transcript parity suites |
 | Deployment smoke | Packaged-binary PDF smoke and the existing supply-chain job; live cutover checks remain in G5/G6 |
 
 Coverage gates are unchanged: 90% aggregate, 90% business-logic unit gate, and
@@ -167,6 +172,7 @@ cargo test -p engram-ingest --test parity headingless_chunk_ids_renumber_but_hea
 cargo test -p engram-ingest --test parity heading_part_suffixes_are_positional_inside_an_oversized_section --locked
 cargo test -p engram-ingest --test parity empty_key_part_suffixes_are_positional --locked
 cargo test -p engram-ingest --test parity oversized_preamble_part_suffixes_are_positional --locked
+cargo test -p engram-ingest --test parity first_heading_key_changes_when_preamble_is_removed --locked
 ```
 
 All nine existing chunking tests passed before the new pins were added; the
@@ -177,9 +183,11 @@ parity pins passed after.
 1. **Positional chunk churn (G1):** an edit can replace every `chunk{i}` id in
    a heading-less document, move an oversized section's bare `part{n}` suffix,
    or move a hashed section's `-part{n}` suffix while its heading key stays
-   stable. Accepted; a content-addressed rekey needs a separate bank reindex
+   stable. Removing the preamble also changes the first heading's key and part
+   prefix. Accepted; a content-addressed rekey needs a separate bank reindex
    and is not part of parity.
-2. **Watcher latency (G2):** changes appear up to one scan interval late; a
+2. **Watcher latency (G2):** a change can wait the scan interval plus the next
+   scan and retain time; the interval is not a maximum freshness bound. A
    create/delete wholly between passes is not observed. Accepted; operators can
    lower the interval to 1 s.
 3. **Structural search gap (G4):** AST-by-example search is no longer

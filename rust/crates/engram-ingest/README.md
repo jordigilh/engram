@@ -44,8 +44,10 @@ discussions/project boards).
   scan; event debounce/hints are not required for parity and remain a possible
   future enhancement. Accepted divergence (#259 / G2): correctness comes from
   hashing the current file and converging on the next pass; a create/delete
-  wholly between passes is the accepted latency loss. The freshness bound is
-  the configured scan interval (default 300 s, minimum 1 s).
+  wholly between passes is the accepted latency loss. `scan_interval` is the
+  sleep between scans, not a maximum freshness bound: a change may wait the
+  interval plus the next scan's duration and retain time (default 300 s,
+  minimum 1 s).
 - OCR for scanned PDFs (the Python path has none today) and pdfplumber's full
   layout algorithm for multi-column/table PDFs. Text-only extraction and the
   fixture-pinned page contract are in this slice.
@@ -106,13 +108,16 @@ transcripts, service switch, and Python/CocoIndex removal (#232).
   while tombstoning vanished ids; Hindsight skips unchanged same-id content and
   per-chunk retain skipping is deferred. An
   oversized section follows the same positional rule for bare `part{n}` (empty
-  key) and `{key}-part{n}` (hashed heading); only the heading-derived prefix is
-  stable. A content-addressed rekey needs a separate bank reindex; the behavior
-  is pinned by
+  key) and `{key}-part{n}` (hashed heading); the heading-derived prefix is
+  stable from the second heading onward. The first heading carries `""` when
+  there is no non-empty preamble, so removing the preamble changes its key and
+  its part prefix. A content-addressed rekey needs a separate bank reindex; the
+  behavior is pinned by
   `tests/parity.rs::headingless_chunk_ids_renumber_but_heading_ids_stay_stable`,
   `tests/parity.rs::heading_part_suffixes_are_positional_inside_an_oversized_section`,
-  `tests/parity.rs::empty_key_part_suffixes_are_positional`, and
-  `tests/parity.rs::oversized_preamble_part_suffixes_are_positional`.
+  `tests/parity.rs::empty_key_part_suffixes_are_positional`,
+  `tests/parity.rs::oversized_preamble_part_suffixes_are_positional`, and
+  `tests/parity.rs::first_heading_key_changes_when_preamble_is_removed`.
 - **`source=cocoindex` metadata is preserved** by contract
   (`docs/COCOINDEX_DEPRECATION.md`, "Docs") until a bank reindex changes the
   value.

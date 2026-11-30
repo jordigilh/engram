@@ -635,11 +635,11 @@ fn validate_project_name(project: &str) -> Result<(), ConfigError> {
 
 /// C8 / SI-10 / ASVS 2.1.1: a PDF source must restrict every include pattern
 /// to PDF extensions. The check is deliberately syntactic and conservative:
-/// take the final dot-segment (`pdf`, `{pdf,PDF}`, `{*.pdf,*.PDF}`) and accept
-/// it only when every alternative is `pdf` case-insensitively. An operator who
-/// needs character classes or alternation outside the extension must spell the
-/// patterns so the extension stays inspectable; a false rejection is safer than
-/// handing Markdown or binary files to the PDF parser.
+/// take the final dot-segment (`pdf` or `{pdf,PDF}`) and accept it only when
+/// every alternative is `pdf` case-insensitively. An operator who needs
+/// wildcards, character classes, or alternation outside the extension must
+/// spell the patterns so the extension stays inspectable; a false rejection is
+/// safer than handing Markdown or binary files to the PDF parser.
 fn include_targets_only_pdf(pattern: &str) -> bool {
     let trimmed = pattern.trim().trim_end_matches('/');
     let Some((_, extension)) = trimmed.rsplit_once('.') else {

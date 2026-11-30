@@ -72,9 +72,9 @@ Coverage (real Postgres DSN, 2026-11-27):
 Every module owning #258 business logic is above 90% lines. Shared business
 support was raised in this branch: `ledger.rs` 100%, `synthesis.rs` 95.25%,
 `hashing.rs` 95.65%, `jobs.rs` 93.30% (all-targets). Remaining all-targets
-modules below 90% are adapters or developer tooling: `http` 78.48%, `sink`
-85.24%, `runtime` 86.65%, `shadow` 88.95% (developer shadow harness), `store`
-89.78%; their behavior is covered by the HTTP/Postgres/runtime integration
+modules below 90% are adapters or developer tooling; the reviewed list lives in
+`rust/coverage-exceptions.toml` (currently `http`, `main`, `runtime`, `shadow`,
+`sink`). Their behavior is covered by the HTTP/Postgres/runtime integration
 tiers, not claimed as unit coverage. The per-module CI gate enforces 90% for
 every business module and uses this adapter list as reviewed exceptions (E2,
 closed by #263).

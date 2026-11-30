@@ -4,7 +4,8 @@
 use std::collections::BTreeMap;
 
 use engram_ingest::{
-    analyze, document_base_id, plan_document, split_markdown_sections, synthesize_document,
+    analyze, document_base_id, plan_document, split_markdown_sections, stable_section_key,
+    synthesize_document,
 };
 use serde::Deserialize;
 
@@ -169,6 +170,150 @@ fn document_plans_match_python() {
             assert_eq!(actual.timestamp, expected.timestamp, "case {}", case.name);
         }
     }
+}
+
+fn chunk_key_containing<'a>(chunks: &'a [(String, String)], marker: &str) -> &'a str {
+    &chunks
+        .iter()
+        .rev()
+        .find(|(_, text)| text.contains(marker))
+        .unwrap_or_else(|| panic!("no chunk contains {marker}"))
+        .0
+}
+
+fn ordinal_after(key: &str, prefix: &str) -> usize {
+    key.strip_prefix(prefix)
+        .and_then(|suffix| suffix.parse().ok())
+        .unwrap_or_else(|| panic!("{key:?} does not start with {prefix:?} followed by a number"))
+}
+
+/// #259 / G1: heading-less documents keep the Python positional keys, so an
+/// edit renumbers them. The accepted exception is explicit and pinned here:
+/// the base id stays stable, while the same logical line can move from one
+/// `chunk{i}` to another. An edit outside a heading section leaves that
+/// section's heading-derived key stable.
+#[test]
+fn headingless_chunk_ids_renumber_but_heading_ids_stay_stable() {
+    let body: String = (0..240)
+        .map(|index| format!("MARKER-{index:03} line content for positional chunking\n"))
+        .collect();
+    let shift = "inserted preface line\n".repeat(60);
+    assert!(shift.len() > 800, "the edit must cross a chunk boundary");
+
+    let before = split_markdown_sections(&body, 800, 200);
+    let after = split_markdown_sections(&format!("{shift}\n{body}"), 800, 200);
+    assert!(before.len() > 3 && after.len() > before.len());
+    let before_key = chunk_key_containing(&before, "MARKER-120");
+    let after_key = chunk_key_containing(&after, "MARKER-120");
+    assert_ne!(
+        before_key, after_key,
+        "heading-less positional keys are expected to renumber after an edit"
+    );
+    assert!(
+        ordinal_after(after_key, "chunk") > ordinal_after(before_key, "chunk"),
+        "the same line must move to a later positional chunk: {before_key} -> {after_key}"
+    );
+
+    let heading_before =
+        split_markdown_sections(&format!("Preamble.\n\n## Stable\n\n{body}"), 800, 200);
+    let heading_after =
+        split_markdown_sections(&format!("{shift}\n\n## Stable\n\n{body}"), 800, 200);
+    assert_eq!(
+        chunk_key_containing(&heading_before, "MARKER-120"),
+        chunk_key_containing(&heading_after, "MARKER-120"),
+        "an edit outside the section must not change the heading-derived key"
+    );
+}
+
+/// #259 / G1: `-part{n}` is positional even under a stable heading key, so an
+/// edit inside an oversized section can move the same logical line to another
+/// part. The heading-derived prefix stays stable; the ordinal suffix does not.
+#[test]
+fn heading_part_suffixes_are_positional_inside_an_oversized_section() {
+    let body: String = (0..240)
+        .map(|index| format!("MARKER-{index:03} line content for oversized sections\n"))
+        .collect();
+    let insertion = "inserted inside the section\n".repeat(60);
+    let before = split_markdown_sections(&format!("Preamble.\n\n## Stable\n\n{body}"), 800, 200);
+    let after = split_markdown_sections(
+        &format!("Preamble.\n\n## Stable\n\n{insertion}\n{body}"),
+        800,
+        200,
+    );
+    let heading_key = stable_section_key("## Stable");
+    let before_key = chunk_key_containing(&before, "MARKER-120");
+    let after_key = chunk_key_containing(&after, "MARKER-120");
+    assert!(before_key.starts_with(&heading_key));
+    assert!(after_key.starts_with(&heading_key));
+    let part_prefix = format!("{heading_key}-part");
+    assert!(
+        ordinal_after(after_key, &part_prefix) > ordinal_after(before_key, &part_prefix),
+        "the same line must move to a later hashed-section part: {before_key} -> {after_key}"
+    );
+}
+
+/// #259 / G1: the empty-key first section uses bare `part{n}` (no heading
+/// prefix), so an edit inside that section moves the same line to a later
+/// part. This covers a leading heading without a preamble; the oversized-
+/// preamble case is pinned by `oversized_preamble_part_suffixes_are_positional`.
+#[test]
+fn empty_key_part_suffixes_are_positional() {
+    let body: String = (0..240)
+        .map(|index| format!("MARKER-{index:03} line content for empty-key parts\n"))
+        .collect();
+    let insertion = "inserted inside the first section\n".repeat(60);
+    let before = split_markdown_sections(&format!("# Stable\n\n{body}"), 800, 200);
+    let after = split_markdown_sections(&format!("# Stable\n\n{insertion}\n{body}"), 800, 200);
+    let before_key = chunk_key_containing(&before, "MARKER-120");
+    let after_key = chunk_key_containing(&after, "MARKER-120");
+    assert!(
+        ordinal_after(after_key, "part") > ordinal_after(before_key, "part"),
+        "the same line must move to a later empty-key part: {before_key} -> {after_key}"
+    );
+}
+
+/// #259 / G1: an oversized non-empty preamble also carries the empty key and
+/// uses bare `part{n}` keys, so it follows the same positional rule.
+#[test]
+fn oversized_preamble_part_suffixes_are_positional() {
+    let preamble: String = (0..240)
+        .map(|index| format!("MARKER-{index:03} line content for oversized preamble\n"))
+        .collect();
+    let insertion = "inserted inside the preamble\n".repeat(60);
+    let section = "## Stable\n\nShort section.\n";
+    let before = split_markdown_sections(&format!("{preamble}\n{section}"), 800, 200);
+    let after = split_markdown_sections(&format!("{insertion}\n{preamble}\n{section}"), 800, 200);
+    let before_key = chunk_key_containing(&before, "MARKER-120");
+    let after_key = chunk_key_containing(&after, "MARKER-120");
+    assert!(
+        ordinal_after(after_key, "part") > ordinal_after(before_key, "part"),
+        "the same line must move to a later preamble part: {before_key} -> {after_key}"
+    );
+}
+
+/// #259 / G1: the first heading carries the bare key only when there is no
+/// non-empty preamble. Removing the preamble changes a hashed heading section
+/// (including its `-part{n}` suffixes) to the empty-key form.
+#[test]
+fn first_heading_key_changes_when_preamble_is_removed() {
+    let body: String = (0..240)
+        .map(|index| format!("MARKER-{index:03} line content for first-heading keys\n"))
+        .collect();
+    let with_preamble =
+        split_markdown_sections(&format!("Preamble.\n\n## Stable\n\n{body}"), 800, 200);
+    let without_preamble = split_markdown_sections(&format!("## Stable\n\n{body}"), 800, 200);
+    let heading_key = stable_section_key("## Stable");
+    let before_key = chunk_key_containing(&with_preamble, "MARKER-120");
+    let after_key = chunk_key_containing(&without_preamble, "MARKER-120");
+    assert!(
+        before_key.starts_with(&format!("{heading_key}-part")),
+        "the first heading under a preamble must use its hashed part key: {before_key}"
+    );
+    assert!(
+        after_key.starts_with("part"),
+        "the first heading without a preamble must use the bare part key: {after_key}"
+    );
+    assert_ne!(before_key, after_key);
 }
 
 #[test]

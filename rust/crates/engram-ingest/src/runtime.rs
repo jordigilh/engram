@@ -203,6 +203,11 @@ impl Runtime {
         // The field is public, so validate it here as well as in the CLI setter:
         // an out-of-range window must fail startup, not be logged as a prune
         // failure and silently skip retention.
+        if config.audit_retention_days == 0 {
+            return Err(RuntimeError::Config(ConfigError::Invalid(
+                "audit retention must be at least 1 day".to_string(),
+            )));
+        }
         if crate::audit::retention_cutoff(Utc::now(), config.audit_retention_days).is_none() {
             return Err(RuntimeError::Config(ConfigError::Invalid(format!(
                 "audit retention of {} days is outside the supported date range",
@@ -788,21 +793,26 @@ mod tests {
 
     #[test]
     fn runtime_rejects_a_directly_assigned_out_of_range_retention_window() {
-        let config = RuntimeConfig {
-            config_path: std::path::PathBuf::from("/tmp/projects.toml"),
-            hindsight_url: "http://localhost:8888".to_string(),
-            database_url: "postgresql://localhost/hindsight".to_string(),
-            scan_interval: Duration::from_secs(1),
-            concurrency: 1,
-            allow_empty_root: false,
-            audit_retention_days: u32::MAX,
-            sources: Vec::new(),
-            transcripts: Vec::new(),
-        };
-        assert!(matches!(
-            Runtime::new(config),
-            Err(RuntimeError::Config(ConfigError::Invalid(_)))
-        ));
+        for days in [0, u32::MAX] {
+            let config = RuntimeConfig {
+                config_path: std::path::PathBuf::from("/tmp/projects.toml"),
+                hindsight_url: "http://localhost:8888".to_string(),
+                database_url: "postgresql://localhost/hindsight".to_string(),
+                scan_interval: Duration::from_secs(1),
+                concurrency: 1,
+                allow_empty_root: false,
+                audit_retention_days: days,
+                sources: Vec::new(),
+                transcripts: Vec::new(),
+            };
+            assert!(
+                matches!(
+                    Runtime::new(config),
+                    Err(RuntimeError::Config(ConfigError::Invalid(_)))
+                ),
+                "days={days} must be rejected"
+            );
+        }
     }
 
     #[test]

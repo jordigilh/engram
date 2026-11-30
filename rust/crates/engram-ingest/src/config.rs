@@ -645,11 +645,13 @@ fn include_targets_only_pdf(pattern: &str) -> bool {
     let Some((_, extension)) = trimmed.rsplit_once('.') else {
         return false;
     };
-    let alternatives = extension
+    let braced = extension
         .strip_prefix('{')
-        .and_then(|rest| rest.strip_suffix('}'))
-        .unwrap_or(extension)
-        .split(',');
+        .and_then(|rest| rest.strip_suffix('}'));
+    let alternatives: Vec<&str> = match braced {
+        Some(inner) => inner.split(',').collect(),
+        None => vec![extension],
+    };
     let mut seen = false;
     for alternative in alternatives {
         seen = true;
@@ -1240,7 +1242,14 @@ docs_format = "md"
 
     #[test]
     fn pdf_sources_reject_include_patterns_that_can_match_non_pdf_files() {
-        for pattern in ["**/*", "**/*.md", "docs/**", "*", "**/*.*pdf"] {
+        for pattern in [
+            "**/*",
+            "**/*.md",
+            "docs/**",
+            "*",
+            "**/*.*pdf",
+            "**/*.pdf,pdf",
+        ] {
             let (_dir, path) = write_config(&format!(
                 r#"
 [projects.example]

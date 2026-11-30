@@ -132,7 +132,7 @@ document_format = "pdf"
         )
         return load_adapter_config("demo", config_path)
 
-    for pattern in ("**/*", "**/*.md", "docs/**", "*", "**/*.*pdf", "**/*.{pdf,PDF", "**/*.pdf}"):
+    for pattern in ("**/*", "**/*.md", "docs/**", "*", "**/*.*pdf", "**/*.pdf,pdf", "**/*.{pdf,PDF", "**/*.pdf}"):
         with pytest.raises(ValueError, match="match only PDF files"):
             load(pattern)
 

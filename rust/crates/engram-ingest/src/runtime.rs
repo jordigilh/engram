@@ -200,6 +200,15 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn new(config: RuntimeConfig) -> Result<Self, RuntimeError> {
+        // The field is public, so validate it here as well as in the CLI setter:
+        // an out-of-range window must fail startup, not be logged as a prune
+        // failure and silently skip retention.
+        if crate::audit::retention_cutoff(Utc::now(), config.audit_retention_days).is_none() {
+            return Err(RuntimeError::Config(ConfigError::Invalid(format!(
+                "audit retention of {} days is outside the supported date range",
+                config.audit_retention_days
+            ))));
+        }
         let sink = HindsightSink::new(&config.hindsight_url)?;
         Ok(Self {
             config,
@@ -776,6 +785,25 @@ fn log_outcomes(outcomes: &[SourceOutcome]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_rejects_a_directly_assigned_out_of_range_retention_window() {
+        let config = RuntimeConfig {
+            config_path: std::path::PathBuf::from("/tmp/projects.toml"),
+            hindsight_url: "http://localhost:8888".to_string(),
+            database_url: "postgresql://localhost/hindsight".to_string(),
+            scan_interval: Duration::from_secs(1),
+            concurrency: 1,
+            allow_empty_root: false,
+            audit_retention_days: u32::MAX,
+            sources: Vec::new(),
+            transcripts: Vec::new(),
+        };
+        assert!(matches!(
+            Runtime::new(config),
+            Err(RuntimeError::Config(ConfigError::Invalid(_)))
+        ));
+    }
 
     #[test]
     fn outcome_labels_are_human_readable() {

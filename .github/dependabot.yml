@@ -61,6 +61,23 @@ updates:
         patterns:
           - "*"
 
+  # Rust dependencies (rust/Cargo.lock) — the native ingestion and MCP crates.
+  # `cargo audit`/`cargo deny` in CI catches vulnerabilities; Dependabot keeps
+  # the lockfile moving so the documented remediation window is actionable.
+  - package-ecosystem: "cargo"
+    directory: "/rust"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 10
+    labels:
+      - "dependencies"
+      - "rust"
+    groups:
+      rust-dependencies:
+        patterns:
+          - "*"
+
   # Actions used by CI (actions/checkout, actions/setup-python, etc.).
   - package-ecosystem: "github-actions"
     directory: "/"

@@ -527,3 +527,87 @@ cargo llvm-cov -p engram-ingest --lib \
   --ignore-filename-regex '(http|runtime|signals|store|sink|worker|transcript_ingest)\.rs' \
   --fail-under-lines 90
 ```
+
+Per-module coverage (issue #263 / E2) enforces the same threshold for every
+business module and uses the reviewed adapter list in
+`rust/coverage-exceptions.toml`:
+
+```bash
+cd rust
+cargo llvm-cov -p engram-ingest --all-targets --json --output-path target/coverage.json
+python3 scripts/check_module_coverage.py target/coverage.json
+```
+
+## Operational evidence
+
+A rejected PDF aborts the whole source snapshot, as before, but the rejection
+is now durable evidence (issue #263 / C5; NIST AU-2, AU-3, AU-9, AU-11,
+AU-12; ASVS 16.3.3/16.3.4). Each event records the source, relative path,
+SHA-256 and size of the bytes that were read, an error class (`pdf_parse`,
+`pdf_panic`, `pdf_too_large`), bounded detail, and a UTC timestamp in
+`engram_ingest.ingest_events`. A structured JSON line with the same fields is
+written to stderr, followed by the current
+`engram_ingest_audit_events_total{event_type,error_class}` counter line; the
+same counters are included in the process metrics output at shutdown. This
+keeps the metric visible in a resident process's log stream before exit.
+
+The table is append-only: updates, ordinary deletes, and truncation are refused
+by triggers. Retention defaults to 90 days and is a database-wide window: use
+the same `--audit-retention-days` value for every runtime that shares the
+ledger, or omit the flag everywhere. A shorter window in one run would
+otherwise prune events still inside another run's window. `migrate()` + the
+retention prune run at startup, and the periodic scan repeats the prune
+best-effort before processing sources. Deletes run in bounded batches with a
+per-batch statement timeout; the runtime drains one batch per pass, so a large
+backlog commits progress without delaying a pass indefinitely.
+
+Two privilege paths are supported:
+
+- **Single role:** grant the runtime role DELETE on `ingest_events`; automatic
+  retention works as described.
+- **Split role (tamper resistance):** deny the runtime role
+  UPDATE/DELETE/TRUNCATE on `ingest_events`. The runtime logs prune failures
+  and keeps ingesting. Run the retention step under a separate role on a
+  schedule:
+
+  ```bash
+  engram-ingest prune-audit \
+    --database-url postgresql://retention@db/hindsight \
+    --older-than-days 90
+  ```
+
+The triggers are a cooperative integrity guard, not an authorization boundary;
+the split-role deployment supplies that boundary.
+
+```sql
+SELECT occurred_at, project, tag, relative_path, error_class, encode(content_sha256, 'hex')
+  FROM engram_ingest.ingest_events e
+  JOIN engram_ingest.sources s ON s.id = e.source_id
+ ORDER BY occurred_at DESC
+ LIMIT 20;
+```
+
+The database also enforces the supported `sources.document_format` values
+(`markdown`, `pdf`, `issue`, `transcript`; migration `0008` / C9). A
+`document_format = "pdf"` source must use include patterns whose extension can
+only be PDF (`**/*.pdf` or `**/*.{pdf,PDF}`); broad patterns are rejected at
+config load so a stray Markdown or binary file cannot turn into a source-wide
+rejection (C8 / SI-10 / ASVS 2.1.1).
+
+## Supply chain and deployment smoke
+
+```bash
+cd rust
+cargo audit
+cargo deny check
+cargo cyclonedx --format json --describe crate
+cargo test --release -p engram-ingest --test packaged_binary_smoke -- --ignored
+```
+
+`cargo deny` uses `rust/deny.toml`; the two accepted unmaintained advisories
+(`chrono`, `ttf-parser`) carry written justifications and are re-checked on
+every Dependabot update. CI uploads the CycloneDX SBOM as an artifact and runs
+the packaged-binary smoke against real Postgres with a mock Hindsight boundary.
+The smoke asserts the packaged binary creates the PDF source/document/chunk
+rows and emits a retain POST for the configured bank.
+

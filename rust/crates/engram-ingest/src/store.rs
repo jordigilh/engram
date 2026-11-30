@@ -10,6 +10,7 @@ use chrono::{DateTime, Duration, Utc};
 use postgres::{Client, NoTls};
 use serde_json::Value;
 
+use crate::audit::IngestEvent;
 use crate::hashing::{ContentHash, HashError};
 use crate::jobs::RETRY_BASE_MS;
 use crate::ledger::{
@@ -529,6 +530,102 @@ pub fn upsert_source(client: &mut Client, source: &SourceRecord) -> Result<i64, 
     let id = row.get(0);
     transaction.commit()?;
     Ok(id)
+}
+
+/// Append one ingest audit event (issue #263 / C5). The table trigger refuses
+/// updates and ordinary deletes; retention goes through [`prune_ingest_events`].
+pub fn record_ingest_event(
+    client: &mut Client,
+    source_id: i64,
+    event: &IngestEvent,
+    occurred_at: DateTime<Utc>,
+) -> Result<i64, StoreError> {
+    let content_sha256 = event.content_sha256.map(|hash| hash.as_bytes().to_vec());
+    let event_type = event.event_type;
+    let error_class = event.error_class;
+    let row = client.query_one(
+        "INSERT INTO engram_ingest.ingest_events
+             (source_id, event_type, relative_path, content_sha256, size_bytes,
+              error_class, detail, occurred_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         RETURNING id",
+        &[
+            &source_id,
+            &event_type,
+            &event.relative_path,
+            &content_sha256,
+            &event.size_bytes,
+            &error_class,
+            &event.detail,
+            &occurred_at,
+        ],
+    )?;
+    Ok(row.get(0))
+}
+
+/// Maximum rows removed per retention transaction. Each batch commits, so a
+/// large backlog makes progress even if a later batch hits the statement
+/// timeout (issue #263 review).
+pub const AUDIT_PRUNE_BATCH_SIZE: i64 = 1_000;
+/// Per-batch statement budget; below the scan connection's 30 s timeout.
+const AUDIT_PRUNE_STATEMENT_TIMEOUT: &str = "25s";
+
+/// Maximum batches the runtime prunes per startup or periodic pass. Each batch
+/// is bounded; one batch bounds total prune time for the pass and leaves the
+/// rest of the backlog for the next pass (issue #263 review).
+pub const AUDIT_PRUNE_RUNTIME_MAX_BATCHES: u64 = 1;
+
+/// Delete audit events older than `before` in bounded batches. This is the
+/// supported delete path (NIST AU-11; ASVS 14.2.7): each batch enters the
+/// trigger's cooperative retention window in its own transaction. Split-role
+/// deployments call this from the `prune-audit` subcommand under a role that
+/// holds DELETE; the trigger is not an authorization boundary by itself.
+/// This variant drains the full backlog and is intended for operator tooling.
+pub fn prune_ingest_events(client: &mut Client, before: DateTime<Utc>) -> Result<u64, StoreError> {
+    prune_ingest_events_bounded(client, before, None)
+}
+
+/// [`prune_ingest_events`] with an optional batch limit. The runtime passes
+/// [`AUDIT_PRUNE_RUNTIME_MAX_BATCHES`] so one pass has a bounded total cost;
+/// the next scan resumes the backlog.
+pub fn prune_ingest_events_bounded(
+    client: &mut Client,
+    before: DateTime<Utc>,
+    max_batches: Option<u64>,
+) -> Result<u64, StoreError> {
+    if max_batches == Some(0) {
+        return Ok(0);
+    }
+    let mut total = 0u64;
+    let mut batches = 0u64;
+    loop {
+        let mut transaction = client.transaction()?;
+        transaction.batch_execute(&format!(
+            "SET LOCAL engram_ingest.audit_retention = 'on';
+             SET LOCAL statement_timeout = '{AUDIT_PRUNE_STATEMENT_TIMEOUT}';
+             SET LOCAL lock_timeout = '5s'"
+        ))?;
+        let deleted = transaction.execute(
+            "DELETE FROM engram_ingest.ingest_events
+              WHERE id IN (
+                  SELECT id FROM engram_ingest.ingest_events
+                   WHERE occurred_at < $1
+                   ORDER BY id
+                   LIMIT $2
+              )",
+            &[&before, &AUDIT_PRUNE_BATCH_SIZE],
+        )?;
+        transaction.commit()?;
+        total += deleted;
+        batches += 1;
+        if deleted < AUDIT_PRUNE_BATCH_SIZE as u64 {
+            break;
+        }
+        if max_batches.is_some_and(|limit| batches >= limit) {
+            break;
+        }
+    }
+    Ok(total)
 }
 
 pub fn load_source_revision(client: &mut Client, source_id: i64) -> Result<i64, StoreError> {
@@ -1954,6 +2051,7 @@ mod tests {
             "issue_cursors",
             "transcript_watermarks",
             "transcript_windows",
+            "ingest_events",
         ] {
             assert!(
                 MIGRATIONS
@@ -1971,7 +2069,7 @@ mod tests {
             .all(|pair| pair[0].version < pair[1].version));
         assert_eq!(
             MIGRATIONS.last().map(|migration| migration.version),
-            Some(7)
+            Some(9)
         );
     }
 

@@ -20,6 +20,8 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use chrono::Utc;
+
 use crate::transcript_ingest::TranscriptSource;
 
 pub const DEFAULT_HINDSIGHT_URL: &str = "http://localhost:8888";
@@ -30,6 +32,9 @@ pub const MIN_SCAN_INTERVAL_SECS: u64 = 1;
 pub const MAX_SCAN_INTERVAL_SECS: u64 = 86_400;
 pub const DEFAULT_CONCURRENCY: usize = 1;
 pub const MAX_CONCURRENCY: usize = 8;
+/// Default retention for append-only ingest audit events (issue #263 / C5).
+/// Operators can override it per run with `--audit-retention-days`.
+pub const DEFAULT_AUDIT_RETENTION_DAYS: u32 = 90;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -90,6 +95,8 @@ pub struct RuntimeConfig {
     pub scan_interval: Duration,
     pub concurrency: usize,
     pub allow_empty_root: bool,
+    /// Days to retain `engram_ingest.ingest_events` rows (NIST AU-11).
+    pub audit_retention_days: u32,
     pub sources: Vec<DocsSource>,
     /// Enabled transcript sources, one per selected project (issue #254).
     pub transcripts: Vec<TranscriptSource>,
@@ -222,6 +229,22 @@ impl RuntimeConfig {
                             "project {project:?} source {tag:?} has invalid docs patterns: {error}"
                         ))
                     })?;
+                if document_format == DocumentFormat::Pdf {
+                    // C8 / SI-10 / ASVS 2.1.1: the PDF processor parses every
+                    // included file as PDF, so a broad glob would turn a stray
+                    // Markdown or binary file into a source-wide rejection.
+                    if let Some(pattern) = source
+                        .docs_include
+                        .iter()
+                        .find(|pattern| !include_targets_only_pdf(pattern))
+                    {
+                        return Err(ConfigError::Invalid(format!(
+                            "project {project:?} source {tag:?} document_format 'pdf' requires \
+                             include patterns that match only PDF files; {pattern:?} can match \
+                             non-PDF files (use '**/*.pdf' or '**/*.{{pdf,PDF}}')"
+                        )));
+                    }
+                }
                 let effective_tag = effective_source_tag(tag, source.branch.as_deref());
                 if !seen_tags.insert(effective_tag.clone()) {
                     return Err(ConfigError::Invalid(format!(
@@ -307,6 +330,7 @@ impl RuntimeConfig {
             scan_interval: Duration::from_secs(scan_interval_secs),
             concurrency,
             allow_empty_root: document.defaults.allow_empty_root.unwrap_or(false),
+            audit_retention_days: DEFAULT_AUDIT_RETENTION_DAYS,
             sources,
             transcripts,
         })
@@ -337,6 +361,23 @@ impl RuntimeConfig {
     pub fn with_allow_empty_root(mut self, allow: bool) -> Self {
         self.allow_empty_root = allow;
         self
+    }
+
+    /// Set audit-event retention (NIST AU-11). Zero is rejected so a misread
+    /// flag cannot silently erase the entire audit trail on the next start.
+    pub fn with_audit_retention_days(mut self, days: u32) -> Result<Self, ConfigError> {
+        if days == 0 {
+            return Err(ConfigError::Invalid(
+                "audit retention must be at least 1 day".to_string(),
+            ));
+        }
+        if crate::audit::retention_cutoff(Utc::now(), days).is_none() {
+            return Err(ConfigError::Invalid(format!(
+                "audit retention of {days} days is outside the supported date range"
+            )));
+        }
+        self.audit_retention_days = days;
+        Ok(self)
     }
 
     /// Distinct bank ids in first-seen order for the worker supervisor.
@@ -590,6 +631,36 @@ fn validate_project_name(project: &str) -> Result<(), ConfigError> {
         )));
     }
     Ok(())
+}
+
+/// C8 / SI-10 / ASVS 2.1.1: a PDF source must restrict every include pattern
+/// to PDF extensions. The check is deliberately syntactic and conservative:
+/// take the final dot-segment (`pdf` or `{pdf,PDF}`) and accept it only when
+/// every alternative is `pdf` case-insensitively. An operator who needs
+/// wildcards, character classes, or alternation outside the extension must
+/// spell the patterns so the extension stays inspectable; a false rejection is
+/// safer than handing Markdown or binary files to the PDF parser.
+fn include_targets_only_pdf(pattern: &str) -> bool {
+    let trimmed = pattern.trim().trim_end_matches('/');
+    let Some((_, extension)) = trimmed.rsplit_once('.') else {
+        return false;
+    };
+    let braced = extension
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'));
+    let alternatives: Vec<&str> = match braced {
+        Some(inner) => inner.split(',').collect(),
+        None => vec![extension],
+    };
+    let mut seen = false;
+    for alternative in alternatives {
+        seen = true;
+        let candidate = alternative.trim();
+        if !candidate.eq_ignore_ascii_case("pdf") {
+            return false;
+        }
+    }
+    seen
 }
 
 fn validate_source_tag(tag: &str, project: &str, index: usize) -> Result<(), ConfigError> {
@@ -1170,6 +1241,83 @@ docs_format = "md"
     }
 
     #[test]
+    fn pdf_sources_reject_include_patterns_that_can_match_non_pdf_files() {
+        for pattern in [
+            "**/*",
+            "**/*.md",
+            "docs/**",
+            "*",
+            "**/*.*pdf",
+            "**/*.pdf,pdf",
+        ] {
+            let (_dir, path) = write_config(&format!(
+                r#"
+[projects.example]
+docs_bank = "example-docs"
+[[projects.example.sources]]
+tag = "manual"
+root = "/tmp/manual"
+docs_include = ["{pattern}"]
+document_format = "pdf"
+"#
+            ));
+            let error = load(&path, &["example"], &HashMap::new()).expect_err(pattern);
+            assert!(
+                error
+                    .to_string()
+                    .contains("include patterns that match only PDF files"),
+                "{pattern}: {error}"
+            );
+        }
+
+        // Unbalanced braces are rejected too; the glob validator may report
+        // them before the PDF-extension guard, so only require an error.
+        for pattern in ["**/*.{pdf,PDF", "**/*.pdf}"] {
+            let (_dir, path) = write_config(&format!(
+                r#"
+[projects.example]
+docs_bank = "example-docs"
+[[projects.example.sources]]
+tag = "manual"
+root = "/tmp/manual"
+docs_include = ["{pattern}"]
+document_format = "pdf"
+"#
+            ));
+            load(&path, &["example"], &HashMap::new()).expect_err(pattern);
+        }
+
+        for pattern in ["**/*.pdf", "**/*.PDF", "**/*.{pdf,PDF}", "docs/manual.pdf"] {
+            let (_dir, path) = write_config(&format!(
+                r#"
+[projects.example]
+docs_bank = "example-docs"
+[[projects.example.sources]]
+tag = "manual"
+root = "/tmp/manual"
+docs_include = ["{pattern}"]
+document_format = "pdf"
+"#
+            ));
+            load(&path, &["example"], &HashMap::new()).expect(pattern);
+        }
+
+        // Markdown sources keep accepting broad patterns: the guard exists
+        // only because the PDF processor parses every included file as PDF.
+        let (_dir, markdown) = write_config(
+            r#"
+[projects.example]
+docs_bank = "example-docs"
+[[projects.example.sources]]
+tag = "repo"
+root = "/tmp/repo"
+docs_include = ["**/*"]
+"#,
+        );
+        load(&markdown, &["example"], &HashMap::new()).expect("markdown broad include");
+    }
+
+    #[test]
     fn rejects_unknown_formats() {
         let (_dir, other) = write_config(
             r#"
@@ -1517,11 +1665,16 @@ docs_include = ["**/*.md"]
             .with_scan_interval(Duration::from_secs(5))
             .expect("interval")
             .with_concurrency(4)
-            .expect("concurrency");
+            .expect("concurrency")
+            .with_audit_retention_days(30)
+            .expect("retention");
         assert_eq!(config.scan_interval, Duration::from_secs(5));
         assert_eq!(config.concurrency, 4);
+        assert_eq!(config.audit_retention_days, 30);
         assert!(config.clone().with_scan_interval(Duration::ZERO).is_err());
-        assert!(config.with_concurrency(0).is_err());
+        assert!(config.clone().with_concurrency(0).is_err());
+        assert!(config.clone().with_audit_retention_days(0).is_err());
+        assert!(config.with_audit_retention_days(u32::MAX).is_err());
     }
 
     #[test]

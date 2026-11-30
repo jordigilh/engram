@@ -114,6 +114,45 @@ code_exclude = ["**/vendor/**"]
     assert settings.code_sources[0].language == "go"
 
 
+def test_pdf_sources_reject_include_patterns_that_can_match_non_pdf(tmp_path):
+    config_path = tmp_path / "projects.toml"
+
+    def load(include: str):
+        config_path.write_text(
+            f"""
+[projects.demo]
+docs_bank = "demo-docs"
+
+[[projects.demo.sources]]
+tag = "manual"
+root = "docs"
+docs_include = ["{include}"]
+document_format = "pdf"
+""".strip()
+        )
+        return load_adapter_config("demo", config_path)
+
+    for pattern in ("**/*", "**/*.md", "docs/**", "*", "**/*.*pdf", "**/*.pdf,pdf", "**/*.{pdf,PDF", "**/*.pdf}"):
+        with pytest.raises(ValueError, match="match only PDF files"):
+            load(pattern)
+
+    for pattern in ("**/*.pdf", "**/*.PDF", "**/*.{pdf,PDF}", "docs/manual.pdf"):
+        assert load(pattern).docs_sources[0].document_format == "pdf"
+
+    config_path.write_text(
+        """
+[projects.demo]
+docs_bank = "demo-docs"
+
+[[projects.demo.sources]]
+tag = "repo"
+root = "docs"
+docs_include = ["**/*"]
+""".strip()
+    )
+    assert load_adapter_config("demo", config_path).docs_sources[0].document_format == "markdown"
+
+
 def test_source_scope_aliases_keep_public_and_legacy_names(tmp_path):
     config_path = tmp_path / "projects.toml"
     config_path.write_text(

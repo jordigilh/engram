@@ -4,11 +4,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use chrono::Utc;
 use clap::{Parser, Subcommand};
-use engram_ingest::config::RuntimeConfig;
+use engram_ingest::audit::retention_cutoff;
+use engram_ingest::config::{RuntimeConfig, DEFAULT_AUDIT_RETENTION_DAYS};
 use engram_ingest::runtime::{Runtime, RuntimeError, DEFAULT_DRAIN_TIMEOUT};
 use engram_ingest::signals;
 use engram_ingest::worker::Shutdown;
+use engram_ingest::{connect, prune_ingest_events};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -25,6 +28,11 @@ struct Cli {
 enum Command {
     /// Run the resident docs ingestion loop.
     Run(RunArgs),
+    /// Delete audit events older than the retention window.
+    ///
+    /// This is the supported path for a deployment that denies DELETE to the
+    /// runtime role: run it under a separate retention role.
+    PruneAudit(PruneAuditArgs),
 }
 
 #[derive(Debug, Parser)]
@@ -51,6 +59,19 @@ struct RunArgs {
     /// Allow an empty existing root to delete every active document.
     #[arg(long)]
     allow_empty_root: bool,
+    /// Days to retain append-only ingest audit events (default 90).
+    #[arg(long)]
+    audit_retention_days: Option<u32>,
+}
+
+#[derive(Debug, Parser)]
+struct PruneAuditArgs {
+    /// Postgres connection string for the ledger.
+    #[arg(long)]
+    database_url: String,
+    /// Delete audit events older than this many days.
+    #[arg(long, default_value_t = DEFAULT_AUDIT_RETENTION_DAYS)]
+    older_than_days: u32,
 }
 
 fn main() -> ExitCode {
@@ -76,6 +97,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             if args.allow_empty_root {
                 config = config.with_allow_empty_root(true);
+            }
+            if let Some(days) = args.audit_retention_days {
+                config = config.with_audit_retention_days(days)?;
             }
 
             let runtime = Runtime::new(config)?;
@@ -146,6 +170,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 handle.run()?;
             }
+            Ok(())
+        }
+        Command::PruneAudit(args) => {
+            if args.older_than_days == 0 {
+                return Err(std::io::Error::other("--older-than-days must be at least 1").into());
+            }
+            let cutoff = retention_cutoff(Utc::now(), args.older_than_days).ok_or_else(|| {
+                std::io::Error::other(format!(
+                    "--older-than-days {} is outside the supported date range",
+                    args.older_than_days
+                ))
+            })?;
+            let mut client = connect(&args.database_url)?;
+            let deleted = prune_ingest_events(&mut client, cutoff)?;
+            eprintln!("engram-ingest: pruned {deleted} audit event(s) older than {cutoff}");
             Ok(())
         }
     }

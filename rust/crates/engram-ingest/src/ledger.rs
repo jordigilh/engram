@@ -57,6 +57,14 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 7,
         sql: include_str!("../migrations/0007_transcripts.sql"),
     },
+    Migration {
+        version: 8,
+        sql: include_str!("../migrations/0008_document_format_check.sql"),
+    },
+    Migration {
+        version: 9,
+        sql: include_str!("../migrations/0009_ingest_events.sql"),
+    },
 ];
 
 /// Hindsight bank ids become one URL path segment, so keep the accepted shape

@@ -619,6 +619,22 @@ def _source_root(raw: Any, settings: ProjectSettings, source: str) -> pathlib.Pa
     return value
 
 
+def _include_targets_only_pdf(pattern: str) -> bool:
+    """C8 / SI-10 / ASVS 2.1.1: reject PDF include globs that can match
+    non-PDF files. Mirrors the native runtime's conservative extension check;
+    see ``rust/crates/engram-ingest/src/config.rs``.
+    """
+    trimmed = pattern.strip().rstrip("/")
+    _, separator, extension = trimmed.rpartition(".")
+    if not separator:
+        return False
+    if extension.startswith("{") and extension.endswith("}"):
+        alternatives = extension[1:-1].split(",")
+    else:
+        alternatives = [extension]
+    return all(item.strip().lower() == "pdf" for item in alternatives)
+
+
 def _load_sources(settings: ProjectSettings) -> tuple[ProjectSource, ...]:
     sources: list[ProjectSource] = []
     seen: set[str] = set()
@@ -652,6 +668,14 @@ def _load_sources(settings: ProjectSettings) -> tuple[ProjectSource, ...]:
         )
         if not source.docs_include and not source.code_include:
             raise ValueError(f"project {settings.project!r} source {tag!r} must configure docs or code patterns")
+        if source.document_format == "pdf":
+            for pattern in source.docs_include:
+                if not _include_targets_only_pdf(pattern):
+                    raise ValueError(
+                        f"project {settings.project!r} source {tag!r} document_format 'pdf' requires "
+                        f"include patterns that match only PDF files; {pattern!r} can match non-PDF "
+                        "files (use '**/*.pdf' or '**/*.{pdf,PDF}')"
+                    )
         effective_tag = effective_source_tag(source)
         if effective_tag in seen:
             raise ValueError(f"project {settings.project!r} has duplicate source tag {effective_tag!r}")

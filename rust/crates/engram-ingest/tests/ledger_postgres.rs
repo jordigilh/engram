@@ -7,9 +7,10 @@
 use chrono::{Duration, Utc};
 use engram_ingest::{
     apply_reconciliation, claim_job, complete_job, connect, fail_job, heartbeat_job, load_manifest,
-    migrate, plan_document, reconcile, recover_expired_leases, recover_expired_leases_for_banks,
-    recover_expired_leases_in_bank, upsert_source, ContentHash, ScannedFile, SourceRecord,
-    StoreError, LAYOUT_VERSION,
+    migrate, plan_document, prune_ingest_events, prune_ingest_events_bounded, reconcile,
+    record_ingest_event, recover_expired_leases, recover_expired_leases_for_banks,
+    recover_expired_leases_in_bank, upsert_source, ContentHash, IngestEvent, ScannedFile,
+    SourceRecord, StoreError, AUDIT_PRUNE_BATCH_SIZE, LAYOUT_VERSION,
 };
 use postgres::Client;
 
@@ -32,10 +33,12 @@ fn scanned(path: &str, content: &str) -> ScannedFile {
 fn truncate(client: &mut Client) {
     client
         .batch_execute(
-            "TRUNCATE engram_ingest.leases, engram_ingest.jobs,
+            "SET engram_ingest.audit_retention = 'on';
+             TRUNCATE engram_ingest.leases, engram_ingest.jobs,
                       engram_ingest.tombstones, engram_ingest.chunks,
                       engram_ingest.documents, engram_ingest.sources
-             RESTART IDENTITY CASCADE",
+             RESTART IDENTITY CASCADE;
+             RESET engram_ingest.audit_retention",
         )
         .expect("truncate");
 }
@@ -1160,6 +1163,192 @@ fn migration_guard_requires_an_explicit_bank_and_is_rerun_safe() {
         .expect("job bank")
         .get(0);
     assert_eq!(job_bank, "project-a-docs");
+
+    truncate(&mut client);
+}
+
+#[test]
+fn document_format_check_and_append_only_audit_events() {
+    let Some(url) = test_url() else {
+        eprintln!("ENGRAM_INGEST_TEST_DATABASE_URL is not set; skipping Postgres harness");
+        return;
+    };
+    let mut client = connect(&url).expect("connect");
+    let database: String = client
+        .query_one("SELECT current_database()", &[])
+        .expect("database name")
+        .get(0);
+    assert_eq!(
+        database, "engram_ingest_test",
+        "refusing to truncate a database that is not the dedicated engram_ingest_test database"
+    );
+    client
+        .execute("SELECT pg_advisory_lock($1)", &[&918_273_i64])
+        .expect("harness lock");
+    migrate(&mut client).expect("migrate");
+    truncate(&mut client);
+
+    let source = upsert_source(
+        &mut client,
+        &SourceRecord::markdown(
+            "project-a",
+            "repo",
+            "/tmp/a",
+            "project-a-docs",
+            &["**/*.md"],
+        ),
+    )
+    .expect("source");
+
+    // C9 / CM-6 / SI-7: only the supported formats survive the database check.
+    let invalid = client
+        .execute(
+            "UPDATE engram_ingest.sources SET document_format = 'text' WHERE id = $1",
+            &[&source],
+        )
+        .expect_err("invalid format must violate the CHECK");
+    assert_eq!(
+        invalid.as_db_error().and_then(|error| error.constraint()),
+        Some("sources_document_format_check"),
+        "{invalid}"
+    );
+    client
+        .execute(
+            "UPDATE engram_ingest.sources SET document_format = 'pdf' WHERE id = $1",
+            &[&source],
+        )
+        .expect("pdf is allowed");
+
+    // C5 / AU-2/AU-3/AU-9/AU-12: durable, append-only rejection evidence.
+    let old_at = Utc::now() - Duration::days(120);
+    let old_id = record_ingest_event(
+        &mut client,
+        source,
+        &IngestEvent::rejected_pdf(
+            "manual/old.pdf",
+            ContentHash::of(b"old broken pdf"),
+            13,
+            "pdf_parse",
+            "cannot extract PDF text: old failure",
+        ),
+        old_at,
+    )
+    .expect("record old event");
+    let recent_at = Utc::now();
+    let recent_id = record_ingest_event(
+        &mut client,
+        source,
+        &IngestEvent::rejected_pdf(
+            "manual/recent.pdf",
+            ContentHash::of(b"recent broken pdf"),
+            16,
+            "pdf_parse",
+            "cannot extract PDF text: recent failure",
+        ),
+        recent_at,
+    )
+    .expect("record recent event");
+
+    let row = client
+        .query_one(
+            "SELECT event_type, relative_path, content_sha256, size_bytes, error_class,
+                    occurred_at
+               FROM engram_ingest.ingest_events WHERE id = $1",
+            &[&recent_id],
+        )
+        .expect("read event");
+    assert_eq!(row.get::<_, String>(0), "document_rejected");
+    assert_eq!(row.get::<_, String>(1), "manual/recent.pdf");
+    assert_eq!(
+        row.get::<_, Vec<u8>>(2),
+        ContentHash::of(b"recent broken pdf").as_bytes().to_vec()
+    );
+    assert_eq!(row.get::<_, i64>(3), 16);
+    assert_eq!(row.get::<_, String>(4), "pdf_parse");
+    let occurred_at: chrono::DateTime<Utc> = row.get(5);
+    assert!(
+        (occurred_at - recent_at).num_milliseconds().abs() < 1,
+        "{occurred_at} vs {recent_at}"
+    );
+
+    let update = client
+        .execute(
+            "UPDATE engram_ingest.ingest_events SET detail = 'tampered' WHERE id = $1",
+            &[&recent_id],
+        )
+        .expect_err("updates must be refused");
+    assert!(
+        update
+            .as_db_error()
+            .is_some_and(|error| error.message().contains("append-only")),
+        "{update}"
+    );
+    let delete = client
+        .execute(
+            "DELETE FROM engram_ingest.ingest_events WHERE id = $1",
+            &[&recent_id],
+        )
+        .expect_err("ordinary deletes must be refused");
+    assert!(
+        delete
+            .as_db_error()
+            .is_some_and(|error| error.message().contains("append-only")),
+        "{delete}"
+    );
+    let truncate_error = client
+        .batch_execute("TRUNCATE engram_ingest.ingest_events")
+        .expect_err("truncate must be refused");
+    assert!(
+        truncate_error
+            .as_db_error()
+            .is_some_and(|error| error.message().contains("cannot be truncated")),
+        "{truncate_error}"
+    );
+
+    // AU-11 / ASVS 14.2.7: retention is a single bounded, auditable delete.
+    let pruned = prune_ingest_events(&mut client, Utc::now() - Duration::days(90))
+        .expect("prune old events");
+    assert_eq!(pruned, 1, "only the event older than 90 days is pruned");
+    let remaining: Vec<i64> = client
+        .query("SELECT id FROM engram_ingest.ingest_events", &[])
+        .expect("remaining events")
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(remaining, vec![recent_id]);
+    assert!(!remaining.contains(&old_id));
+
+    // Multiple bounded batches still remove the whole expired backlog and
+    // commit progress between batches.
+    let bulk = AUDIT_PRUNE_BATCH_SIZE + 1;
+    client
+        .execute(
+            "INSERT INTO engram_ingest.ingest_events
+                 (source_id, event_type, relative_path, content_sha256, size_bytes,
+                  error_class, detail, occurred_at)
+             SELECT $1, 'document_rejected', 'bulk-' || value::text || '.pdf', NULL, 1,
+                    'pdf_parse', 'bulk', now() - interval '120 days'
+               FROM generate_series(1, $2::bigint) AS value",
+            &[&source, &bulk],
+        )
+        .expect("bulk expired events");
+    let pruned = prune_ingest_events_bounded(&mut client, Utc::now() - Duration::days(90), Some(0))
+        .expect("zero batches is a no-op");
+    assert_eq!(pruned, 0);
+    let pruned = prune_ingest_events_bounded(&mut client, Utc::now() - Duration::days(90), Some(1))
+        .expect("one bounded batch");
+    assert_eq!(pruned, AUDIT_PRUNE_BATCH_SIZE as u64);
+    let pruned = prune_ingest_events(&mut client, Utc::now() - Duration::days(90))
+        .expect("drain remaining batches");
+    assert_eq!(pruned, (bulk - AUDIT_PRUNE_BATCH_SIZE) as u64);
+    let remaining: i64 = client
+        .query_one(
+            "SELECT count(*) FROM engram_ingest.ingest_events WHERE id = $1",
+            &[&recent_id],
+        )
+        .expect("recent retained")
+        .get(0);
+    assert_eq!(remaining, 1);
 
     truncate(&mut client);
 }

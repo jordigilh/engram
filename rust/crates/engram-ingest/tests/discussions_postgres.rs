@@ -20,11 +20,13 @@ fn test_url() -> Option<String> {
 fn truncate(client: &mut Client) {
     client
         .batch_execute(
-            "TRUNCATE engram_ingest.leases, engram_ingest.jobs,
+            "SET engram_ingest.audit_retention = 'on';
+             TRUNCATE engram_ingest.leases, engram_ingest.jobs,
                       engram_ingest.tombstones, engram_ingest.chunks,
                       engram_ingest.documents, engram_ingest.issue_cursors,
                       engram_ingest.sources
-             RESTART IDENTITY CASCADE",
+             RESTART IDENTITY CASCADE;
+             RESET engram_ingest.audit_retention",
         )
         .expect("truncate");
 }

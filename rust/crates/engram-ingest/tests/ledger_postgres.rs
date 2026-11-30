@@ -7,10 +7,10 @@
 use chrono::{Duration, Utc};
 use engram_ingest::{
     apply_reconciliation, claim_job, complete_job, connect, fail_job, heartbeat_job, load_manifest,
-    migrate, plan_document, prune_ingest_events, reconcile, record_ingest_event,
-    recover_expired_leases, recover_expired_leases_for_banks, recover_expired_leases_in_bank,
-    upsert_source, ContentHash, IngestEvent, ScannedFile, SourceRecord, StoreError,
-    AUDIT_PRUNE_BATCH_SIZE, LAYOUT_VERSION,
+    migrate, plan_document, prune_ingest_events, prune_ingest_events_bounded, reconcile,
+    record_ingest_event, recover_expired_leases, recover_expired_leases_for_banks,
+    recover_expired_leases_in_bank, upsert_source, ContentHash, IngestEvent, ScannedFile,
+    SourceRecord, StoreError, AUDIT_PRUNE_BATCH_SIZE, LAYOUT_VERSION,
 };
 use postgres::Client;
 
@@ -1332,9 +1332,12 @@ fn document_format_check_and_append_only_audit_events() {
             &[&source, &bulk],
         )
         .expect("bulk expired events");
-    let pruned =
-        prune_ingest_events(&mut client, Utc::now() - Duration::days(90)).expect("batched prune");
-    assert_eq!(pruned, bulk as u64);
+    let pruned = prune_ingest_events_bounded(&mut client, Utc::now() - Duration::days(90), Some(1))
+        .expect("one bounded batch");
+    assert_eq!(pruned, AUDIT_PRUNE_BATCH_SIZE as u64);
+    let pruned = prune_ingest_events(&mut client, Utc::now() - Duration::days(90))
+        .expect("drain remaining batches");
+    assert_eq!(pruned, (bulk - AUDIT_PRUNE_BATCH_SIZE) as u64);
     let remaining: i64 = client
         .query_one(
             "SELECT count(*) FROM engram_ingest.ingest_events WHERE id = $1",

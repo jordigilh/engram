@@ -570,13 +570,31 @@ pub const AUDIT_PRUNE_BATCH_SIZE: i64 = 1_000;
 /// Per-batch statement budget; below the scan connection's 30 s timeout.
 const AUDIT_PRUNE_STATEMENT_TIMEOUT: &str = "25s";
 
+/// Maximum batches the runtime prunes per startup or periodic pass. Each batch
+/// is bounded; one batch bounds total prune time for the pass and leaves the
+/// rest of the backlog for the next pass (issue #263 review).
+pub const AUDIT_PRUNE_RUNTIME_MAX_BATCHES: u64 = 1;
+
 /// Delete audit events older than `before` in bounded batches. This is the
 /// supported delete path (NIST AU-11; ASVS 14.2.7): each batch enters the
 /// trigger's cooperative retention window in its own transaction. Split-role
 /// deployments call this from the `prune-audit` subcommand under a role that
 /// holds DELETE; the trigger is not an authorization boundary by itself.
+/// This variant drains the full backlog and is intended for operator tooling.
 pub fn prune_ingest_events(client: &mut Client, before: DateTime<Utc>) -> Result<u64, StoreError> {
+    prune_ingest_events_bounded(client, before, None)
+}
+
+/// [`prune_ingest_events`] with an optional batch limit. The runtime passes
+/// [`AUDIT_PRUNE_RUNTIME_MAX_BATCHES`] so one pass has a bounded total cost;
+/// the next scan resumes the backlog.
+pub fn prune_ingest_events_bounded(
+    client: &mut Client,
+    before: DateTime<Utc>,
+    max_batches: Option<u64>,
+) -> Result<u64, StoreError> {
     let mut total = 0u64;
+    let mut batches = 0u64;
     loop {
         let mut transaction = client.transaction()?;
         transaction.batch_execute(&format!(
@@ -596,7 +614,11 @@ pub fn prune_ingest_events(client: &mut Client, before: DateTime<Utc>) -> Result
         )?;
         transaction.commit()?;
         total += deleted;
+        batches += 1;
         if deleted < AUDIT_PRUNE_BATCH_SIZE as u64 {
+            break;
+        }
+        if max_batches.is_some_and(|limit| batches >= limit) {
             break;
         }
     }

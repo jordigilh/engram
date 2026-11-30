@@ -16,8 +16,9 @@ use crate::reconcile::{reconcile, Reconciliation};
 use crate::scan::{scan_source_with_shutdown, ScanError};
 use crate::sink::{HindsightSink, SinkError};
 use crate::store::{
-    apply_reconciliation, connect, count_drain_jobs, load_manifest, migrate, prune_ingest_events,
-    record_ingest_event, upsert_source, ApplySummary, DrainCounts, RecoveryReport, StoreError,
+    apply_reconciliation, connect, count_drain_jobs, load_manifest, migrate,
+    prune_ingest_events_bounded, record_ingest_event, upsert_source, ApplySummary, DrainCounts,
+    RecoveryReport, StoreError, AUDIT_PRUNE_RUNTIME_MAX_BATCHES,
 };
 use crate::transcript::{discover_transcripts, TranscriptError};
 use crate::transcript_ingest::{
@@ -285,7 +286,7 @@ impl Runtime {
                 self.config.audit_retention_days
             )))
         })?;
-        prune_ingest_events(client, cutoff)?;
+        prune_ingest_events_bounded(client, cutoff, Some(AUDIT_PRUNE_RUNTIME_MAX_BATCHES))?;
         Ok(())
     }
 

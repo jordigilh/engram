@@ -138,6 +138,9 @@ pub struct GitScanState {
     generations: Vec<(PathBuf, u64)>,
     pulling: bool,
     dirty: bool,
+    /// Dirty longer than the deferral TTL: scan may run, but deletions must be
+    /// suppressed until a successful pull proves the worktree is complete.
+    stale_dirty: bool,
 }
 
 impl GitScanState {
@@ -147,6 +150,10 @@ impl GitScanState {
             || self.dirty
             || after.dirty
             || self.generations != after.generations
+    }
+
+    pub fn stale_dirty(&self) -> bool {
+        self.stale_dirty
     }
 }
 
@@ -392,7 +399,7 @@ fn redact(text: &str) -> String {
     static PATTERNS: OnceLock<(Regex, Regex, Regex, Regex)> = OnceLock::new();
     let (url_userinfo, bearer, basic, secret) = PATTERNS.get_or_init(|| {
         (
-            Regex::new(r"(?i)(https?://)[^/\s@]+@").expect("url userinfo regex"),
+            Regex::new(r"(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@").expect("url userinfo regex"),
             Regex::new(r"(?i)(bearer\s+)[A-Za-z0-9._~+/\-]+=*").expect("bearer regex"),
             Regex::new(r"(?i)(basic\s+)[A-Za-z0-9+/=]+").expect("basic regex"),
             Regex::new(
@@ -536,8 +543,6 @@ pub struct GitSync {
     /// One in-process writer per root even when two projects list the same
     /// checkout. Cross-process safety remains a single-writer deployment rule.
     root_locks: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
-    /// Serializes pulls whose roots may overlap (parent repo + nested repo).
-    pull_lock: Mutex<()>,
     /// A timeout or shutdown kill can leave a partially rewritten checkout.
     /// Keep scans deferred for that root until a later pull completes or the
     /// bounded deferral window expires.
@@ -568,7 +573,6 @@ impl GitSync {
             runner,
             generations: Mutex::new(generations),
             root_locks: Mutex::new(root_locks),
-            pull_lock: Mutex::new(()),
             dirty: Mutex::new(HashMap::new()),
             metrics: GitSyncMetrics::default(),
         }
@@ -598,28 +602,24 @@ impl GitSync {
             .cloned()
     }
 
-    fn root_lock(&self, root: &Path) -> Option<Arc<Mutex<()>>> {
-        self.root_locks
+    fn overlapping_locks(&self, root: &Path) -> Vec<Arc<Mutex<()>>> {
+        let mut locks: Vec<(PathBuf, Arc<Mutex<()>>)> = self
+            .root_locks
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .get(root)
-            .cloned()
+            .iter()
+            .filter(|(candidate, _)| paths_overlap(root, candidate))
+            .map(|(path, lock)| (path.clone(), Arc::clone(lock)))
+            .collect();
+        locks.sort_by(|left, right| left.0.cmp(&right.0));
+        locks.into_iter().map(|(_, lock)| lock).collect()
     }
 
     fn root_dirty(&self, root: &Path) -> bool {
-        let mut dirty = self.dirty.lock().unwrap_or_else(|error| error.into_inner());
-        match dirty.get(root).copied() {
-            Some(since) if since.elapsed() < DIRTY_DEFER_TTL => true,
-            Some(_) => {
-                dirty.remove(root);
-                eprintln!(
-                    "engram-ingest: git sync dirty window expired for {}; resuming scan",
-                    root.display()
-                );
-                false
-            }
-            None => false,
-        }
+        self.dirty
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains_key(root)
     }
 
     /// Snapshot all git roots that can affect a scan of `scan_root`. A parent
@@ -642,22 +642,16 @@ impl GitSync {
                 }
             }
         }
+        let mut stale_dirty = false;
         {
-            let mut guards = self.dirty.lock().unwrap_or_else(|error| error.into_inner());
-            guards.retain(|root, since| {
-                if since.elapsed() >= DIRTY_DEFER_TTL {
-                    eprintln!(
-                        "engram-ingest: git sync dirty window expired for {}; resuming scan",
-                        root.display()
-                    );
-                    false
-                } else {
-                    true
-                }
-            });
-            for root in guards.keys() {
+            let guards = self.dirty.lock().unwrap_or_else(|error| error.into_inner());
+            for (root, since) in guards.iter() {
                 if paths_overlap(scan_root, root) {
-                    dirty = true;
+                    if since.elapsed() < DIRTY_DEFER_TTL {
+                        dirty = true;
+                    } else {
+                        stale_dirty = true;
+                    }
                 }
             }
         }
@@ -666,6 +660,7 @@ impl GitSync {
             generations,
             pulling,
             dirty,
+            stale_dirty,
         }
     }
 
@@ -738,19 +733,23 @@ impl GitSync {
                 });
                 continue;
             }
-            let Some(root_lock) = self.root_lock(root) else {
+            let locks = self.overlapping_locks(root);
+            if locks.is_empty() {
                 continue;
-            };
-            let _root_guard = root_lock.lock().unwrap_or_else(|error| error.into_inner());
+            }
+            let _guards: Vec<_> = locks
+                .iter()
+                .map(|lock| lock.lock().unwrap_or_else(|error| error.into_inner()))
+                .collect();
+            if shutdown.is_some_and(Shutdown::is_cancelled) {
+                cancelled_pass = true;
+                break;
+            }
             let generation = self
                 .root_generation(root)
                 .unwrap_or_else(|| Arc::new(AtomicU64::new(0)));
             generation.fetch_add(1, Ordering::SeqCst);
             attempted += 1;
-            let _pull_guard = self
-                .pull_lock
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
             let started = Instant::now();
             let result = self.runner.pull(root, GIT_PULL_TIMEOUT, shutdown);
             let occurred_at = Utc::now();
@@ -997,6 +996,8 @@ mod tests {
         assert!(!query.contains("glpat-secret"), "{query}");
         let basic = redact("Authorization: Basic dXNlcjpwYXNz");
         assert!(!basic.contains("dXNlcjpwYXNz"), "{basic}");
+        let ssh = redact("ssh://user:secret@example.com/repo");
+        assert!(!ssh.contains("secret"), "{ssh}");
         let long = "x".repeat(MAX_DETAIL_CHARS + 20);
         let bounded = truncate_detail(long);
         assert_eq!(bounded.chars().count(), MAX_DETAIL_CHARS + 1);
@@ -1319,7 +1320,8 @@ mod tests {
     #[test]
     fn process_runner_times_out_and_kills_the_group() {
         let base = temp_dir("timeout");
-        let program = script(&base, "sleep 5");
+        let pid_path = base.join("pid");
+        let program = script(&base, &format!("echo $$ > {}; sleep 5", pid_path.display()));
         let runner = ProcessGitRunner::with_program(program);
         let started = Instant::now();
         let error = runner
@@ -1328,6 +1330,17 @@ mod tests {
             .to_string();
         assert!(error.contains("timed out"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(50));
+        let pid: i32 = std::fs::read_to_string(&pid_path)
+            .expect("pid file")
+            .trim()
+            .parse()
+            .expect("pid");
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(
+            !alive,
+            "the process group must be killed, pid {pid} survived"
+        );
         let _ = std::fs::remove_dir_all(base);
     }
 

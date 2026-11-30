@@ -271,6 +271,9 @@ impl Runtime {
         // backfill/live startup pass. This runs before the ledger connection so
         // repository freshness does not depend on Postgres availability.
         log_git_outcomes(&self.git_sync.sync_all(shutdown));
+        if shutdown.is_some_and(Shutdown::is_cancelled) {
+            return Err(RuntimeError::Cancelled);
+        }
         // Migrations get their own connection with the ledger guard's own
         // generous lock budget; the scan connection then gets tight timeouts.
         let mut migration = connect(&self.config.database_url)?;
@@ -429,7 +432,8 @@ impl Runtime {
                 }));
             }
         };
-        if git_state.overlaps(&self.git_sync.scan_state(&source.root)) {
+        let after_git_state = self.git_sync.scan_state(&source.root);
+        if git_state.overlaps(&after_git_state) || after_git_state.stale_dirty() {
             return Ok(Some(SourceOutcome::Deferred {
                 project: source.project.clone(),
                 tag: source.tag.clone(),
@@ -587,7 +591,8 @@ impl Runtime {
                 }));
             }
         };
-        if git_state.overlaps(&self.git_sync.scan_state(&source.root)) {
+        let after_git_state = self.git_sync.scan_state(&source.root);
+        if git_state.overlaps(&after_git_state) {
             return Ok(Some(SourceOutcome::Deferred {
                 project: source.project.clone(),
                 tag: source.tag.clone(),
@@ -612,7 +617,20 @@ impl Runtime {
                 ),
             }));
         }
-        let plan: Reconciliation = reconcile(&manifest, &files, crate::ledger::LAYOUT_VERSION);
+        let mut plan: Reconciliation = reconcile(&manifest, &files, crate::ledger::LAYOUT_VERSION);
+        if after_git_state.stale_dirty() {
+            // The deferral TTL expired while a pull was still failing. Allow
+            // retains to keep the project fresh, but never turn a possibly
+            // partial worktree into Hindsight deletes.
+            plan.deletes.clear();
+            plan.removed_files.clear();
+            plan.stats.deleted_chunks = 0;
+            plan.stats.tombstoned_files = 0;
+            eprintln!(
+                "engram-ingest: git sync still dirty for {}; applying retains without deletes",
+                source.root.display()
+            );
+        }
         match apply_reconciliation(client, source_id, &plan, Utc::now()) {
             Ok(summary) => Ok(Some(SourceOutcome::Applied {
                 project: source.project.clone(),

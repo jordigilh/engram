@@ -483,11 +483,13 @@ submodules is accepted).
   a timeout/shutdown kill defers the scan. The check covers every configured
   git root that overlaps the scanned source root through canonicalized paths
   (ancestor, descendant, or symlink alias). A dirty root retries after 60 s
-  instead of waiting the full sync interval; the deferral is bounded to 15 min
-  so a persistent timeout cannot stall ingestion forever. Cross-process safety
-  requires one writer per root; remove `git-sync` from the Python service before
-  enabling the native flag on the same checkout. This prevents `git pull` from
-  producing Hindsight deletes for worktree churn.
+  instead of waiting the full sync interval; after 15 min the scan resumes with
+  retains but **without deletes** until a successful pull clears the dirty
+  state. Overlapping roots take their locks in canonical order, so disjoint
+  projects still pull independently. Cross-process safety requires one writer
+  per root; remove `git-sync` from the Python service before enabling the native
+  flag on the same checkout. This prevents `git pull` from producing Hindsight
+  deletes for worktree churn.
 - `engram_ingest_git_sync_total{project,outcome}` and
   `engram_ingest_git_sync_last_success_timestamp_seconds{project}` are exposed
   through the runtime metrics output and the CLI exit snapshot. The freshness

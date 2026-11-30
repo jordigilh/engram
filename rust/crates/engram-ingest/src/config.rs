@@ -168,12 +168,13 @@ impl RuntimeConfig {
             let git_sync_seconds = table
                 .git_sync_seconds
                 .or(document.defaults.git_sync_seconds)
-                .unwrap_or(DEFAULT_GIT_SYNC_SECONDS);
-            if git_sync_seconds == 0 {
+                .unwrap_or(DEFAULT_GIT_SYNC_SECONDS as i64);
+            if git_sync_seconds <= 0 {
                 return Err(ConfigError::Invalid(format!(
                     "project {project:?} setting 'git_sync_seconds' must be positive"
                 )));
             }
+            let git_sync_seconds = git_sync_seconds as u64;
 
             let project_hindsight = table
                 .hindsight_url
@@ -934,7 +935,7 @@ struct DefaultsTable {
     concurrency: Option<usize>,
     allow_empty_root: Option<bool>,
     git_sync: Option<bool>,
-    git_sync_seconds: Option<u64>,
+    git_sync_seconds: Option<i64>,
     #[serde(default)]
     transcripts: Option<bool>,
     #[serde(default)]
@@ -958,7 +959,7 @@ struct ProjectTable {
     hindsight_url: Option<String>,
     pg_dsn: Option<String>,
     git_sync: Option<bool>,
-    git_sync_seconds: Option<u64>,
+    git_sync_seconds: Option<i64>,
     #[serde(default)]
     sources: Vec<SourceTable>,
     #[serde(default)]
@@ -1159,6 +1160,28 @@ docs_include = ["**/*.md"]
         );
         let config = load(&path, &["example"], &HashMap::new()).expect("load");
         assert!(config.git_sync.is_empty());
+    }
+
+    #[test]
+    fn git_sync_negative_default_can_be_replaced_by_a_valid_project_value() {
+        let (_dir, path) = write_config(
+            r#"
+[defaults]
+git_sync_seconds = -1
+
+[projects.example]
+docs_bank = "example-docs"
+git_sync = true
+git_sync_seconds = 600
+
+[[projects.example.sources]]
+tag = "docs"
+root = "checkout"
+docs_include = ["**/*.md"]
+"#,
+        );
+        let config = load(&path, &["example"], &HashMap::new()).expect("load");
+        assert_eq!(config.git_sync[0].interval, Duration::from_secs(600));
     }
 
     #[test]

@@ -18,10 +18,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, OnceLock};
+
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -210,6 +212,7 @@ impl GitRunner for ProcessGitRunner {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "/bin/false")
             .env("GIT_EDITOR", "true");
         // A service must never inherit a caller's alternate repository. The
         // checkout under `root` is the only intended target.
@@ -237,25 +240,32 @@ impl GitRunner for ProcessGitRunner {
                 return Err(GitPullError::Failed(format!("cannot run git: {error}")));
             }
         };
-        let stderr = child
+        let mut stderr = child
             .stderr
             .take()
-            .expect("stderr is piped for the reader thread");
-        let (sender, reader) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = sender.send(read_bounded(stderr));
-        });
+            .expect("stderr is piped for the drain loop");
+        set_nonblocking(&stderr).map_err(|error| {
+            GitPullError::Failed(format!("cannot set git stderr nonblocking: {error}"))
+        })?;
+        let mut captured = Vec::new();
+        let mut partial_hint = false;
         let deadline = Instant::now() + timeout;
         loop {
+            drain_stderr(&mut stderr, &mut captured, &mut partial_hint);
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    let detail = receive_reader(&reader);
+                    // The child exited; drain whatever is still buffered before
+                    // classifying. A descendant may still hold the write end,
+                    // but the pipe is nonblocking so this cannot hang.
+                    drain_stderr(&mut stderr, &mut captured, &mut partial_hint);
+                    let detail = finish_stderr(&captured);
                     return if status.success() {
                         Ok(())
                     } else {
-                        Err(classify_failure(format!(
-                            "git pull exited {status}: {detail}"
-                        )))
+                        Err(classify_failure(
+                            format!("git pull exited {status}: {detail}"),
+                            partial_hint,
+                        ))
                     };
                 }
                 Ok(None) => {}
@@ -285,12 +295,16 @@ impl GitRunner for ProcessGitRunner {
     }
 }
 
-fn classify_failure(detail: String) -> GitPullError {
+fn classify_failure(detail: String, partial_hint: bool) -> GitPullError {
     let lower = detail.to_ascii_lowercase();
     // Only failures that can happen while git is rewriting the checkout are
     // treated as partial. Everything else (auth, DNS, non-fast-forward,
     // missing remote) is a completed refusal and leaves the worktree usable.
-    let partial = lower.contains("unable to write")
+    // `partial_hint` is computed from the full drained stream, not the bounded
+    // display detail, so a write failure after the retained prefix still marks
+    // the root dirty.
+    let partial = partial_hint
+        || lower.contains("unable to write")
         || lower.contains("could not write")
         || lower.contains("unable to create file")
         || lower.contains("unable to unlink")
@@ -303,6 +317,57 @@ fn classify_failure(detail: String) -> GitPullError {
     }
 }
 
+fn contains_partial_hint(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("unable to write")
+        || lower.contains("could not write")
+        || lower.contains("unable to create file")
+        || lower.contains("unable to unlink")
+        || lower.contains("index file")
+}
+
+fn drain_stderr(pipe: &mut ChildStderr, captured: &mut Vec<u8>, partial_hint: &mut bool) {
+    let mut buffer = [0u8; 4096];
+    loop {
+        match pipe.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                let chunk = &buffer[..read];
+                if !*partial_hint {
+                    *partial_hint = contains_partial_hint(&String::from_utf8_lossy(chunk));
+                }
+                if captured.len() < MAX_STDERR_BYTES as usize {
+                    let remaining = MAX_STDERR_BYTES as usize - captured.len();
+                    captured.extend_from_slice(&chunk[..read.min(remaining)]);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(_) => break,
+        }
+    }
+}
+
+fn finish_stderr(captured: &[u8]) -> String {
+    truncate_detail(redact(String::from_utf8_lossy(captured).trim()))
+}
+
+#[cfg(unix)]
+fn set_nonblocking(pipe: &ChildStderr) -> std::io::Result<()> {
+    let flags = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_nonblocking(_pipe: &ChildStderr) -> std::io::Result<()> {
+    Ok(())
+}
+
 fn kill_child(child: &mut Child) {
     #[cfg(unix)]
     {
@@ -313,34 +378,6 @@ fn kill_child(child: &mut Child) {
         }
     }
     let _ = child.kill();
-}
-
-fn read_bounded(mut reader: impl Read) -> String {
-    let mut bytes = Vec::new();
-    let mut buffer = [0u8; 4096];
-    loop {
-        match reader.read(&mut buffer) {
-            Ok(0) | Err(_) => break,
-            Ok(read) => {
-                if bytes.len() < MAX_STDERR_BYTES as usize {
-                    let remaining = MAX_STDERR_BYTES as usize - bytes.len();
-                    bytes.extend_from_slice(&buffer[..read.min(remaining)]);
-                }
-                // Keep draining after the cap so the child never blocks on a
-                // full pipe, but never grow the retained buffer.
-            }
-        }
-    }
-    String::from_utf8_lossy(&bytes).trim().to_string()
-}
-
-fn receive_reader(reader: &Receiver<String>) -> String {
-    // Do not wait forever for a backgrounded hook/credential helper that
-    // inherited the pipe after git exited. The retained detail is bounded.
-    let text = reader
-        .recv_timeout(Duration::from_secs(1))
-        .unwrap_or_default();
-    truncate_detail(redact(&text))
 }
 
 fn truncate_detail(mut detail: String) -> String {
@@ -1154,23 +1191,36 @@ mod tests {
     #[test]
     fn completed_failure_is_partial_only_when_git_did_not_refuse_up_front() {
         assert!(matches!(
-            classify_failure("fatal: Not possible to fast-forward, aborting.".to_string()),
+            classify_failure(
+                "fatal: Not possible to fast-forward, aborting.".to_string(),
+                false
+            ),
             GitPullError::Failed(_)
         ));
         assert!(matches!(
-            classify_failure("error: Your local changes would be overwritten".to_string()),
+            classify_failure(
+                "error: Your local changes would be overwritten".to_string(),
+                false
+            ),
             GitPullError::Failed(_)
         ));
         assert!(matches!(
-            classify_failure("fatal: not a git repository (or any parent)".to_string()),
+            classify_failure(
+                "fatal: not a git repository (or any parent)".to_string(),
+                false
+            ),
             GitPullError::Failed(_)
         ));
         assert!(matches!(
-            classify_failure("Permission denied (publickey).".to_string()),
+            classify_failure("Permission denied (publickey).".to_string(), false),
             GitPullError::Failed(_)
         ));
         assert!(matches!(
-            classify_failure("fatal: unable to write new index file".to_string()),
+            classify_failure("fatal: unable to write new index file".to_string(), false),
+            GitPullError::FailedPartial(_)
+        ));
+        assert!(matches!(
+            classify_failure("truncated".to_string(), true),
             GitPullError::FailedPartial(_)
         ));
     }

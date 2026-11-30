@@ -262,10 +262,12 @@ backout before dropping anything.
 - Structural pattern search is the accepted drop (#259 / G4), and the legacy
   `engram_code_pattern_search` registration is removed with
   `src/engram/search/*` in #232.
-- Git sync has a Rust owner: `engram-ingest --git-sync` (#272). The
-  accepted-drop option is rejected (#259 / G3); remove the Python app only
-  after the project moves to native ingestion (G5) and the roots are not pulled
-  by both processes.
+- Git sync has a Rust owner: `engram-ingest --git-sync` or
+  `--git-sync-project <name>` (#272). The accepted-drop option is rejected
+  (#259 / G3). Before treating the gate as complete, record the project→native
+  selector mapping and confirm the native group exists; remove the Python
+  `git-sync` app **before** enabling native pulls on the same roots so both
+  processes never pull one checkout.
 - Rollback to the last Python artifact is documented and tested, or the window
   is explicitly closed.
 

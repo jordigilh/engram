@@ -593,6 +593,9 @@ pub fn prune_ingest_events_bounded(
     before: DateTime<Utc>,
     max_batches: Option<u64>,
 ) -> Result<u64, StoreError> {
+    if max_batches == Some(0) {
+        return Ok(0);
+    }
     let mut total = 0u64;
     let mut batches = 0u64;
     loop {

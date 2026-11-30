@@ -1332,6 +1332,9 @@ fn document_format_check_and_append_only_audit_events() {
             &[&source, &bulk],
         )
         .expect("bulk expired events");
+    let pruned = prune_ingest_events_bounded(&mut client, Utc::now() - Duration::days(90), Some(0))
+        .expect("zero batches is a no-op");
+    assert_eq!(pruned, 0);
     let pruned = prune_ingest_events_bounded(&mut client, Utc::now() - Duration::days(90), Some(1))
         .expect("one bounded batch");
     assert_eq!(pruned, AUDIT_PRUNE_BATCH_SIZE as u64);

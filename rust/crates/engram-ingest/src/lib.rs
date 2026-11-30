@@ -101,7 +101,8 @@ pub use store::{
     recover_expired_leases_in_bank, recover_expired_leases_outside_banks,
     redrive_dead_transcript_jobs, refresh_transcript_watermark, save_issue_cursor, upsert_source,
     ApplySummary, ClaimedJob, DrainCounts, FailDisposition, IssueCursor, PendingInvalidation,
-    RecoveryReport, StoreError, TranscriptWatermark, TranscriptWatermarkUpdate, RECOVERY_BATCH,
+    RecoveryReport, StoreError, TranscriptWatermark, TranscriptWatermarkUpdate,
+    AUDIT_PRUNE_BATCH_SIZE, RECOVERY_BATCH,
 };
 pub use synthesis::{
     analyze, split_sentences, synthesize_document, Analysis, Stats, Synthesis, SynthesisError,

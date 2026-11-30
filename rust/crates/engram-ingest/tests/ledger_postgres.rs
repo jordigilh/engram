@@ -9,7 +9,8 @@ use engram_ingest::{
     apply_reconciliation, claim_job, complete_job, connect, fail_job, heartbeat_job, load_manifest,
     migrate, plan_document, prune_ingest_events, reconcile, record_ingest_event,
     recover_expired_leases, recover_expired_leases_for_banks, recover_expired_leases_in_bank,
-    upsert_source, ContentHash, IngestEvent, ScannedFile, SourceRecord, StoreError, LAYOUT_VERSION,
+    upsert_source, ContentHash, IngestEvent, ScannedFile, SourceRecord, StoreError,
+    AUDIT_PRUNE_BATCH_SIZE, LAYOUT_VERSION,
 };
 use postgres::Client;
 
@@ -1316,6 +1317,32 @@ fn document_format_check_and_append_only_audit_events() {
         .collect();
     assert_eq!(remaining, vec![recent_id]);
     assert!(!remaining.contains(&old_id));
+
+    // Multiple bounded batches still remove the whole expired backlog and
+    // commit progress between batches.
+    let bulk = AUDIT_PRUNE_BATCH_SIZE + 1;
+    client
+        .execute(
+            "INSERT INTO engram_ingest.ingest_events
+                 (source_id, event_type, relative_path, content_sha256, size_bytes,
+                  error_class, detail, occurred_at)
+             SELECT $1, 'document_rejected', 'bulk-' || value::text || '.pdf', NULL, 1,
+                    'pdf_parse', 'bulk', now() - interval '120 days'
+               FROM generate_series(1, $2::bigint) AS value",
+            &[&source, &bulk],
+        )
+        .expect("bulk expired events");
+    let pruned =
+        prune_ingest_events(&mut client, Utc::now() - Duration::days(90)).expect("batched prune");
+    assert_eq!(pruned, bulk as u64);
+    let remaining: i64 = client
+        .query_one(
+            "SELECT count(*) FROM engram_ingest.ingest_events WHERE id = $1",
+            &[&recent_id],
+        )
+        .expect("recent retained")
+        .get(0);
+    assert_eq!(remaining, 1);
 
     truncate(&mut client);
 }

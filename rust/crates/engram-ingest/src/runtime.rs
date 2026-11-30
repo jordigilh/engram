@@ -244,11 +244,14 @@ impl Runtime {
         // generous lock budget; the scan connection then gets tight timeouts.
         let mut migration = connect(&self.config.database_url)?;
         migrate(&mut migration)?;
-        if let Err(error) = self.prune_audit_retention(&mut migration) {
+        drop(migration);
+        // Prune on the scan connection: it has bounded statement/lock timeouts,
+        // unlike the migration connection where `migrate` sets statement_timeout
+        // to 0. A large backlog must not delay startup unboundedly.
+        let mut client = self.connect_for_scan()?;
+        if let Err(error) = self.prune_audit_retention(&mut client) {
             eprintln!("engram-ingest: audit retention prune failed: {error}");
         }
-        drop(migration);
-        let mut client = self.connect_for_scan()?;
         let outcomes = self.scan_sources(&mut client, shutdown)?;
         Ok(PrepareReport { outcomes })
     }

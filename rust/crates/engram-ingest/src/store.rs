@@ -563,20 +563,44 @@ pub fn record_ingest_event(
     Ok(row.get(0))
 }
 
-/// Delete audit events older than `before`. This is the supported delete path
-/// (NIST AU-11; ASVS 14.2.7): it enters the trigger's cooperative retention
-/// window in the same transaction. Split-role deployments call this from the
-/// `prune-audit` subcommand under a role that holds DELETE; the trigger is not
-/// an authorization boundary by itself.
+/// Maximum rows removed per retention transaction. Each batch commits, so a
+/// large backlog makes progress even if a later batch hits the statement
+/// timeout (issue #263 review).
+pub const AUDIT_PRUNE_BATCH_SIZE: i64 = 1_000;
+/// Per-batch statement budget; below the scan connection's 30 s timeout.
+const AUDIT_PRUNE_STATEMENT_TIMEOUT: &str = "25s";
+
+/// Delete audit events older than `before` in bounded batches. This is the
+/// supported delete path (NIST AU-11; ASVS 14.2.7): each batch enters the
+/// trigger's cooperative retention window in its own transaction. Split-role
+/// deployments call this from the `prune-audit` subcommand under a role that
+/// holds DELETE; the trigger is not an authorization boundary by itself.
 pub fn prune_ingest_events(client: &mut Client, before: DateTime<Utc>) -> Result<u64, StoreError> {
-    let mut transaction = client.transaction()?;
-    transaction.batch_execute("SET LOCAL engram_ingest.audit_retention = 'on'")?;
-    let deleted = transaction.execute(
-        "DELETE FROM engram_ingest.ingest_events WHERE occurred_at < $1",
-        &[&before],
-    )?;
-    transaction.commit()?;
-    Ok(deleted)
+    let mut total = 0u64;
+    loop {
+        let mut transaction = client.transaction()?;
+        transaction.batch_execute(&format!(
+            "SET LOCAL engram_ingest.audit_retention = 'on';
+             SET LOCAL statement_timeout = '{AUDIT_PRUNE_STATEMENT_TIMEOUT}';
+             SET LOCAL lock_timeout = '5s'"
+        ))?;
+        let deleted = transaction.execute(
+            "DELETE FROM engram_ingest.ingest_events
+              WHERE id IN (
+                  SELECT id FROM engram_ingest.ingest_events
+                   WHERE occurred_at < $1
+                   ORDER BY id
+                   LIMIT $2
+              )",
+            &[&before, &AUDIT_PRUNE_BATCH_SIZE],
+        )?;
+        transaction.commit()?;
+        total += deleted;
+        if deleted < AUDIT_PRUNE_BATCH_SIZE as u64 {
+            break;
+        }
+    }
+    Ok(total)
 }
 
 pub fn load_source_revision(client: &mut Client, source_id: i64) -> Result<i64, StoreError> {

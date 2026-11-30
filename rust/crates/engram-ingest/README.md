@@ -557,7 +557,9 @@ the same `--audit-retention-days` value for every runtime that shares the
 ledger, or omit the flag everywhere. A shorter window in one run would
 otherwise prune events still inside another run's window. `migrate()` + the
 retention prune run at startup, and the periodic scan repeats the prune
-best-effort before processing sources.
+best-effort before processing sources. Deletes run in bounded batches with a
+per-batch statement timeout, so a large backlog commits progress instead of
+timing out as one transaction.
 
 Two privilege paths are supported:
 

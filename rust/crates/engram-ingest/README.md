@@ -41,7 +41,11 @@ discussions/project boards).
 ## Not in this slice
 
 - Filesystem watcher hints. The runtime uses a bounded periodic reconciliation
-  scan; event debounce/hints are a later ingestion slice.
+  scan; event debounce/hints are not required for parity and remain a possible
+  future enhancement. Accepted divergence (#259 / G2): correctness comes from
+  hashing the current file and converging on the next pass; a create/delete
+  wholly between passes is the accepted latency loss. The freshness bound is
+  the configured scan interval (default 300 s, minimum 1 s).
 - OCR for scanned PDFs (the Python path has none today) and pdfplumber's full
   layout algorithm for multi-column/table PDFs. Text-only extraction and the
   fixture-pinned page contract are in this slice.
@@ -50,7 +54,9 @@ discussions/project boards).
   Shadow mode; the `ContradictionResolver`/`MemoryInvalidator` traits stay
   injectable for a later classifier slice, and no external LLM calls or
   dependencies are added.
-- Git sync and CocoIndex/Python removal.
+- Git sync and CocoIndex/Python removal. The git-sync drop is rejected until a
+  native owner or documented deployment-level pull scheduler exists
+  (`docs/audits/2026-11-29-259-parity-closeout.md`, G3).
 - Supervisor-level respawn/restart isolation. The runtime exposes per-slot health
   (`WorkerHandle::health`) and drains on shutdown; restart policy lands with the
   service switch.
@@ -94,8 +100,22 @@ transcripts, service switch, and Python/CocoIndex removal (#232).
   producing one id are rejected as a scan conflict.
 - **Whitespace-only files emit nothing**, matching `process_doc_file`'s early
   return. Previously retained chunks are not deleted.
+- **Heading-less chunk ids renumber on edit.** This is the accepted #259 / G1
+  exception: the base id is stable, `chunk{i}` keys follow position, and
+  reconciliation re-emits every chunk of the changed document (file-scoped)
+  while tombstoning vanished ids; Hindsight skips unchanged same-id content and
+  per-chunk retain skipping is deferred. An
+  oversized section follows the same positional rule for bare `part{n}` (empty
+  key) and `{key}-part{n}` (hashed heading); only the heading-derived prefix is
+  stable. A content-addressed rekey needs a separate bank reindex; the behavior
+  is pinned by
+  `tests/parity.rs::headingless_chunk_ids_renumber_but_heading_ids_stay_stable`,
+  `tests/parity.rs::heading_part_suffixes_are_positional_inside_an_oversized_section`,
+  `tests/parity.rs::empty_key_part_suffixes_are_positional`, and
+  `tests/parity.rs::oversized_preamble_part_suffixes_are_positional`.
 - **`source=cocoindex` metadata is preserved** by contract
-  (`docs/COCOINDEX_DEPRECATION.md:98`) until a bank reindex changes the value.
+  (`docs/COCOINDEX_DEPRECATION.md`, "Docs") until a bank reindex changes the
+  value.
 - **Banks are explicit and immutable per source.** `sources.bank_id` comes from
   the configured docs bank; the v3 migration never guesses one. A failed bank
   guard stops `migrate()`/worker startup with an actionable message, and changing
@@ -176,7 +196,7 @@ transcripts, service switch, and Python/CocoIndex removal (#232).
 - **Discussion comments are first-ten-raw.** The first ten GraphQL comment
   nodes are selected, then body length and the literal `[bot]` suffix are
   checked. Surviving comments are renumbered, exactly like Python. A bot login
-  without the suffix such as `praxis-bot` remains eligible.
+  without the suffix such as `example-bot` remains eligible.
 - **Discussions paginate and prove stability before deleting.** A truncated
   limit disables deletions; multi-page results require two matching ordered
   identity passes.
@@ -368,7 +388,7 @@ docs_bank = "example-docs"                       # or a unique banks entry endin
 # [[projects.example.sources]] entry.
 transcripts = true
 transcript_bank = "example-transcripts"
-workspace_prefixes = ["Users-jgil-src-example-"]
+workspace_prefixes = ["Users-example-src-example-"]
 
 [projects.example.paths]
 transcripts_dir = "~/.cursor/projects"

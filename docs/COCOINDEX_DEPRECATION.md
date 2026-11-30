@@ -3,6 +3,10 @@
 Status: **code search is retired; ingestion still runs on CocoIndex.** This
 document defines what "retire CocoIndex" means. It is deployment-agnostic:
 enumerate your own routes, services, and state paths with the checks below.
+The #259 parity decisions (accepted heading-less renumbering, accepted watcher
+latency, accepted structural-search drop, and the still-open git-sync and
+cutover gates) are recorded in
+`docs/audits/2026-11-29-259-parity-closeout.md`.
 
 ## What CocoIndex is
 
@@ -53,10 +57,16 @@ code index for clients.
 
 Known gaps:
 
-- Structural pattern search (`engram_code_pattern_search`) has no zvec
-  replacement. Serena's `search_for_pattern` covers literal/regex searches
-  only on routes that mount Serena. This is an explicit drop unless a Rust
-  owner is chosen.
+- Structural pattern search (`engram_code_pattern_search`, tree-sitter
+  AST-shape matching) is an explicit accepted drop (#259 / G4). Usage stopped
+  before the code route retirement: 1,440 calls across
+  `cocoindex_pattern_search` and every `*_code_pattern_search`, none after
+  2026-11-02T23:07:44, against 29,682 literal/regex `search_for_pattern`
+  calls, 532 `zvec_grep_rg` calls, and 22,296 `zvec_grep_search` calls. The
+  replacement surface is `search_for_pattern`/`zvec_grep_rg` for literal and
+  regex lookup plus semantic/codegraph search; "find code shaped like this
+  example" is the accepted residual loss. The exact filter is in
+  `docs/audits/2026-11-29-259-parity-closeout.md`.
 - `src/engram/search/*` is shipped as the standalone
   `engram-search-configured` server and entry point; the Rust gateway does not
   mount it, but a legacy Python registry can.
@@ -232,8 +242,11 @@ backout before dropping anything.
 - No runtime import of `cocoindex`; `pyproject.toml` no longer depends on it.
 - No reader or writer of `cocoindex.*` tables.
 - Docs, issues, and transcript paragraphs reach Hindsight with the same stable
-  IDs on a replay fixture; edits rewrite only affected chunks. Heading-less
-  docs/PDFs are the known exception until a stable replacement key exists.
+  IDs on a replay fixture; edits rewrite only affected chunks. Positional IDs
+  are the accepted exception (#259 / G1): heading-less `chunk{i}`, empty-key
+  `part{n}`, and oversized hashed-section `{key}-part{n}`. See the decision
+  record for the full class. Issue comment ordinal drift remains the separate
+  accepted behavior documented under Issues.
 - Source deletion removes the corresponding Hindsight documents (new tombstone
   behavior, with tests).
 - Transcript watermarks survive restart and do not duplicate windows.
@@ -241,10 +254,11 @@ backout before dropping anything.
 - Code-search leftovers (`engram-search-configured`, `src/engram/search/*`,
   `code_overlay*`, call-graph cache, and the code-search templates) are deleted
   or re-pointed to zvec.
-- Structural pattern search either has a Rust owner or is recorded as an
-  accepted drop, and the legacy `engram_code_pattern_search` registration is
-  removed.
-- Git sync either has a Rust owner or is recorded as an accepted drop.
+- Structural pattern search is the accepted drop (#259 / G4), and the legacy
+  `engram_code_pattern_search` registration is removed with
+  `src/engram/search/*` in #232.
+- Git sync has a Rust owner or a documented deployment-level pull scheduler.
+  The accepted-drop option is rejected (#259 / G3).
 - Rollback to the last Python artifact is documented and tested, or the window
   is explicitly closed.
 
@@ -254,9 +268,26 @@ backout before dropping anything.
   it, while preserving transcript invalidate-only-in-live semantics.
 - Retain failure is currently silent and watermarks advance anyway.
 - Heading-less docs/PDFs use positional `chunk{i}` keys and will renumber on
-  edits; define a stable key or accept it.
-- Structural pattern search and git-sync currently have no Rust owner; both
-  must be implemented or explicitly dropped before the removal gate.
+  edits. Accepted (#259 / G1): the base id stays stable and reconciliation
+  re-emits every chunk of the changed document (file-scoped) while tombstoning
+  vanished ids; Hindsight skips unchanged same-id content and per-chunk retain
+  skipping is deferred. Chunk ids still churn. A
+  content-addressed rekey would require a separate bank reindex and is not part
+  of parity. Pinned by
+  `tests/parity.rs::headingless_chunk_ids_renumber_but_heading_ids_stay_stable`;
+  positional part suffixes are pinned by
+  `tests/parity.rs::heading_part_suffixes_are_positional_inside_an_oversized_section`,
+  `tests/parity.rs::empty_key_part_suffixes_are_positional`, and
+  `tests/parity.rs::oversized_preamble_part_suffixes_are_positional`.
+- Filesystem changes present during a scan appear up to one scan interval late.
+  Accepted (#259 / G2): the native runtime has no event watcher; periodic
+  SHA-256 reconciliation is the source of truth and repairs a read that raced a
+  write on the next pass. A create/delete wholly between passes is not
+  observed. Default 300 s, supported minimum 1 s.
+- git-sync has no native owner. The drop is **rejected** (#259 / G3): an
+  onboarded project still relies on the Python timer, so the flow cannot be
+  removed until a Rust owner or a documented deployment-level pull scheduler
+  exists.
 - CocoIndex LMDB state is an undocumented memoization format; the Rust ledger
   needs its own manifest, not a byte-compatible port.
 - GitHub/Jira issue serialization, ADF, pagination, rate limits, and

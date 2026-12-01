@@ -571,7 +571,9 @@ pub fn upsert_issue_source(
             let Some(existing_repo) = repo_from_source_root(&root) else {
                 continue;
             };
-            if short_repo(&existing_repo) == short && existing_repo != repo {
+            if short_repo(&existing_repo).eq_ignore_ascii_case(&short)
+                && !existing_repo.eq_ignore_ascii_case(repo)
+            {
                 return Err(StoreError::ScanConflict(format!(
                     "repositories {existing_repo:?} and {repo:?} in bank {:?} both shorten to                      {short:?}; their document ids would collide",
                     source.bank_id

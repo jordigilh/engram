@@ -472,10 +472,10 @@ pub fn validate_bank_streams(streams: &[IssueStream]) -> Result<(), PollError> {
             IssueProvider::GitHub | IssueProvider::GitHubDiscussions
         ) {
             if let Some(repo) = stream.repo.as_deref().filter(|repo| !repo.is_empty()) {
-                let short = short_repo(repo);
+                let short = short_repo(repo).to_ascii_lowercase();
                 let key = (stream.bank_id.clone(), short.clone());
                 if let Some(existing) = repo_short_names.insert(key, repo.to_string()) {
-                    if existing != repo {
+                    if !existing.eq_ignore_ascii_case(repo) {
                         return Err(PollError::Invalid(format!(
                             "repositories {existing:?} and {repo:?} in bank {} both shorten to                              {short:?}; their document ids would collide",
                             stream.bank_id

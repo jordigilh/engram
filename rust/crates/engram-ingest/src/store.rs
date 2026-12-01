@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use crate::audit::IngestEvent;
 use crate::hashing::{ContentHash, HashError};
+use crate::issues::short_repo;
 use crate::jobs::RETRY_BASE_MS;
 use crate::ledger::{
     is_valid_bank_id, Manifest, ManifestChunk, ManifestDocument, RecordState, SourceRecord,
@@ -534,6 +535,71 @@ pub fn upsert_source(client: &mut Client, source: &SourceRecord) -> Result<i64, 
 
 /// Append one ingest audit event (issue #263 / C5). The table trigger refuses
 /// updates and ordinary deletes; retention goes through [`prune_ingest_events`].
+/// Register one issue stream after proving that no other project in the same
+/// bank already owns a repository that shortens to the same document-id stem.
+///
+/// `short_repo` keeps only the last path segment, so `alpha/widget` and
+/// `beta/widget` would both produce `widget-issue-1`. Config validation can
+/// only see the streams selected by one process; two per-project services can
+/// share a bank. This check is ledger-backed and takes a transaction-scoped
+/// advisory lock on the bank + short name, so concurrent starts cannot both
+/// pass before either inserts.
+pub fn upsert_issue_source(
+    client: &mut Client,
+    source: &SourceRecord,
+    repo: Option<&str>,
+) -> Result<i64, StoreError> {
+    let Some(repo) = repo.filter(|repo| !repo.is_empty()) else {
+        return upsert_source(client, source);
+    };
+    let short = short_repo(repo);
+    let lock_key = format!("{}:{}", source.bank_id, short);
+    client.batch_execute("BEGIN")?;
+    let result = (|| {
+        client.execute(
+            "SELECT pg_advisory_xact_lock(hashtext($1)::bigint)",
+            &[&lock_key],
+        )?;
+        let existing = client.query(
+            "SELECT root FROM engram_ingest.sources
+              WHERE bank_id = $1 AND project <> $2
+                AND source_kind IN ('github_issue', 'github_pr', 'github_discussion')",
+            &[&source.bank_id, &source.project],
+        )?;
+        for row in existing {
+            let root: String = row.get(0);
+            let Some(existing_repo) = repo_from_source_root(&root) else {
+                continue;
+            };
+            if short_repo(&existing_repo) == short && existing_repo != repo {
+                return Err(StoreError::ScanConflict(format!(
+                    "repositories {existing_repo:?} and {repo:?} in bank {:?} both shorten to                      {short:?}; their document ids would collide",
+                    source.bank_id
+                )));
+            }
+        }
+        upsert_source(client, source)
+    })();
+    match result {
+        Ok(id) => {
+            client.batch_execute("COMMIT")?;
+            Ok(id)
+        }
+        Err(error) => {
+            let _ = client.batch_execute("ROLLBACK");
+            Err(error)
+        }
+    }
+}
+
+fn repo_from_source_root(root: &str) -> Option<String> {
+    let rest = root
+        .strip_prefix("github:")
+        .or_else(|| root.strip_prefix("github_discussion:"))?;
+    let repo = rest.split(':').next().unwrap_or("");
+    (!repo.is_empty()).then(|| repo.to_string())
+}
+
 pub fn record_ingest_event(
     client: &mut Client,
     source_id: i64,

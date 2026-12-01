@@ -15,7 +15,8 @@ use engram_ingest::git_sync::{GitPullError, GitRunner, GitSync, GitSyncGroup};
 use engram_ingest::runtime::{Runtime, RuntimeError, SourceOutcome};
 use engram_ingest::worker::Shutdown;
 use engram_ingest::{
-    claim_job, connect, count_drain_jobs, migrate, record_ingest_event, ContentHash, IngestEvent,
+    claim_job, connect, count_drain_jobs, migrate, record_ingest_event, upsert_issue_source,
+    ContentHash, GitHubKind, IngestEvent, IssueStream,
 };
 use postgres::Client;
 use support::TestServer;
@@ -2152,4 +2153,53 @@ item_kinds = ["issue"]
     );
     assert!(report.issue_failures[0].contains("cannot read Jira query file"));
     assert_eq!(count_jobs(&mut client, "pending"), 1);
+}
+
+#[test]
+fn cross_service_repo_short_name_collision_is_rejected() {
+    let Some((_url, mut client)) = setup() else {
+        eprintln!("ENGRAM_INGEST_TEST_DATABASE_URL is not set; skipping Postgres harness");
+        return;
+    };
+    let first = IssueStream::github(
+        "first",
+        "shared-issues",
+        "alpha/widget",
+        GitHubKind::Issue,
+        None,
+        100,
+    );
+    upsert_issue_source(&mut client, &first.source_record(), first.repo.as_deref())
+        .expect("first source");
+
+    let colliding = IssueStream::github(
+        "second",
+        "shared-issues",
+        "beta/widget",
+        GitHubKind::Issue,
+        None,
+        100,
+    );
+    let error = upsert_issue_source(
+        &mut client,
+        &colliding.source_record(),
+        colliding.repo.as_deref(),
+    )
+    .expect_err("collision must be rejected across projects");
+    assert!(error.to_string().contains("collide"), "{error}");
+
+    let same_repo = IssueStream::github(
+        "third",
+        "shared-issues",
+        "alpha/widget",
+        GitHubKind::Issue,
+        None,
+        100,
+    );
+    upsert_issue_source(
+        &mut client,
+        &same_repo.source_record(),
+        same_repo.repo.as_deref(),
+    )
+    .expect("same repo may share a bank");
 }

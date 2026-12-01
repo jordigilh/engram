@@ -22,8 +22,8 @@ use crate::scan::{scan_source_with_shutdown, ScanError};
 use crate::sink::{HindsightSink, SinkError};
 use crate::store::{
     apply_reconciliation, connect, count_drain_jobs, load_manifest, migrate,
-    prune_ingest_events_bounded, record_ingest_event, upsert_source, ApplySummary, DrainCounts,
-    RecoveryReport, StoreError, AUDIT_PRUNE_RUNTIME_MAX_BATCHES,
+    prune_ingest_events_bounded, record_ingest_event, upsert_issue_source, upsert_source,
+    ApplySummary, DrainCounts, RecoveryReport, StoreError, AUDIT_PRUNE_RUNTIME_MAX_BATCHES,
 };
 use crate::transcript::{discover_transcripts, TranscriptError};
 use crate::transcript_ingest::{
@@ -371,7 +371,11 @@ impl Runtime {
             // Register the source before the credential check so a skipped
             // stream is visible in the ledger (and to the cutover verifier)
             // instead of disappearing without a trace.
-            let source_id = match upsert_source(client, &stream.source_record()) {
+            let source_id = match upsert_issue_source(
+                client,
+                &stream.source_record(),
+                stream.repo.as_deref(),
+            ) {
                 Ok(source_id) => source_id,
                 Err(error) => {
                     let reason = format!("{label}: cannot register source: {error}");

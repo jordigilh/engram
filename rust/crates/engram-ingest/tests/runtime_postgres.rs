@@ -2261,7 +2261,7 @@ fn cancelled_poll_does_not_apply_or_advance_the_cursor() {
         &transport,
         "token",
         Utc::now(),
-        &|| counter.fetch_add(1, Ordering::SeqCst) >= 3,
+        &|| counter.fetch_add(1, Ordering::SeqCst) >= 4,
     )
     .expect_err("cancelled poll");
     assert!(matches!(error, IssueIngestError::Cancelled), "{error}");

@@ -1,12 +1,18 @@
 # CocoIndex deprecation contract (issue #214)
 
-Status: **code search is retired; ingestion still runs on CocoIndex.** This
-document defines what "retire CocoIndex" means. It is deployment-agnostic:
-enumerate your own routes, services, and state paths with the checks below.
-The #259 parity decisions (accepted heading-less renumbering, accepted watcher
-latency, accepted structural-search drop, and the still-open git-sync and
-cutover gates) are recorded in
-`docs/audits/2026-11-29-259-parity-closeout.md`.
+Status: **code search is retired; ingestion is cut over to native
+`engram-ingest`.** The Python flow services are stopped and disabled on the
+deployment recorded in `docs/audits/2026-11-30-273-native-cutover.md`, but the
+Python artifacts remain installed as the rollback until G6 (#274) closes the
+window. Do not delete them yet (#232).
+
+This document defines what "retire CocoIndex" means. It is
+deployment-agnostic: enumerate your own routes, services, and state paths with
+the checks below. The #259 parity decisions (accepted heading-less
+renumbering, accepted watcher latency, accepted structural-search drop, and the
+git-sync owner) are recorded in
+`docs/audits/2026-11-29-259-parity-closeout.md`; the G5 cutover record is
+`docs/audits/2026-11-30-273-native-cutover.md`.
 
 ## What CocoIndex is
 
@@ -149,6 +155,14 @@ Metadata and tags are provider-specific:
 
 Sink: Hindsight retain API.
 
+Native owner (issue #273): `engram-ingest run` polls every configured
+`issue_sources` entry (GitHub issues/PRs, Jira, discussions, boards) on the
+startup and periodic scan. It reuses `issue_cursors` for ETags, fingerprints,
+and status, isolates a provider failure to that stream, and reads
+`GITHUB_TOKEN`/`GH_TOKEN`/`JIRA_API_TOKEN` from the environment. A cold ledger
+fetches a full snapshot per stream; a rate-limited stream records the error and
+retries on a later pass without planning deletes.
+
 ### Transcripts
 
 - Opt-in only (`--apps transcripts`), never unattended.
@@ -230,9 +244,12 @@ backout before dropping anything.
 2. Prove parity on a frozen fixture: emitted operations, stable IDs, chunk
    text, and metadata; then shadow-run against the Python flows.
 3. Switch ingestion services to Rust and keep Python flows as the rollback for
-   one soak window.
+   one soak window. **Done for the recorded deployment (#273); the soak and
+   rollback rehearsal stay open under G6.**
 4. Disable the flow, watchdog, and watch-sync services; stop running
-   `engram-flows-configured` and `engram-search-configured`.
+   `engram-flows-configured` and `engram-search-configured`. **Flow and watchdog
+   are retired; the watch-mirror refresher stays because docs sources read its
+   mirror worktrees (it is not a flow/search service).**
 5. Remove the Python flow/search code, entry points, tests, CocoIndex
    dependency, launchd/systemd templates, and docs. Archive or drop
    `cocoindex.*` tables and LMDB state only after backup and backout testing.
@@ -241,7 +258,8 @@ backout before dropping anything.
 ## Removal gates
 
 - No enabled service runs `engram-flows-configured` or
-  `engram-search-configured`.
+  `engram-search-configured`. **Satisfied on the #273 deployment**; re-verify
+  with `scripts/verify-native-ingestion.sh` after any change.
 - No flow service passes `--apps code`, and `build_apps` no longer constructs
   the code app.
 - No runtime import of `cocoindex`; `pyproject.toml` no longer depends on it.

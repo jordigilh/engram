@@ -14,6 +14,8 @@ use postgres::Client;
 use crate::audit::AuditMetrics;
 use crate::config::{ConfigError, DocsSource, RuntimeConfig};
 use crate::git_sync::{GitSync, GitSyncHandle, GitSyncOutcome};
+use crate::http::{HttpTransport, ReqwestTransport};
+use crate::issue_poll::{ingest_issue_stream, IssueIngestOutcome};
 use crate::reconcile::{reconcile, Reconciliation};
 use crate::scan::{scan_source_with_shutdown, ScanError};
 use crate::sink::{HindsightSink, SinkError};
@@ -203,6 +205,9 @@ impl SourceOutcome {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PrepareReport {
     pub outcomes: Vec<SourceOutcome>,
+    /// Issue streams that could not run in the startup pass (missing provider
+    /// credential, poll/apply error). Empty means every configured stream ran.
+    pub issue_failures: Vec<String>,
 }
 
 pub struct Runtime {
@@ -210,6 +215,7 @@ pub struct Runtime {
     sink: HindsightSink,
     audit: AuditMetrics,
     git_sync: Arc<GitSync>,
+    issue_transport: Arc<dyn HttpTransport>,
 }
 
 impl Runtime {
@@ -234,16 +240,31 @@ impl Runtime {
         } else {
             Vec::new()
         }));
+        let issue_transport: Arc<dyn HttpTransport> = Arc::new(
+            ReqwestTransport::new(Duration::from_secs(60)).map_err(|error| {
+                RuntimeError::Config(ConfigError::Invalid(format!(
+                    "cannot build the issue-poll HTTP client: {error}"
+                )))
+            })?,
+        );
         Ok(Self {
             config,
             sink,
             audit: AuditMetrics::default(),
             git_sync,
+            issue_transport,
         })
     }
 
     pub fn config(&self) -> &RuntimeConfig {
         &self.config
+    }
+
+    /// Replace the issue-poll transport. Used by the runtime harness so a
+    /// Postgres test never reaches the network.
+    pub fn with_issue_transport(mut self, transport: Arc<dyn HttpTransport>) -> Self {
+        self.issue_transport = transport;
+        self
     }
 
     /// Replace the configured git-sync owner. Used by embedders and the
@@ -287,7 +308,11 @@ impl Runtime {
             eprintln!("engram-ingest: audit retention prune failed: {error}");
         }
         let outcomes = self.scan_sources(&mut client, shutdown)?;
-        Ok(PrepareReport { outcomes })
+        let issue_failures = self.poll_issues(&mut client, shutdown);
+        Ok(PrepareReport {
+            outcomes,
+            issue_failures,
+        })
     }
 
     /// One reconciliation pass without a ledger migration. Used by the
@@ -308,7 +333,86 @@ impl Runtime {
         if let Err(error) = self.prune_audit_retention(&mut client) {
             eprintln!("engram-ingest: audit retention prune failed: {error}");
         }
-        self.scan_sources(&mut client, shutdown)
+        let outcomes = self.scan_sources(&mut client, shutdown)?;
+        for failure in self.poll_issues(&mut client, shutdown) {
+            eprintln!("engram-ingest: issue stream failed: {failure}");
+        }
+        Ok(outcomes)
+    }
+
+    /// Poll every configured issue/discussion/board stream. A provider missing
+    /// from the environment or a poll/apply error is isolated to that stream:
+    /// docs and transcript ingestion keep running, and the next pass retries.
+    /// The returned labels are the startup-pass failures, so `--once` can exit
+    /// non-zero instead of reporting a clean backfill that skipped issues.
+    fn poll_issues(&self, client: &mut Client, shutdown: Option<&Shutdown>) -> Vec<String> {
+        let mut failures = Vec::new();
+        for stream in &self.config.issue_streams {
+            if shutdown.is_some_and(Shutdown::is_cancelled) {
+                break;
+            }
+            let scope = stream
+                .repo
+                .as_deref()
+                .or(stream.github_organization.as_deref())
+                .or(stream.jira_project.as_deref())
+                .unwrap_or("");
+            let label = if scope.is_empty() {
+                format!("{}/{}", stream.project, stream.source_kind)
+            } else {
+                format!("{}/{}:{scope}", stream.project, stream.source_kind)
+            };
+            // Register the source before the credential check so a skipped
+            // stream is visible in the ledger (and to the cutover verifier)
+            // instead of disappearing without a trace.
+            let source_id = match upsert_source(client, &stream.source_record()) {
+                Ok(source_id) => source_id,
+                Err(error) => {
+                    let reason = format!("{label}: cannot register source: {error}");
+                    eprintln!("engram-ingest: {reason}");
+                    failures.push(reason);
+                    continue;
+                }
+            };
+            let Some(token) = self.config.issue_credentials.for_provider(stream.provider) else {
+                let reason = format!(
+                    "{label}: no {} credential in the environment (GITHUB_TOKEN/GH_TOKEN or \
+                     JIRA_API_TOKEN); stream skipped",
+                    stream.provider.as_str()
+                );
+                eprintln!("engram-ingest: {reason}");
+                failures.push(reason);
+                continue;
+            };
+            match ingest_issue_stream(
+                client,
+                source_id,
+                stream,
+                self.issue_transport.as_ref(),
+                token,
+                Utc::now(),
+            ) {
+                Ok(IssueIngestOutcome::Applied { summary, cursor }) => eprintln!(
+                    "engram-ingest: {label}: {} item(s), {} page(s), {} job(s) created, \
+                     {} retained chunk(s), {} deleted",
+                    cursor.item_count,
+                    cursor.page_count,
+                    summary.jobs_created,
+                    summary.retained_chunks,
+                    summary.deleted_chunks
+                ),
+                Ok(IssueIngestOutcome::NotModified(cursor)) => eprintln!(
+                    "engram-ingest: {label}: not modified ({} item(s))",
+                    cursor.item_count
+                ),
+                Err(error) => {
+                    let reason = format!("{label}: {error}");
+                    eprintln!("engram-ingest: issue stream failed: {reason}");
+                    failures.push(reason);
+                }
+            }
+        }
+        failures
     }
 
     fn prune_audit_retention(&self, client: &mut Client) -> Result<(), RuntimeError> {
@@ -896,6 +1000,8 @@ mod tests {
                 audit_retention_days: days,
                 sources: Vec::new(),
                 transcripts: Vec::new(),
+                issue_streams: Vec::new(),
+                issue_credentials: crate::config::IssueCredentials::default(),
                 git_sync: Vec::new(),
                 git_sync_enabled: false,
             };
@@ -921,6 +1027,8 @@ mod tests {
             audit_retention_days: 90,
             sources: Vec::new(),
             transcripts: Vec::new(),
+            issue_streams: Vec::new(),
+            issue_credentials: crate::config::IssueCredentials::default(),
             git_sync: vec![crate::git_sync::GitSyncGroup {
                 project: "example".to_string(),
                 interval: Duration::from_secs(60),

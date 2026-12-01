@@ -48,7 +48,7 @@ pub use boards::{
 };
 pub use chunking::{split_fixed_window, split_markdown_sections};
 pub use config::{
-    DocsSource, DocumentFormat, RuntimeConfig, DEFAULT_AUDIT_RETENTION_DAYS,
+    DocsSource, DocumentFormat, IssueCredentials, RuntimeConfig, DEFAULT_AUDIT_RETENTION_DAYS,
     DEFAULT_SCAN_INTERVAL_SECS,
 };
 pub use discussions::{discussion_header, plan_discussion, Discussion, DiscussionComment};

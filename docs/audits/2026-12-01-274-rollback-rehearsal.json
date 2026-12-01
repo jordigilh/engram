@@ -1,0 +1,35 @@
+{
+    "date": "2026-12-01",
+    "source": "isolated loopback Hindsight capture; disposable Postgres",
+    "native_binary": "/Users/jgil/.engram/bin/engram-ingest",
+    "python": "/Users/jgil/.engram/venv/bin/python",
+    "versions": {
+        "python": "3.14.6",
+        "cocoindex": "1.0.26",
+        "sklearn": "1.9.1"
+    },
+    "documents": {
+        "native_initial": 6,
+        "python_switchback": 6,
+        "native_rollforward": 0
+    },
+    "checks": {
+        "python_ids_subset_of_native": true,
+        "same_id_content_matches": true,
+        "no_duplicate_ids_per_run": true,
+        "no_rollforward_reemit": true
+    },
+    "timings_seconds": {
+        "native_initial": 0.285,
+        "python_switchback": 2.164,
+        "native_rollforward": 0.161
+    },
+    "document_ids": [
+        "rollback-rehearsal--README",
+        "rollback-rehearsal--README--1d1ea74805ee1560",
+        "rollback-rehearsal--guide--operations",
+        "rollback-rehearsal--guide--operations--ec1c48e7358baee1",
+        "rollback-rehearsal--guide--operations--f5a942103fd89fd5",
+        "rollback-rehearsal-pdf--pdf--sample"
+    ]
+}

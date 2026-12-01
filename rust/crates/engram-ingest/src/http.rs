@@ -82,10 +82,17 @@ impl HttpTransport for ReqwestTransport {
         headers: &[(&str, String)],
         body: &Value,
     ) -> Result<HttpResponse, PollError> {
-        let mut request = self.client.post(url).json(body);
+        // `.json()` owns Content-Type. Applying a caller-supplied
+        // Content-Type as well duplicates the header ("application/json,
+        // application/json"), which Jira rejects with HTTP 415.
+        let mut request = self.client.post(url);
         for (name, value) in headers {
+            if name.eq_ignore_ascii_case("content-type") {
+                continue;
+            }
             request = request.header(*name, value);
         }
+        let request = request.json(body);
         let response = request
             .send()
             .map_err(|error| PollError::Transport(error.to_string()))?;
@@ -122,4 +129,54 @@ pub(crate) fn urls_same_origin(candidate: &reqwest::Url, base: &reqwest::Url) ->
     candidate.scheme() == base.scheme()
         && candidate.host_str() == base.host_str()
         && candidate.port_or_known_default() == base.port_or_known_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn post_json_sends_exactly_one_content_type() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while let Ok(read) = stream.read(&mut chunk) {
+                if read == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+                if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let request = String::from_utf8_lossy(&buffer).to_ascii_lowercase();
+            let content_types: Vec<String> = request
+                .lines()
+                .filter_map(|line| line.strip_prefix("content-type:"))
+                .map(|value| value.trim().to_string())
+                .collect();
+            let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+            let _ = stream.write_all(response);
+            content_types
+        });
+        let transport = ReqwestTransport::new(Duration::from_secs(5)).expect("transport");
+        let response = transport
+            .post_json(
+                &format!("http://{address}/v1/test"),
+                &[("Content-Type", "application/json".to_string())],
+                &serde_json::json!({"ok": true}),
+            )
+            .expect("post");
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            handle.join().expect("server"),
+            vec!["application/json".to_string()]
+        );
+    }
 }

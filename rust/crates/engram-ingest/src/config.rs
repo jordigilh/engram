@@ -3,9 +3,9 @@
 //!
 //! The runtime consumes the deployment-local `projects.toml` subset that the
 //! Python CocoIndex flow already uses: `[defaults]` plus
-//! `[projects.<name>]`/`[[projects.<name>.sources]]`. Docs sources and the
-//! per-project transcript settings are loaded; code and issue configuration
-//! belongs to other slices.
+//! `[projects.<name>]`/`[[projects.<name>.sources]]`. Docs sources, the
+//! per-project transcript settings, and issue/discussion/board streams are
+//! loaded; code configuration belongs to zvec-grep.
 //!
 //! Parsing mirrors `src/engram/project_config.py` where it affects persisted
 //! identity: environment overrides, `~`/environment expansion, roots resolved
@@ -23,6 +23,8 @@ use serde::Deserialize;
 use chrono::Utc;
 
 use crate::git_sync::{GitSyncGroup, DEFAULT_GIT_SYNC_SECONDS};
+use crate::issue_poll::{validate_bank_streams, IssueProvider, IssueStream};
+use crate::issues::GitHubKind;
 use crate::transcript_ingest::TranscriptSource;
 
 pub const DEFAULT_HINDSIGHT_URL: &str = "http://localhost:8888";
@@ -79,6 +81,59 @@ pub enum DocumentFormat {
     Pdf,
 }
 
+/// Provider credentials used by the issue pollers. Both are optional in the
+/// library so a docs-only runtime needs no token; the runtime logs and skips a
+/// configured stream whose provider token is absent rather than sending an
+/// unauthenticated request.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct IssueCredentials {
+    pub github_token: Option<String>,
+    pub jira_token: Option<String>,
+}
+
+impl std::fmt::Debug for IssueCredentials {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("IssueCredentials")
+            .field(
+                "github_token",
+                &self.github_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "jira_token",
+                &self.jira_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+impl IssueCredentials {
+    /// `GITHUB_TOKEN` then `GH_TOKEN`; `JIRA_API_TOKEN`. Values are trimmed and
+    /// an empty value is treated as absent.
+    pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Self {
+        let read = |names: &[&str]| {
+            names.iter().find_map(|name| {
+                env(name)
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+            })
+        };
+        Self {
+            github_token: read(&["GITHUB_TOKEN", "GH_TOKEN"]),
+            jira_token: read(&["JIRA_API_TOKEN"]),
+        }
+    }
+
+    pub fn for_provider(&self, provider: IssueProvider) -> Option<&str> {
+        match provider {
+            IssueProvider::GitHub
+            | IssueProvider::GitHubDiscussions
+            | IssueProvider::GitHubProjects => self.github_token.as_deref(),
+            IssueProvider::Jira => self.jira_token.as_deref(),
+        }
+    }
+}
+
 impl DocumentFormat {
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -101,6 +156,11 @@ pub struct RuntimeConfig {
     pub sources: Vec<DocsSource>,
     /// Enabled transcript sources, one per selected project (issue #254).
     pub transcripts: Vec<TranscriptSource>,
+    /// Enabled issue/discussion/board streams (issue #273).
+    pub issue_streams: Vec<IssueStream>,
+    /// Provider credentials for issue polling. Resolved from the process
+    /// environment so a shared config never stores a token.
+    pub issue_credentials: IssueCredentials,
     /// Configured git-sync groups (#259 / G3). These are inactive until the
     /// explicit `--git-sync` selector is applied.
     pub git_sync: Vec<GitSyncGroup>,
@@ -146,6 +206,7 @@ impl RuntimeConfig {
         let env_database = env("COCOINDEX_PG_URL").filter(|value| !value.trim().is_empty());
         let mut sources = Vec::new();
         let mut transcripts = Vec::new();
+        let mut issue_streams = Vec::new();
         let mut git_sync = Vec::new();
         let mut hindsight_url: Option<String> = None;
         let mut database_url: Option<String> = None;
@@ -320,16 +381,18 @@ impl RuntimeConfig {
             } else {
                 Vec::new()
             };
-            if project_sources.is_empty() && transcript.is_none() {
+            let project_issues = issue_streams_for(project, table, &document.defaults, base, env)?;
+            if project_sources.is_empty() && transcript.is_none() && project_issues.is_empty() {
                 return Err(ConfigError::Invalid(format!(
-                    "project {project:?} has no docs sources with docs_include patterns and no \
-                     enabled transcript source"
+                    "project {project:?} has no docs sources with docs_include patterns, no \
+                     enabled transcript source, and no issue sources"
                 )));
             }
             sources.extend(project_sources);
             if let Some(transcript) = transcript {
                 transcripts.push(transcript);
             }
+            issue_streams.extend(project_issues);
             if !git_roots.is_empty() {
                 git_sync.push(GitSyncGroup {
                     project: project.clone(),
@@ -355,6 +418,8 @@ impl RuntimeConfig {
                 "concurrency must be between 1 and {MAX_CONCURRENCY}"
             )));
         }
+        validate_bank_streams(&issue_streams)
+            .map_err(|error| ConfigError::Invalid(format!("issue streams: {error}")))?;
 
         Ok(Self {
             config_path: path,
@@ -368,6 +433,8 @@ impl RuntimeConfig {
             audit_retention_days: DEFAULT_AUDIT_RETENTION_DAYS,
             sources,
             transcripts,
+            issue_streams,
+            issue_credentials: IssueCredentials::from_env(env),
             git_sync,
             git_sync_enabled: false,
         })
@@ -457,6 +524,7 @@ impl RuntimeConfig {
             .iter()
             .map(|source| &source.bank_id)
             .chain(self.transcripts.iter().map(|source| &source.bank_id))
+            .chain(self.issue_streams.iter().map(|stream| &stream.bank_id))
         {
             if !banks.contains(bank_id) {
                 banks.push(bank_id.clone());
@@ -694,6 +762,577 @@ where
         }
     };
     Ok(Some(values))
+}
+
+/// `_bank(settings, "issues_bank", "-issues")`: explicit value wins, then the
+/// unique `banks` entry ending in `-issues`. `None` means "no issue sources".
+fn resolve_issues_bank(
+    project: &str,
+    table: &ProjectTable,
+    defaults: &DefaultsTable,
+) -> Result<Option<String>, ConfigError> {
+    if let Some(explicit) = table
+        .issues_bank
+        .as_deref()
+        .or(defaults.issues_bank.as_deref())
+    {
+        let explicit = explicit.trim();
+        validate_bank(explicit, project, "issues_bank")?;
+        return Ok(Some(explicit.to_string()));
+    }
+    let banks = if table.banks.is_empty() {
+        &defaults.banks
+    } else {
+        &table.banks
+    };
+    let matches: Vec<&String> = banks
+        .iter()
+        .filter(|bank| bank.ends_with("-issues"))
+        .collect();
+    match matches.as_slice() {
+        [] => Ok(None),
+        [bank] => {
+            validate_bank(bank, project, "issues bank")?;
+            Ok(Some((*bank).clone()))
+        }
+        _ => Err(ConfigError::Invalid(format!(
+            "project {project:?} has multiple -issues banks; set issues_bank explicitly"
+        ))),
+    }
+}
+
+/// Build every issue/discussion/board stream for one project, mirroring
+/// `project_config.py::_issue_sources` plus the legacy flat `issues_repos` /
+/// `pr_repos` / `jira_project` form.
+fn issue_streams_for(
+    project: &str,
+    table: &ProjectTable,
+    defaults: &DefaultsTable,
+    config_dir: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Vec<IssueStream>, ConfigError> {
+    if let Some(provider) = table
+        .issue_provider
+        .as_deref()
+        .or(defaults.issue_provider.as_deref())
+    {
+        let provider = provider.trim().to_ascii_lowercase();
+        if provider != "github" && provider != "jira" {
+            return Err(ConfigError::Invalid(format!(
+                "project {project:?} issue_provider must be 'github' or 'jira'"
+            )));
+        }
+    }
+    let raw_sources = if table.issue_sources.is_empty() {
+        &defaults.issue_sources
+    } else {
+        &table.issue_sources
+    };
+    let mut streams = Vec::new();
+    if raw_sources.is_empty() {
+        let issues_repos = table
+            .issues_repos
+            .clone()
+            .or_else(|| defaults.issues_repos.clone())
+            .unwrap_or_default();
+        let pr_repos = table
+            .pr_repos
+            .clone()
+            .or_else(|| defaults.pr_repos.clone())
+            .unwrap_or_default();
+        let provider = table
+            .issue_provider
+            .as_deref()
+            .or(defaults.issue_provider.as_deref())
+            .map(|value| value.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| "github".to_string());
+        if provider != "github" && provider != "jira" {
+            return Err(ConfigError::Invalid(format!(
+                "project {project:?} issue_provider must be 'github' or 'jira'"
+            )));
+        }
+        let jira_configured = provider == "jira"
+            || table
+                .jira_project
+                .as_deref()
+                .or(defaults.jira_project.as_deref())
+                .is_some();
+        if issues_repos.is_empty() && pr_repos.is_empty() && !jira_configured {
+            return Ok(streams);
+        }
+        let bank = resolve_issues_bank(project, table, defaults)?.ok_or_else(|| {
+            ConfigError::Invalid(format!(
+                "project {project:?} has issue sources but no issues_bank and no banks entry \
+                 ending in -issues"
+            ))
+        })?;
+        if !issues_repos.is_empty() && provider != "jira" {
+            let kinds = if pr_repos.is_empty() {
+                vec![GitHubKind::Issue, GitHubKind::Pr]
+            } else {
+                vec![GitHubKind::Issue]
+            };
+            push_github_streams(
+                &mut streams,
+                project,
+                &bank,
+                &issues_repos,
+                &kinds,
+                None,
+                10_000,
+            );
+        }
+        if !pr_repos.is_empty() {
+            let limit = positive_limit(
+                project,
+                "pr_limit",
+                table.pr_limit.or(defaults.pr_limit),
+                10_000,
+            )?;
+            push_github_streams(
+                &mut streams,
+                project,
+                &bank,
+                &pr_repos,
+                &[GitHubKind::Pr],
+                None,
+                limit,
+            );
+        }
+        if jira_configured {
+            let jira = JiraSettings::merged(table, defaults)?;
+            let limit = positive_limit(
+                project,
+                "jira_limit",
+                table.jira_limit.or(defaults.jira_limit),
+                10_000,
+            )?;
+            if let Some(stream) = jira.into_stream(
+                JiraStreamArgs {
+                    project,
+                    bank: &bank,
+                    prefix: None,
+                    limit,
+                    config_dir,
+                    required: provider == "jira",
+                },
+                env,
+            )? {
+                streams.push(stream);
+            }
+        }
+        return Ok(streams);
+    }
+
+    if raw_sources.is_empty() {
+        return Ok(streams);
+    }
+    let bank = resolve_issues_bank(project, table, defaults)?.ok_or_else(|| {
+        ConfigError::Invalid(format!(
+            "project {project:?} has issue sources but no issues_bank and no banks entry \
+             ending in -issues"
+        ))
+    })?;
+    for (index, raw) in raw_sources.iter().enumerate() {
+        let name = raw
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("source-{index}"));
+        let provider = raw
+            .provider
+            .as_deref()
+            .or(raw.kind.as_deref())
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "project {project:?} issue source {name:?} requires provider"
+                ))
+            })?;
+        let before = streams.len();
+        match provider.as_str() {
+            "github" => {
+                let repos = raw.repos();
+                if repos.is_empty() {
+                    return Err(ConfigError::Invalid(format!(
+                        "project {project:?} issue source {name:?} requires repos"
+                    )));
+                }
+                let kinds = raw.item_kinds(project, &name)?;
+                let limit = positive_limit(project, "limit", raw.limit, 10_000)?;
+                push_github_streams(
+                    &mut streams,
+                    project,
+                    &bank,
+                    &repos,
+                    &kinds,
+                    raw.document_prefix.as_deref(),
+                    limit,
+                );
+            }
+            "github_discussions" => {
+                let repos = raw.repos();
+                if repos.is_empty() {
+                    return Err(ConfigError::Invalid(format!(
+                        "project {project:?} issue source {name:?} requires repos"
+                    )));
+                }
+                let limit = positive_limit(project, "limit", raw.limit, 10_000)?;
+                for repo in repos {
+                    streams.push(IssueStream::github_discussions(
+                        project,
+                        &bank,
+                        &repo,
+                        raw.document_prefix.as_deref(),
+                        limit,
+                    ));
+                }
+            }
+            "github_projects" => {
+                if raw.limit.is_some() {
+                    return Err(ConfigError::Invalid(format!(
+                        "project {project:?} issue source {name:?} does not support limit; \
+                         board snapshots are always complete"
+                    )));
+                }
+                let organization = raw
+                    .organization
+                    .as_deref()
+                    .or(raw.github_organization.as_deref())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        ConfigError::Invalid(format!(
+                            "project {project:?} issue source {name:?} requires organization"
+                        ))
+                    })?;
+                let numbers = raw.project_numbers(project, &name)?;
+                if numbers.is_empty() {
+                    return Err(ConfigError::Invalid(format!(
+                        "project {project:?} issue source {name:?} requires project_numbers"
+                    )));
+                }
+                for number in numbers {
+                    streams.push(IssueStream::github_project(
+                        project,
+                        &bank,
+                        organization,
+                        number,
+                        raw.document_prefix.as_deref(),
+                    ));
+                }
+            }
+            "jira" => {
+                let jira = JiraSettings::merged_source(raw, table, defaults)?;
+                let limit = positive_limit(project, "limit", raw.limit, 10_000)?;
+                if let Some(stream) = jira.into_stream(
+                    JiraStreamArgs {
+                        project,
+                        bank: &bank,
+                        prefix: raw.document_prefix.as_deref(),
+                        limit,
+                        config_dir,
+                        required: true,
+                    },
+                    env,
+                )? {
+                    streams.push(stream);
+                }
+            }
+            other => {
+                return Err(ConfigError::Invalid(format!(
+                    "project {project:?} issue source {name:?} has unsupported provider {other:?}"
+                )))
+            }
+        }
+        for stream in streams.iter_mut().skip(before) {
+            apply_chunking(stream, project, &name, raw)?;
+        }
+    }
+    Ok(streams)
+}
+
+fn push_github_streams(
+    streams: &mut Vec<IssueStream>,
+    project: &str,
+    bank: &str,
+    repos: &[String],
+    kinds: &[GitHubKind],
+    prefix: Option<&str>,
+    limit: usize,
+) {
+    for repo in repos {
+        for kind in kinds {
+            streams.push(IssueStream::github(
+                project, bank, repo, *kind, prefix, limit,
+            ));
+        }
+    }
+}
+
+fn positive_limit(
+    project: &str,
+    field: &str,
+    raw: Option<i64>,
+    default: usize,
+) -> Result<usize, ConfigError> {
+    match raw {
+        None => Ok(default),
+        Some(value) if value > 0 => Ok(value as usize),
+        Some(value) => Err(ConfigError::Invalid(format!(
+            "project {project:?} issue source {field} must be positive, got {value}"
+        ))),
+    }
+}
+
+fn apply_chunking(
+    stream: &mut IssueStream,
+    project: &str,
+    name: &str,
+    raw: &IssueSourceTable,
+) -> Result<(), ConfigError> {
+    let size = raw.chunk_size.unwrap_or(1200);
+    let overlap = raw.chunk_overlap.unwrap_or(300);
+    if size <= 0 || overlap <= 0 || overlap >= size {
+        return Err(ConfigError::Invalid(format!(
+            "project {project:?} issue source {name:?} chunk sizes must be positive and \
+             chunk_overlap smaller than chunk_size"
+        )));
+    }
+    stream.chunk_size = size as usize;
+    stream.chunk_overlap = overlap as usize;
+    Ok(())
+}
+
+struct JiraStreamArgs<'a> {
+    project: &'a str,
+    bank: &'a str,
+    prefix: Option<&'a str>,
+    limit: usize,
+    config_dir: &'a Path,
+    required: bool,
+}
+
+struct JiraInput<'a> {
+    server: Option<&'a str>,
+    email: Option<&'a str>,
+    jql: Option<&'a str>,
+    jql_file: Option<&'a str>,
+    template: Option<&'a str>,
+    project: Option<&'a str>,
+}
+
+/// The merged Jira settings for one provider record. A nested `[jira]` table
+/// wins over flat project keys, matching `project_config.py`'s
+/// `jira.get(key, settings.get(key))` merge. Per-source flat keys win over a
+/// per-source nested table, matching `_issue_sources`.
+struct JiraSettings {
+    server: Option<String>,
+    email: Option<String>,
+    jql: Option<String>,
+    jql_file: Option<String>,
+    template: String,
+    project: Option<String>,
+}
+
+impl JiraSettings {
+    fn merged(table: &ProjectTable, defaults: &DefaultsTable) -> Result<Self, ConfigError> {
+        let nested = table.jira.clone().unwrap_or_default();
+        let default_nested = defaults.jira.clone().unwrap_or_default();
+        Self::build(JiraInput {
+            server: nested
+                .server
+                .as_deref()
+                .or(default_nested.server.as_deref())
+                .or(table.jira_server.as_deref())
+                .or(defaults.jira_server.as_deref()),
+            email: nested
+                .email
+                .as_deref()
+                .or(default_nested.email.as_deref())
+                .or(table.jira_email.as_deref())
+                .or(defaults.jira_email.as_deref()),
+            jql: nested
+                .jql
+                .as_deref()
+                .or(default_nested.jql.as_deref())
+                .or(table.jira_jql.as_deref())
+                .or(defaults.jira_jql.as_deref()),
+            jql_file: nested
+                .jql_file
+                .as_deref()
+                .or(default_nested.jql_file.as_deref())
+                .or(table.jira_jql_file.as_deref())
+                .or(defaults.jira_jql_file.as_deref()),
+            template: nested
+                .jql_template
+                .as_deref()
+                .or(default_nested.jql_template.as_deref())
+                .or(table.jira_jql_template.as_deref())
+                .or(defaults.jira_jql_template.as_deref()),
+            project: table
+                .jira_project
+                .as_deref()
+                .or(defaults.jira_project.as_deref())
+                .or(nested.project.as_deref())
+                .or(nested.tracker_project.as_deref())
+                .or(default_nested.project.as_deref())
+                .or(default_nested.tracker_project.as_deref()),
+        })
+    }
+
+    fn merged_source(
+        raw: &IssueSourceTable,
+        table: &ProjectTable,
+        defaults: &DefaultsTable,
+    ) -> Result<Self, ConfigError> {
+        let fallback = Self::merged(table, defaults)?;
+        let nested = raw.jira.clone().unwrap_or_default();
+        Self::build(JiraInput {
+            server: raw
+                .server
+                .as_deref()
+                .or(nested.server.as_deref())
+                .or(fallback.server.as_deref()),
+            email: raw
+                .email
+                .as_deref()
+                .or(nested.email.as_deref())
+                .or(fallback.email.as_deref()),
+            jql: raw
+                .jql
+                .as_deref()
+                .or(nested.jql.as_deref())
+                .or(fallback.jql.as_deref()),
+            jql_file: raw
+                .jql_file
+                .as_deref()
+                .or(nested.jql_file.as_deref())
+                .or(fallback.jql_file.as_deref()),
+            template: raw
+                .jql_template
+                .as_deref()
+                .or(nested.jql_template.as_deref())
+                .or(Some(fallback.template.as_str())),
+            project: raw
+                .project
+                .as_deref()
+                .or(raw.tracker_project.as_deref())
+                .or(nested.project.as_deref())
+                .or(nested.tracker_project.as_deref())
+                .or(fallback.project.as_deref()),
+        })
+    }
+
+    fn build(input: JiraInput<'_>) -> Result<Self, ConfigError> {
+        let template = input
+            .template
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("key in ({keys}) order by updated desc")
+            .to_string();
+        let jql_file = input
+            .jql_file
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        Ok(Self {
+            server: input
+                .server
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+            email: input
+                .email
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+            jql: input
+                .jql
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+            jql_file,
+            template,
+            project: input
+                .project
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+        })
+    }
+
+    fn into_stream(
+        self,
+        args: JiraStreamArgs<'_>,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Option<IssueStream>, ConfigError> {
+        let project = args.project;
+        let (server, email) = match (self.server, self.email) {
+            (Some(server), Some(email)) => (server, email),
+            _ if args.required => {
+                return Err(ConfigError::Invalid(format!(
+                    "project {project:?} Jira source requires server and email"
+                )))
+            }
+            _ => return Ok(None),
+        };
+        // Python prefers an explicit JQL, then a project-derived query, and
+        // only then the configured file (`_jql_from_provider`).
+        let jql = self.jql.or_else(|| {
+            self.project
+                .as_ref()
+                .map(|project| format!("project = {project} order by created desc"))
+        });
+        if jql.is_none() && self.jql_file.is_none() {
+            return Err(ConfigError::Invalid(format!(
+                "project {project:?} Jira source requires jql, jql_file, or project"
+            )));
+        }
+        // A file-driven query must consume the keys. A template that ignores
+        // `{keys}` would turn a scoped key list into a project-wide query.
+        if jql.is_none() && self.jql_file.is_some() && !self.template.contains("{keys}") {
+            return Err(ConfigError::Invalid(format!(
+                "project {project:?} jira_jql_template must contain {{keys}} when jql_file is used"
+            )));
+        }
+        let jql_file = self
+            .jql_file
+            .as_deref()
+            .map(|raw| resolve_root(raw, args.config_dir, env))
+            .transpose()?
+            .map(|path| path.to_string_lossy().to_string());
+        let tracker = self
+            .project
+            .clone()
+            .or_else(|| jql.as_deref().and_then(derive_jira_project))
+            .unwrap_or_else(|| "jira".to_string());
+        let mut stream = IssueStream::jira(
+            args.project,
+            args.bank,
+            &server,
+            &email,
+            jql.as_deref().unwrap_or(""),
+            &tracker,
+            args.limit,
+        )
+        .with_document_prefix(args.prefix);
+        stream.jira_jql = jql;
+        stream.jira_jql_file = jql_file;
+        stream.jira_jql_template = Some(self.template);
+        Ok(Some(stream))
+    }
+}
+
+fn derive_jira_project(jql: &str) -> Option<String> {
+    let project = regex::Regex::new(r#"(?i)\bproject\s*=\s*"?([A-Z][A-Z0-9_-]*)"#).ok()?;
+    if let Some(captures) = project.captures(jql) {
+        return captures.get(1).map(|value| value.as_str().to_string());
+    }
+    let key = regex::Regex::new(r"\b([A-Z][A-Z0-9_]+)-\d+\b").ok()?;
+    key.captures(jql)
+        .and_then(|captures| captures.get(1))
+        .map(|value| value.as_str().to_string())
 }
 
 fn resolve_docs_bank(project: &str, table: &ProjectTable) -> Result<String, ConfigError> {
@@ -948,12 +1587,35 @@ struct DefaultsTable {
     workspace_prefixes: Option<Vec<String>>,
     #[serde(default)]
     paths: BTreeMap<String, String>,
+    // Issue settings may live in [defaults]; Python merges them into every
+    // project, including a defaults-level `issue_sources` array.
+    #[serde(default)]
+    issue_sources: Vec<IssueSourceTable>,
+    issues_bank: Option<String>,
+    #[serde(default, deserialize_with = "one_or_many")]
+    banks: Vec<String>,
+    #[serde(default, deserialize_with = "comma_one_or_many")]
+    issues_repos: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "comma_one_or_many")]
+    pr_repos: Option<Vec<String>>,
+    issue_provider: Option<String>,
+    jira: Option<JiraTable>,
+    jira_server: Option<String>,
+    jira_email: Option<String>,
+    jira_jql: Option<String>,
+    jira_jql_file: Option<String>,
+    jira_jql_template: Option<String>,
+    jira_project: Option<String>,
+    jira_limit: Option<i64>,
+    pr_limit: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct ProjectTable {
     #[serde(default)]
     docs_bank: Option<String>,
+    #[serde(default)]
+    issues_bank: Option<String>,
     #[serde(default, deserialize_with = "one_or_many")]
     banks: Vec<String>,
     hindsight_url: Option<String>,
@@ -962,6 +1624,22 @@ struct ProjectTable {
     git_sync_seconds: Option<i64>,
     #[serde(default)]
     sources: Vec<SourceTable>,
+    #[serde(default)]
+    issue_sources: Vec<IssueSourceTable>,
+    #[serde(default, deserialize_with = "comma_one_or_many")]
+    issues_repos: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "comma_one_or_many")]
+    pr_repos: Option<Vec<String>>,
+    issue_provider: Option<String>,
+    jira: Option<JiraTable>,
+    jira_server: Option<String>,
+    jira_email: Option<String>,
+    jira_jql: Option<String>,
+    jira_jql_file: Option<String>,
+    jira_jql_template: Option<String>,
+    jira_project: Option<String>,
+    jira_limit: Option<i64>,
+    pr_limit: Option<i64>,
     #[serde(default)]
     transcripts: Option<bool>,
     #[serde(default)]
@@ -974,6 +1652,105 @@ struct ProjectTable {
     workspace_prefixes: Option<Vec<String>>,
     #[serde(default)]
     paths: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct JiraTable {
+    server: Option<String>,
+    email: Option<String>,
+    jql: Option<String>,
+    jql_file: Option<String>,
+    jql_template: Option<String>,
+    project: Option<String>,
+    tracker_project: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct IssueSourceTable {
+    provider: Option<String>,
+    kind: Option<String>,
+    name: Option<String>,
+    #[serde(default, deserialize_with = "comma_one_or_many")]
+    repos: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "comma_one_or_many")]
+    issues_repos: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "comma_one_or_many")]
+    item_kinds: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "comma_one_or_many")]
+    kinds: Option<Vec<String>>,
+    limit: Option<i64>,
+    server: Option<String>,
+    email: Option<String>,
+    jql: Option<String>,
+    jql_file: Option<String>,
+    jql_template: Option<String>,
+    project: Option<String>,
+    tracker_project: Option<String>,
+    jira: Option<JiraTable>,
+    organization: Option<String>,
+    github_organization: Option<String>,
+    #[serde(default, deserialize_with = "int_one_or_many")]
+    project_numbers: Vec<i64>,
+    #[serde(default, deserialize_with = "int_one_or_many")]
+    numbers: Vec<i64>,
+    chunk_size: Option<i64>,
+    chunk_overlap: Option<i64>,
+    document_prefix: Option<String>,
+}
+
+impl IssueSourceTable {
+    fn repos(&self) -> Vec<String> {
+        self.repos
+            .clone()
+            .or_else(|| self.issues_repos.clone())
+            .unwrap_or_default()
+    }
+
+    fn project_numbers(&self, project: &str, name: &str) -> Result<Vec<u64>, ConfigError> {
+        let raw = if self.project_numbers.is_empty() {
+            &self.numbers
+        } else {
+            &self.project_numbers
+        };
+        if let Some(value) = raw
+            .iter()
+            .find(|value| **value <= 0 || **value > i32::MAX as i64)
+        {
+            return Err(ConfigError::Invalid(format!(
+                "project {project:?} issue source {name:?} project_numbers must be between 1 \
+                 and {}, got {value}",
+                i32::MAX
+            )));
+        }
+        Ok(raw.iter().map(|value| *value as u64).collect())
+    }
+
+    fn item_kinds(&self, project: &str, name: &str) -> Result<Vec<GitHubKind>, ConfigError> {
+        let raw = self.item_kinds.clone().or_else(|| self.kinds.clone());
+        let Some(values) = raw else {
+            return Ok(vec![GitHubKind::Issue, GitHubKind::Pr]);
+        };
+        if values.is_empty() {
+            return Err(ConfigError::Invalid(format!(
+                "project {project:?} issue source {name:?} item_kinds must be a non-empty \
+                 string array"
+            )));
+        }
+        let mut kinds = Vec::new();
+        for value in values {
+            match value.trim().to_ascii_lowercase().as_str() {
+                "issue" => kinds.push(GitHubKind::Issue),
+                "pr" => kinds.push(GitHubKind::Pr),
+                other => {
+                    return Err(ConfigError::Invalid(format!(
+                        "project {project:?} issue source {name:?} item_kinds must contain \
+                         issue and/or pr, got {other:?}"
+                    )))
+                }
+            }
+        }
+        Ok(kinds)
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -997,6 +1774,24 @@ struct SourceTable {
 enum StringOrVec {
     One(String),
     Many(Vec<String>),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum IntOrVec {
+    One(i64),
+    Many(Vec<i64>),
+}
+
+fn int_one_or_many<'de, D>(deserializer: D) -> Result<Vec<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<IntOrVec>::deserialize(deserializer)? {
+        None => Ok(Vec::new()),
+        Some(IntOrVec::One(value)) => Ok(vec![value]),
+        Some(IntOrVec::Many(values)) => Ok(values),
+    }
 }
 
 fn one_or_many<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
@@ -2413,5 +3208,484 @@ docs_include = ["**/*.md"]
         ));
         let error = load(&path, &["example"], &HashMap::new()).expect_err("blank dir");
         assert!(error.to_string().contains("transcripts_dir"));
+    }
+
+    #[test]
+    fn loads_explicit_issue_sources_for_every_provider() {
+        let (_dir, path) = write_config(&transcript_config(
+            r#"
+[projects.example]
+docs_bank = "example-docs"
+issues_bank = "example-issues"
+
+[[projects.example.sources]]
+tag = "repo"
+root = "/tmp/repo"
+docs_include = ["**/*.md"]
+
+[[projects.example.issue_sources]]
+provider = "github"
+repos = ["org/one", "org/two"]
+item_kinds = ["issue", "pr"]
+limit = 500
+
+[[projects.example.issue_sources]]
+provider = "github_discussions"
+repos = ["org/one"]
+limit = 50
+
+[[projects.example.issue_sources]]
+provider = "github_projects"
+organization = "org"
+project_numbers = [2, 7]
+
+[[projects.example.issue_sources]]
+provider = "jira"
+server = "https://jira.example"
+email = "ops@example"
+jql = "project = ABC order by created desc"
+project = "ABC"
+chunk_size = 900
+chunk_overlap = 100
+"#,
+        ));
+        let config = load(&path, &["example"], &HashMap::new()).expect("load");
+        assert_eq!(config.issue_streams.len(), 8);
+        let github: Vec<_> = config
+            .issue_streams
+            .iter()
+            .filter(|stream| stream.provider == IssueProvider::GitHub)
+            .collect();
+        assert_eq!(github.len(), 4);
+        assert!(github.iter().all(|stream| stream.limit == 500));
+        assert_eq!(
+            github
+                .iter()
+                .filter(|stream| stream.github_kind == Some(GitHubKind::Pr))
+                .count(),
+            2
+        );
+        let discussions = config
+            .issue_streams
+            .iter()
+            .find(|stream| stream.provider == IssueProvider::GitHubDiscussions)
+            .expect("discussion stream");
+        assert_eq!(discussions.limit, 50);
+        let boards: Vec<_> = config
+            .issue_streams
+            .iter()
+            .filter(|stream| stream.provider == IssueProvider::GitHubProjects)
+            .collect();
+        assert_eq!(boards.len(), 2);
+        assert_eq!(boards[0].github_project_number, Some(2));
+        assert_eq!(boards[1].github_project_number, Some(7));
+        let jira = config
+            .issue_streams
+            .iter()
+            .find(|stream| stream.provider == IssueProvider::Jira)
+            .expect("jira stream");
+        assert_eq!(jira.bank_id, "example-issues");
+        assert_eq!(jira.chunk_size, 900);
+        assert_eq!(jira.chunk_overlap, 100);
+        assert_eq!(jira.jira_project.as_deref(), Some("ABC"));
+        assert_eq!(
+            config.bank_ids(),
+            vec!["example-docs".to_string(), "example-issues".to_string()]
+        );
+    }
+
+    #[test]
+    fn legacy_issue_keys_build_github_and_pr_streams() {
+        let (_dir, path) = write_config(&transcript_config(
+            r#"
+[projects.example]
+issues_bank = "example-issues"
+issues_repos = ["org/issues"]
+pr_repos = ["org/pulls"]
+pr_limit = 250
+
+[projects.example.paths]
+transcripts_dir = "/tmp/transcripts"
+"#,
+        ));
+        let config = load(&path, &["example"], &HashMap::new()).expect("load");
+        assert_eq!(config.issue_streams.len(), 2);
+        assert_eq!(config.issue_streams[0].bank_id, "example-issues");
+        let prs: Vec<_> = config
+            .issue_streams
+            .iter()
+            .filter(|stream| stream.github_kind == Some(GitHubKind::Pr))
+            .collect();
+        assert_eq!(prs.len(), 1);
+        assert_eq!(prs[0].repo.as_deref(), Some("org/pulls"));
+        assert_eq!(prs[0].limit, 250);
+    }
+
+    #[test]
+    fn jira_jql_file_expands_keys_and_ignores_comments() {
+        let dir = temp_dir();
+        let jql = dir.join("jira-keys.txt");
+        std::fs::write(&jql, "# comment\nABC-1\n\nABC-2\n").expect("jql");
+        let path = dir.join("projects.toml");
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+[projects.example]
+issues_bank = "example-issues"
+
+[[projects.example.issue_sources]]
+provider = "jira"
+server = "https://jira.example"
+email = "ops@example"
+jql_file = "{}"
+jql_template = "key in ({{keys}}) order by updated desc"
+"#,
+                jql.display()
+            ),
+        )
+        .expect("config");
+        let config = load(&path, &["example"], &HashMap::new()).expect("load");
+        let jira = &config.issue_streams[0];
+        assert_eq!(jira.jira_jql, None);
+        assert_eq!(
+            jira.jira_jql_file.as_deref(),
+            Some(jql.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            jira.jira_jql_template.as_deref(),
+            Some("key in ({keys}) order by updated desc")
+        );
+    }
+
+    #[test]
+    fn rejects_issue_sources_without_an_issues_bank() {
+        let (_dir, path) = write_config(&transcript_config(
+            r#"
+[projects.example]
+docs_bank = "example-docs"
+
+[[projects.example.sources]]
+tag = "repo"
+root = "/tmp/repo"
+docs_include = ["**/*.md"]
+
+[[projects.example.issue_sources]]
+provider = "github"
+repos = ["org/repo"]
+"#,
+        ));
+        let error = load(&path, &["example"], &HashMap::new()).expect_err("bank required");
+        assert!(error.to_string().contains("issues_bank"));
+    }
+
+    #[test]
+    fn nested_jira_table_wins_over_flat_project_keys() {
+        let (_dir, path) = write_config(&transcript_config(
+            r#"
+[projects.example]
+issues_bank = "example-issues"
+jira_server = "https://flat.example"
+jira_email = "flat@example"
+jira_jql = "project = FLAT order by created desc"
+
+[projects.example.jira]
+server = "https://nested.example"
+email = "nested@example"
+jql = "project = NESTED order by created desc"
+
+[[projects.example.issue_sources]]
+provider = "jira"
+"#,
+        ));
+        let config = load(&path, &["example"], &HashMap::new()).expect("load");
+        let jira = &config.issue_streams[0];
+        assert_eq!(jira.jira_server.as_deref(), Some("https://nested.example"));
+        assert_eq!(jira.jira_email.as_deref(), Some("nested@example"));
+        assert_eq!(
+            jira.jira_jql.as_deref(),
+            Some("project = NESTED order by created desc")
+        );
+    }
+
+    #[test]
+    fn defaults_nested_jira_wins_over_project_flat_keys() {
+        let (_dir, path) = write_config(&transcript_config(
+            r#"
+[defaults.jira]
+server = "https://defaults-nested.example"
+email = "defaults-nested@example"
+jql = "project = DEFAULTS order by created desc"
+
+[projects.example]
+issues_bank = "example-issues"
+jira_server = "https://project-flat.example"
+jira_email = "project-flat@example"
+jira_jql = "project = FLAT order by created desc"
+
+[[projects.example.issue_sources]]
+provider = "jira"
+"#,
+        ));
+        let config = load(&path, &["example"], &HashMap::new()).expect("load");
+        let jira = &config.issue_streams[0];
+        assert_eq!(
+            jira.jira_server.as_deref(),
+            Some("https://defaults-nested.example")
+        );
+        assert_eq!(jira.jira_email.as_deref(), Some("defaults-nested@example"));
+        assert_eq!(
+            jira.jira_jql.as_deref(),
+            Some("project = DEFAULTS order by created desc")
+        );
+    }
+
+    #[test]
+    fn rejects_non_positive_project_numbers() {
+        let (_dir, path) = write_config(&transcript_config(
+            r#"
+[projects.example]
+issues_bank = "example-issues"
+
+[[projects.example.issue_sources]]
+provider = "github_projects"
+organization = "org"
+project_numbers = [0]
+"#,
+        ));
+        let error = load(&path, &["example"], &HashMap::new()).expect_err("invalid number");
+        assert!(error.to_string().contains("project_numbers"));
+    }
+
+    #[test]
+    fn defaults_supply_issue_settings_when_the_project_omits_them() {
+        let (_dir, path) = write_config(&transcript_config(
+            r#"
+[projects.example]
+docs_bank = "example-docs"
+
+[[projects.example.sources]]
+tag = "repo"
+root = "/tmp/repo"
+docs_include = ["**/*.md"]
+"#,
+        ));
+        // transcript_config only emits [defaults]; append issue defaults above
+        let body = std::fs::read_to_string(&path).unwrap().replace(
+            "[defaults]",
+            "[defaults]\nissues_bank = \"default-issues\"\nissues_repos = [\"org/default\"]\n",
+        );
+        std::fs::write(&path, body).unwrap();
+        let config = load(&path, &["example"], &HashMap::new()).expect("load");
+        assert_eq!(config.issue_streams.len(), 2);
+        assert!(config
+            .issue_streams
+            .iter()
+            .all(|stream| stream.bank_id == "default-issues"));
+    }
+
+    #[test]
+    fn scalar_project_numbers_are_accepted_for_board_streams() {
+        let (_dir, path) = write_config(&transcript_config(
+            r#"
+[projects.example]
+issues_bank = "example-issues"
+
+[[projects.example.issue_sources]]
+provider = "github_projects"
+organization = "org"
+project_numbers = 2
+"#,
+        ));
+        let config = load(&path, &["example"], &HashMap::new()).expect("load");
+        assert_eq!(config.issue_streams.len(), 1);
+        assert_eq!(config.issue_streams[0].github_project_number, Some(2));
+    }
+
+    #[test]
+    fn docs_only_project_does_not_resolve_an_ambiguous_issue_bank() {
+        let (_dir, path) = write_config(&transcript_config(
+            r#"
+[projects.example]
+docs_bank = "example-docs"
+banks = ["a-issues", "b-issues"]
+
+[[projects.example.sources]]
+tag = "repo"
+root = "/tmp/repo"
+docs_include = ["**/*.md"]
+"#,
+        ));
+        let config = load(&path, &["example"], &HashMap::new()).expect("load");
+        assert!(config.issue_streams.is_empty());
+    }
+
+    #[test]
+    fn inherited_jira_project_does_not_block_github_streams() {
+        let (_dir, path) = write_config(&transcript_config(
+            r#"
+[projects.example]
+issues_bank = "example-issues"
+issues_repos = ["org/repo"]
+"#,
+        ));
+        let body = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("[defaults]", "[defaults]\njira_project = \"ABC\"\n");
+        std::fs::write(&path, body).unwrap();
+        let config = load(&path, &["example"], &HashMap::new()).expect("load");
+        assert_eq!(config.issue_streams.len(), 2);
+        assert!(config
+            .issue_streams
+            .iter()
+            .all(|stream| stream.provider == IssueProvider::GitHub));
+    }
+
+    #[test]
+    fn source_jql_file_overrides_an_unexpandable_inherited_default() {
+        let (_dir, path) = write_config(&transcript_config(
+            r#"
+[projects.example]
+issues_bank = "example-issues"
+jira_server = "https://jira.example"
+jira_email = "ops@example"
+
+[[projects.example.issue_sources]]
+provider = "jira"
+jql_file = "keys.txt"
+"#,
+        ));
+        let body = std::fs::read_to_string(&path).unwrap().replace(
+            "[defaults]",
+            "[defaults.jira]\njql_file = \"$UNSET_EMPTY\"\n",
+        );
+        std::fs::write(&path, body).unwrap();
+        let config = load(&path, &["example"], &HashMap::new()).expect("load");
+        assert!(config.issue_streams[0]
+            .jira_jql_file
+            .as_deref()
+            .unwrap()
+            .ends_with("keys.txt"));
+    }
+
+    #[test]
+    fn rejects_a_jira_template_that_ignores_the_key_file() {
+        let (_dir, path) = write_config(&transcript_config(
+            r#"
+[projects.example]
+issues_bank = "example-issues"
+
+[[projects.example.issue_sources]]
+provider = "jira"
+server = "https://jira.example"
+email = "ops@example"
+jql_file = "keys.txt"
+jql_template = "project = ABC"
+"#,
+        ));
+        let error = load(&path, &["example"], &HashMap::new()).expect_err("template");
+        assert!(error.to_string().contains("{keys}"));
+    }
+
+    #[test]
+    fn rejects_repositories_that_shorten_to_the_same_document_id() {
+        let (_dir, path) = write_config(&transcript_config(
+            r#"
+[projects.example]
+issues_bank = "example-issues"
+
+[[projects.example.issue_sources]]
+provider = "github"
+repos = ["alpha/widget", "beta/widget"]
+"#,
+        ));
+        let error = load(&path, &["example"], &HashMap::new()).expect_err("collision");
+        assert!(error.to_string().contains("collide"));
+    }
+
+    #[test]
+    fn rejects_a_board_limit_and_out_of_range_project_numbers() {
+        for body in [
+            r#"
+[[projects.example.issue_sources]]
+provider = "github_projects"
+organization = "org"
+project_numbers = [2]
+limit = 50
+"#,
+            r#"
+[[projects.example.issue_sources]]
+provider = "github_projects"
+organization = "org"
+project_numbers = [2147483648]
+"#,
+        ] {
+            let (_dir, path) = write_config(&transcript_config(&format!(
+                r#"
+[projects.example]
+issues_bank = "example-issues"
+{body}"#
+            )));
+            assert!(
+                load(&path, &["example"], &HashMap::new()).is_err(),
+                "invalid board source must be rejected: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_ambiguous_issue_kinds_and_chunk_sizes() {
+        for body in [
+            r#"
+[[projects.example.issue_sources]]
+provider = "github"
+repos = ["org/repo"]
+item_kinds = ["discussion"]
+"#,
+            r#"
+[[projects.example.issue_sources]]
+provider = "github"
+repos = ["org/repo"]
+chunk_size = 100
+chunk_overlap = 100
+"#,
+        ] {
+            let (_dir, path) = write_config(&transcript_config(&format!(
+                r#"
+[projects.example]
+issues_bank = "example-issues"
+{body}"#
+            )));
+            assert!(
+                load(&path, &["example"], &HashMap::new()).is_err(),
+                "invalid issue source must be rejected: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn reads_provider_tokens_from_the_environment_only() {
+        let env = env_map(&[
+            ("GITHUB_TOKEN", "  gh-token  "),
+            ("JIRA_API_TOKEN", "jira-token"),
+        ]);
+        let credentials = IssueCredentials::from_env(&|key| env.get(key).cloned());
+        assert_eq!(credentials.github_token.as_deref(), Some("gh-token"));
+        assert_eq!(credentials.jira_token.as_deref(), Some("jira-token"));
+        assert_eq!(
+            credentials.for_provider(IssueProvider::GitHubDiscussions),
+            Some("gh-token")
+        );
+        assert_eq!(
+            credentials.for_provider(IssueProvider::Jira),
+            Some("jira-token")
+        );
+        let debug = format!("{credentials:?}");
+        assert!(!debug.contains("gh-token"));
+        assert!(!debug.contains("jira-token"));
+
+        let empty = env_map(&[("GITHUB_TOKEN", "   ")]);
+        let credentials = IssueCredentials::from_env(&|key| empty.get(key).cloned());
+        assert_eq!(credentials.github_token, None);
     }
 }

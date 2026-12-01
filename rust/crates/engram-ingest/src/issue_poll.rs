@@ -146,6 +146,10 @@ pub struct IssueStream {
     pub jira_server: Option<String>,
     pub jira_email: Option<String>,
     pub jira_jql: Option<String>,
+    /// Deferred Jira query file (read on every poll so edits apply without a
+    /// restart, matching `_jql_from_provider` in the Python flow).
+    pub jira_jql_file: Option<String>,
+    pub jira_jql_template: Option<String>,
     pub jira_project: Option<String>,
     pub document_prefix: Option<String>,
     pub limit: usize,
@@ -178,6 +182,8 @@ impl IssueStream {
             jira_server: None,
             jira_email: None,
             jira_jql: None,
+            jira_jql_file: None,
+            jira_jql_template: None,
             jira_project: None,
             document_prefix: document_prefix.map(str::to_string),
             limit,
@@ -207,6 +213,8 @@ impl IssueStream {
             jira_server: Some(server.to_string()),
             jira_email: Some(email.to_string()),
             jira_jql: Some(jql.to_string()),
+            jira_jql_file: None,
+            jira_jql_template: None,
             jira_project: Some(jira_project.to_string()),
             document_prefix: None,
             limit,
@@ -239,6 +247,8 @@ impl IssueStream {
             jira_server: None,
             jira_email: None,
             jira_jql: None,
+            jira_jql_file: None,
+            jira_jql_template: None,
             jira_project: None,
             document_prefix: document_prefix.map(str::to_string),
             limit,
@@ -266,6 +276,8 @@ impl IssueStream {
             jira_server: None,
             jira_email: None,
             jira_jql: None,
+            jira_jql_file: None,
+            jira_jql_template: None,
             jira_project: None,
             document_prefix: document_prefix.map(str::to_string),
             limit: 0,
@@ -311,6 +323,8 @@ impl IssueStream {
                     .trim_end_matches('/')
                     .to_lowercase(),
                 "jql": self.jira_jql.as_deref().unwrap_or(""),
+                "jql_file": self.jira_jql_file.as_deref().unwrap_or(""),
+                "jql_template": self.jira_jql_template.as_deref().unwrap_or(""),
                 "project": self.jira_project.as_deref().unwrap_or(""),
                 "prefix": self.effective_prefix(),
             }),
@@ -415,12 +429,24 @@ impl IssueStream {
                 for (name, value) in [
                     ("server", self.jira_server.as_deref()),
                     ("email", self.jira_email.as_deref()),
-                    ("jql", self.jira_jql.as_deref()),
                     ("project", self.jira_project.as_deref()),
                 ] {
                     if value.unwrap_or("").is_empty() {
                         return Err(PollError::Invalid(format!("Jira stream needs {name}")));
                     }
+                }
+                let has_jql = self
+                    .jira_jql
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty());
+                let has_file = self
+                    .jira_jql_file
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty());
+                if !has_jql && !has_file {
+                    return Err(PollError::Invalid(
+                        "Jira stream needs jql or jql_file".into(),
+                    ));
                 }
             }
         }
@@ -438,8 +464,26 @@ pub fn validate_bank_streams(streams: &[IssueStream]) -> Result<(), PollError> {
     let mut jira_prefixes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut discussion_scopes: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
     let mut board_scopes: BTreeMap<String, BTreeSet<(String, u64)>> = BTreeMap::new();
+    let mut repo_short_names: BTreeMap<(String, String), String> = BTreeMap::new();
     for stream in streams {
         stream.validate()?;
+        if matches!(
+            stream.provider,
+            IssueProvider::GitHub | IssueProvider::GitHubDiscussions
+        ) {
+            if let Some(repo) = stream.repo.as_deref().filter(|repo| !repo.is_empty()) {
+                let short = short_repo(repo).to_ascii_lowercase();
+                let key = (stream.bank_id.clone(), short.clone());
+                if let Some(existing) = repo_short_names.insert(key, repo.to_string()) {
+                    if !existing.eq_ignore_ascii_case(repo) {
+                        return Err(PollError::Invalid(format!(
+                            "repositories {existing:?} and {repo:?} in bank {} both shorten to                              {short:?}; their document ids would collide",
+                            stream.bank_id
+                        )));
+                    }
+                }
+            }
+        }
         if !identities
             .entry(stream.bank_id.clone())
             .or_default()
@@ -834,6 +878,47 @@ fn next_link(header: &str) -> Option<String> {
     })
 }
 
+/// Resolve a Jira stream's query. An explicit JQL (or a project-derived one)
+/// wins; otherwise the configured file is read on every poll so editing the
+/// key list takes effect without a service restart, matching Python's
+/// `_jql_from_provider`. A read/parse failure is a stream-level poll error.
+fn effective_jira_jql(stream: &IssueStream) -> Result<String, PollError> {
+    if let Some(jql) = stream
+        .jira_jql
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Ok(jql.to_string());
+    }
+    let path = stream
+        .jira_jql_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| PollError::Invalid("Jira stream needs jql or jql_file".into()))?;
+    let content = std::fs::read_to_string(path).map_err(|error| {
+        PollError::Invalid(format!("cannot read Jira query file {path}: {error}"))
+    })?;
+    let keys: Vec<&str> = content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    if keys.is_empty() {
+        return Err(PollError::Invalid(format!(
+            "Jira query file {path} has no keys"
+        )));
+    }
+    let template = stream
+        .jira_jql_template
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("key in ({keys}) order by updated desc");
+    Ok(template.replace("{keys}", &keys.join(", ")))
+}
+
 pub fn poll_jira(
     transport: &dyn HttpTransport,
     token: &str,
@@ -848,10 +933,8 @@ pub fn poll_jira(
         .jira_email
         .as_deref()
         .ok_or_else(|| PollError::Invalid("Jira stream needs an email".into()))?;
-    let jql = stream
-        .jira_jql
-        .as_deref()
-        .ok_or_else(|| PollError::Invalid("Jira stream needs a JQL".into()))?;
+    let resolved_jql = effective_jira_jql(stream)?;
+    let jql = resolved_jql.as_str();
     let endpoint = format!("{}/rest/api/3/search/jql", server.trim_end_matches('/'));
     let auth = base64_basic(email, token);
     let headers = vec![
@@ -1054,7 +1137,7 @@ query($owner: String!, $name: String!, $first: Int!, $after: String) {
 const PROJECTS_QUERY: &str = r#"
 query($org: String!, $number: Int!, $after: String) {
   organization(login: $org) { projectV2(number: $number) {
-    title shortDescription items(first: 100, after: $after, orderBy: {field: POSITION, direction: ASC}) {
+    title shortDescription items(first: 100, after: $after) {
       pageInfo { hasNextPage endCursor }
       nodes { content {
         ... on Issue { number title url state repository { name } }
@@ -1064,7 +1147,7 @@ query($org: String!, $number: Int!, $after: String) {
       } }
     }
   } }
-}
+} }
 "#;
 
 fn github_graphql_headers(token: &str) -> Vec<(&'static str, String)> {
@@ -1950,6 +2033,52 @@ mod tests {
         let mut jira = jira_stream();
         jira.jira_jql = None;
         assert!(matches!(jira.validate(), Err(PollError::Invalid(_))));
+    }
+
+    #[test]
+    fn graphql_queries_are_brace_balanced() {
+        for (name, query) in [
+            ("DISCUSSIONS_QUERY", DISCUSSIONS_QUERY),
+            ("PROJECTS_QUERY", PROJECTS_QUERY),
+        ] {
+            let mut depth = 0i32;
+            for character in query.chars() {
+                match character {
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+                assert!(depth >= 0, "{name} closes a block before opening it");
+            }
+            assert_eq!(depth, 0, "{name} is not brace-balanced");
+        }
+    }
+
+    #[test]
+    fn jira_query_file_is_read_at_poll_time_and_skips_comments() {
+        let dir = std::env::temp_dir().join(format!(
+            "engram-ingest-jql-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("keys.txt");
+        std::fs::write(&path, "# comment\nABC-1\n\nABC-2\n").expect("keys");
+        let mut stream = jira_stream();
+        stream.jira_jql = None;
+        stream.jira_jql_file = Some(path.to_string_lossy().to_string());
+        stream.jira_jql_template = Some("key in ({keys}) order by updated desc".to_string());
+        assert_eq!(
+            effective_jira_jql(&stream).unwrap(),
+            "key in (ABC-1, ABC-2) order by updated desc"
+        );
+        // Editing the file is observed on the next poll without a restart.
+        std::fs::write(&path, "ABC-3\n").expect("keys");
+        assert_eq!(
+            effective_jira_jql(&stream).unwrap(),
+            "key in (ABC-3) order by updated desc"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

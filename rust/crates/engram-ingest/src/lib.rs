@@ -48,7 +48,7 @@ pub use boards::{
 };
 pub use chunking::{split_fixed_window, split_markdown_sections};
 pub use config::{
-    DocsSource, DocumentFormat, RuntimeConfig, DEFAULT_AUDIT_RETENTION_DAYS,
+    DocsSource, DocumentFormat, IssueCredentials, RuntimeConfig, DEFAULT_AUDIT_RETENTION_DAYS,
     DEFAULT_SCAN_INTERVAL_SECS,
 };
 pub use discussions::{discussion_header, plan_discussion, Discussion, DiscussionComment};
@@ -105,10 +105,10 @@ pub use store::{
     prune_ingest_events_bounded, record_ingest_event, recover_expired_leases,
     recover_expired_leases_for_banks, recover_expired_leases_in_bank,
     recover_expired_leases_outside_banks, redrive_dead_transcript_jobs,
-    refresh_transcript_watermark, save_issue_cursor, upsert_source, ApplySummary, ClaimedJob,
-    DrainCounts, FailDisposition, IssueCursor, PendingInvalidation, RecoveryReport, StoreError,
-    TranscriptWatermark, TranscriptWatermarkUpdate, AUDIT_PRUNE_BATCH_SIZE,
-    AUDIT_PRUNE_RUNTIME_MAX_BATCHES, RECOVERY_BATCH,
+    refresh_transcript_watermark, save_issue_cursor, upsert_issue_source, upsert_source,
+    ApplySummary, ClaimedJob, DrainCounts, FailDisposition, IssueCursor, PendingInvalidation,
+    RecoveryReport, StoreError, TranscriptWatermark, TranscriptWatermarkUpdate,
+    AUDIT_PRUNE_BATCH_SIZE, AUDIT_PRUNE_RUNTIME_MAX_BATCHES, RECOVERY_BATCH,
 };
 pub use synthesis::{
     analyze, split_sentences, synthesize_document, Analysis, Stats, Synthesis, SynthesisError,

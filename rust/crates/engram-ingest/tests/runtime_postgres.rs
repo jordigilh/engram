@@ -15,7 +15,8 @@ use engram_ingest::git_sync::{GitPullError, GitRunner, GitSync, GitSyncGroup};
 use engram_ingest::runtime::{Runtime, RuntimeError, SourceOutcome};
 use engram_ingest::worker::Shutdown;
 use engram_ingest::{
-    claim_job, connect, count_drain_jobs, migrate, record_ingest_event, ContentHash, IngestEvent,
+    claim_job, connect, count_drain_jobs, migrate, record_ingest_event, upsert_issue_source,
+    ContentHash, GitHubKind, IngestEvent, IssueStream,
 };
 use postgres::Client;
 use support::TestServer;
@@ -1814,4 +1815,391 @@ fn cli_prune_audit_rejects_a_zero_window() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+// --- Issue runtime wiring (issue #273) -------------------------------------
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use engram_ingest::{HttpResponse, HttpTransport, PollError};
+use serde_json::Value;
+
+#[derive(Default)]
+struct IssueRoutes {
+    issue_items: Vec<Value>,
+    pull_items: Vec<Value>,
+    etag: String,
+    fail_fragment: Option<String>,
+    requests: Mutex<Vec<String>>,
+}
+
+impl IssueRoutes {
+    fn with_items(issue_items: Vec<Value>, pull_items: Vec<Value>) -> Self {
+        Self {
+            issue_items,
+            pull_items,
+            etag: "\"issue-v1\"".to_string(),
+            fail_fragment: None,
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn failing(mut self, fragment: &str) -> Self {
+        self.fail_fragment = Some(fragment.to_string());
+        self
+    }
+
+    fn request_count(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+}
+
+impl HttpTransport for IssueRoutes {
+    fn get(&self, url: &str, headers: &[(&str, String)]) -> Result<HttpResponse, PollError> {
+        self.requests.lock().unwrap().push(url.to_string());
+        if self
+            .fail_fragment
+            .as_deref()
+            .is_some_and(|fragment| url.contains(fragment))
+        {
+            return Ok(HttpResponse {
+                status: 500,
+                headers: BTreeMap::new(),
+                body: b"provider failure".to_vec(),
+            });
+        }
+        if headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("if-none-match") && value == &self.etag)
+        {
+            return Ok(HttpResponse {
+                status: 304,
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+            });
+        }
+        if url.contains("/comments") {
+            return Ok(HttpResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: serde_json::to_vec(&Vec::<Value>::new()).unwrap(),
+            });
+        }
+        let (items, etag) = if url.contains("/pulls?") {
+            (&self.pull_items, None)
+        } else if url.contains("/issues?") {
+            (&self.issue_items, Some(self.etag.clone()))
+        } else {
+            return Err(PollError::Invalid(format!("unexpected URL {url}")));
+        };
+        let mut response_headers = BTreeMap::new();
+        if let Some(etag) = etag {
+            response_headers.insert("etag".to_string(), etag);
+        }
+        Ok(HttpResponse {
+            status: 200,
+            headers: response_headers,
+            body: serde_json::to_vec(items).unwrap(),
+        })
+    }
+
+    fn post_json(
+        &self,
+        _url: &str,
+        _headers: &[(&str, String)],
+        _body: &Value,
+    ) -> Result<HttpResponse, PollError> {
+        Err(PollError::Invalid("unexpected POST".into()))
+    }
+}
+
+fn github_issue(number: u64) -> Value {
+    serde_json::json!({
+        "number": number,
+        "title": format!("Issue {number}"),
+        "body": "A sufficiently long issue body for parity.",
+        "state": "open",
+        "labels": [],
+        "user": {"login": "alice"},
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-02T00:00:00Z",
+        "comments": 0
+    })
+}
+
+fn write_issue_config(disorder: &Path, database_url: &str, hindsight_url: &str) -> PathBuf {
+    let path = disorder.join("projects.toml");
+    let body = format!(
+        r#"
+[defaults]
+hindsight_url = "{}"
+pg_dsn = "{}"
+scan_interval_seconds = 1
+concurrency = 1
+
+[projects.example]
+issues_bank = "example-issues"
+
+[[projects.example.issue_sources]]
+provider = "github"
+repos = ["org/repo"]
+item_kinds = ["issue"]
+"#,
+        toml_escape(hindsight_url),
+        toml_escape(database_url)
+    );
+    std::fs::write(&path, body).expect("config");
+    path
+}
+
+#[test]
+fn runtime_polls_issue_streams_with_dedup_and_replay() {
+    let Some((url, mut client)) = setup() else {
+        eprintln!("ENGRAM_INGEST_TEST_DATABASE_URL is not set; skipping Postgres harness");
+        return;
+    };
+    let disorder = temp_dir("issues");
+    let (sink_url, _sink_log) = support::one_shot(200, "{}");
+    let path = write_issue_config(disorder.path(), &url, &sink_url);
+    let mut config = load_config(&path);
+    config.issue_credentials.github_token = Some("token".to_string());
+    let routes = Arc::new(IssueRoutes::with_items(vec![github_issue(1)], Vec::new()));
+
+    let report = Runtime::new(config.clone())
+        .expect("runtime")
+        .with_issue_transport(routes.clone())
+        .prepare()
+        .expect("prepare");
+    assert!(
+        report.issue_failures.is_empty(),
+        "{:?}",
+        report.issue_failures
+    );
+    assert_eq!(count_jobs(&mut client, "pending"), 1);
+
+    let cursor = client
+        .query_one(
+            "SELECT status, item_count FROM engram_ingest.issue_cursors",
+            &[],
+        )
+        .expect("cursor");
+    assert_eq!(cursor.get::<_, String>(0), "ok");
+    assert_eq!(cursor.get::<_, i32>(1), 1);
+
+    // A matching ETag is a 304: no new jobs and the source is not re-applied.
+    let report = Runtime::new(config)
+        .expect("runtime")
+        .with_issue_transport(routes.clone())
+        .prepare()
+        .expect("prepare");
+    assert!(report.issue_failures.is_empty());
+    assert_eq!(count_jobs(&mut client, "pending"), 1);
+    let cursor_status: String = client
+        .query_one("SELECT status FROM engram_ingest.issue_cursors", &[])
+        .expect("cursor")
+        .get(0);
+    assert_eq!(cursor_status, "not_modified");
+    assert!(routes.request_count() >= 2);
+}
+
+#[test]
+fn runtime_reports_a_missing_issue_credential_instead_of_polling() {
+    let Some((url, mut client)) = setup() else {
+        eprintln!("ENGRAM_INGEST_TEST_DATABASE_URL is not set; skipping Postgres harness");
+        return;
+    };
+    let disorder = temp_dir("issues-no-token");
+    let (sink_url, _sink_log) = support::one_shot(200, "{}");
+    let path = write_issue_config(disorder.path(), &url, &sink_url);
+    let config = load_config(&path);
+    let routes = Arc::new(IssueRoutes::with_items(vec![github_issue(1)], Vec::new()));
+
+    let report = Runtime::new(config)
+        .expect("runtime")
+        .with_issue_transport(routes.clone())
+        .prepare()
+        .expect("prepare");
+    assert_eq!(report.issue_failures.len(), 1);
+    assert!(report.issue_failures[0].contains("GITHUB_TOKEN"));
+    assert_eq!(routes.request_count(), 0);
+    assert_eq!(count_jobs(&mut client, "pending"), 0);
+}
+
+fn write_issue_isolation_config(
+    disorder: &Path,
+    database_url: &str,
+    hindsight_url: &str,
+    extra: &str,
+) -> PathBuf {
+    let path = disorder.join("projects.toml");
+    let body = format!(
+        r#"
+[defaults]
+hindsight_url = "{}"
+pg_dsn = "{}"
+scan_interval_seconds = 1
+concurrency = 1
+
+[projects.example]
+issues_bank = "example-issues"
+
+{extra}
+"#,
+        toml_escape(hindsight_url),
+        toml_escape(database_url)
+    );
+    std::fs::write(&path, body).expect("config");
+    path
+}
+
+#[test]
+fn one_failed_issue_stream_does_not_block_the_healthy_stream() {
+    let Some((url, mut client)) = setup() else {
+        eprintln!("ENGRAM_INGEST_TEST_DATABASE_URL is not set; skipping Postgres harness");
+        return;
+    };
+    let disorder = temp_dir("issue-isolation");
+    let (sink_url, _sink_log) = support::one_shot(200, "{}");
+    let path = write_issue_isolation_config(
+        disorder.path(),
+        &url,
+        &sink_url,
+        r#"[[projects.example.issue_sources]]
+provider = "github"
+repos = ["org/bad", "org/good"]
+item_kinds = ["issue"]
+"#,
+    );
+    let mut config = load_config(&path);
+    config.issue_credentials.github_token = Some("token".to_string());
+    let routes =
+        Arc::new(IssueRoutes::with_items(vec![github_issue(1)], Vec::new()).failing("org/bad"));
+
+    let report = Runtime::new(config)
+        .expect("runtime")
+        .with_issue_transport(routes)
+        .prepare()
+        .expect("prepare");
+    assert_eq!(
+        report.issue_failures.len(),
+        1,
+        "{:?}",
+        report.issue_failures
+    );
+    assert!(
+        report.issue_failures[0].contains("provider failure"),
+        "{:?}",
+        report.issue_failures
+    );
+    assert_eq!(count_jobs(&mut client, "pending"), 1);
+    let sources: i64 = client
+        .query_one(
+            "SELECT count(*) FROM engram_ingest.sources WHERE source_kind = 'github_issue'",
+            &[],
+        )
+        .expect("sources")
+        .get(0);
+    assert_eq!(sources, 2, "the failed stream must still be registered");
+    let error_cursors: i64 = client
+        .query_one(
+            "SELECT count(*) FROM engram_ingest.issue_cursors WHERE status = 'error'",
+            &[],
+        )
+        .expect("cursors")
+        .get(0);
+    assert_eq!(error_cursors, 1);
+}
+
+#[test]
+fn an_unreadable_jira_query_file_fails_only_that_stream() {
+    let Some((url, mut client)) = setup() else {
+        eprintln!("ENGRAM_INGEST_TEST_DATABASE_URL is not set; skipping Postgres harness");
+        return;
+    };
+    let disorder = temp_dir("jira-missing-file");
+    let (sink_url, _sink_log) = support::one_shot(200, "{}");
+    let path = write_issue_isolation_config(
+        disorder.path(),
+        &url,
+        &sink_url,
+        r#"[[projects.example.issue_sources]]
+provider = "jira"
+server = "https://jira.example"
+email = "ops@example"
+jql_file = "missing-keys.txt"
+
+[[projects.example.issue_sources]]
+provider = "github"
+repos = ["org/good"]
+item_kinds = ["issue"]
+"#,
+    );
+    let mut config = load_config(&path);
+    config.issue_credentials.github_token = Some("token".to_string());
+    config.issue_credentials.jira_token = Some("jira-token".to_string());
+    let routes = Arc::new(IssueRoutes::with_items(vec![github_issue(1)], Vec::new()));
+
+    let report = Runtime::new(config)
+        .expect("runtime")
+        .with_issue_transport(routes)
+        .prepare()
+        .expect("prepare");
+    assert_eq!(
+        report.issue_failures.len(),
+        1,
+        "{:?}",
+        report.issue_failures
+    );
+    assert!(report.issue_failures[0].contains("cannot read Jira query file"));
+    assert_eq!(count_jobs(&mut client, "pending"), 1);
+}
+
+#[test]
+fn cross_service_repo_short_name_collision_is_rejected() {
+    let Some((_url, mut client)) = setup() else {
+        eprintln!("ENGRAM_INGEST_TEST_DATABASE_URL is not set; skipping Postgres harness");
+        return;
+    };
+    let first = IssueStream::github(
+        "first",
+        "shared-issues",
+        "alpha/widget",
+        GitHubKind::Issue,
+        None,
+        100,
+    );
+    upsert_issue_source(&mut client, &first.source_record(), first.repo.as_deref())
+        .expect("first source");
+
+    let colliding = IssueStream::github(
+        "second",
+        "shared-issues",
+        "beta/widget",
+        GitHubKind::Issue,
+        None,
+        100,
+    );
+    let error = upsert_issue_source(
+        &mut client,
+        &colliding.source_record(),
+        colliding.repo.as_deref(),
+    )
+    .expect_err("collision must be rejected across projects");
+    assert!(error.to_string().contains("collide"), "{error}");
+
+    let same_repo = IssueStream::github(
+        "third",
+        "shared-issues",
+        "alpha/widget",
+        GitHubKind::Issue,
+        None,
+        100,
+    );
+    upsert_issue_source(
+        &mut client,
+        &same_repo.source_record(),
+        same_repo.repo.as_deref(),
+    )
+    .expect("same repo may share a bank");
 }

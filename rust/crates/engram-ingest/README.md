@@ -35,8 +35,9 @@ discussions/project boards).
   (ids, chunking, synthesis, tags, timestamp). See `fixtures/pdf/README.md`.
 - Runtime entrypoint: project config/source selection, deterministic docs scan,
   startup and periodic scan → reconcile → apply for docs **and transcript
-  sources**, one shared Hindsight sink, the worker supervisor (docs and
-  transcript banks), SIGINT/SIGTERM shutdown, and a `--once` drain mode.
+  sources**, issue/discussion/board polling from `issue_sources`, one shared
+  Hindsight sink, the worker supervisor (docs, issue, and transcript banks),
+  SIGINT/SIGTERM shutdown, and a `--once` drain mode.
 
 ## Not in this slice
 
@@ -403,6 +404,32 @@ git_sync_seconds = 21600
 [projects.example.paths]
 transcripts_dir = "~/.cursor/projects"
 
+# Optional issue/discussion/board streams (issue #273). `issues_bank` may be
+# omitted when exactly one `banks` entry ends in `-issues`. Providers:
+# github, jira, github_discussions, github_projects. The service must supply
+# GITHUB_TOKEN/GH_TOKEN and JIRA_API_TOKEN; no token is stored in this file.
+[[projects.example.issue_sources]]
+provider = "github"
+repos = ["example/one", "example/two"]
+item_kinds = ["issue", "pr"]
+
+[[projects.example.issue_sources]]
+provider = "github_discussions"
+repos = ["example/one"]
+limit = 50
+
+[[projects.example.issue_sources]]
+provider = "github_projects"
+organization = "example"
+project_numbers = [2, 7]
+
+[[projects.example.issue_sources]]
+provider = "jira"
+server = "https://jira.example"
+email = "ops@example"
+jql_file = "~/.engram/scripts/jira-keys.txt"
+jql_template = "key in ({keys}) order by updated desc"
+
 [[projects.example.sources]]
 tag = "example"
 root = "~/src/example"                           # ~ and $VARS expand; relative to this file
@@ -573,6 +600,43 @@ startup reconciliation summary and the Prometheus snapshot on exit.
 Supported targets are Unix (Linux/macOS). Non-Unix builds fail explicitly
 because the scanner requires handle-based `openat`/`fdopendir` traversal to keep
 the configured-root containment guarantee.
+
+### Issue streams in the runtime (issue #273)
+
+`engram-ingest run` loads `[[projects.<p>.issue_sources]]` (or the legacy
+`issues_repos`/`pr_repos`/`jira_*` keys) and polls every stream on the startup
+and periodic scan. One stream maps to one `engram_ingest.sources` row, matching
+the #243/#244 contracts; the existing ledger, cursor, worker, and tombstone
+path is reused unchanged.
+
+- Supported providers: `github` (issues and PRs), `jira`, `github_discussions`,
+  and `github_projects`. `item_kinds`, `limit`, `chunk_size`, `chunk_overlap`,
+  `document_prefix`, `jql_file` + `jql_template`, nested `[jira]`, and a unique
+  `-issues` bank fallback are parsed with the Python contract. An explicit
+  JQL or a project-derived query wins; `jql_file` is read on every poll only
+  when neither is set, so editing the key list takes effect without a restart
+  and an unreadable or empty file fails only that Jira stream. A `jql_template`
+  used with `jql_file` must contain `{keys}`.
+- A Jira stream defined by JQL alone has no `tracker_project` in Python. The
+  native stream derives one from `project = ABC` or the first `ABC-1` key so
+  its identity is non-empty; the document IDs are unaffected.
+- Credentials come from the process environment: `GITHUB_TOKEN` (or
+  `GH_TOKEN`) and `JIRA_API_TOKEN`. A configured stream with no token is
+  reported and skipped rather than sent unauthenticated; `--once` then exits
+  non-zero. `scripts/run-engram-ingest.sh` fills both from `gh` and the macOS
+  keychain at service start. Per-project `[jira] keychain_account` /
+  `keychain_service` names are honored by the wrapper.
+- Failures are isolated per stream: a provider error is logged, its cursor is
+  marked `error` with `last_polled_at`, and the remaining streams continue.
+  A rate-limited stream retries on a later scan and never plans deletes from a
+  failed poll.
+- A cold ledger fetches a full snapshot per stream. This is the intended
+  backfill but can exhaust the provider quota; stagger projects or use a token
+  with a larger quota, and treat `rate limited` cursors as soak progress, not
+  data loss.
+- Issue banks join `bank_ids()`, so the same bank-scoped worker delivers their
+  retains and tombstones. Changing an existing source's bank is still rejected
+  (`BankChanged`).
 
 ## Running the Postgres harness
 

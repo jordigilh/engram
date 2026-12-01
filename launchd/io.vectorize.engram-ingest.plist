@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Generic native ingestion service (issue #273 / G5). Render with
+         scripts/engram-ingest-cutover.sh; never hand-edit the deployed copy.
+
+         The native runtime owns docs, transcript, and issue/discussion/board
+         sources for this project. Git pulls are activated only for a project
+         that sets git_sync = true, so the installer removes the marked block
+         for every other project. Remove the Python `git-sync` app before
+         enabling this unit on the same checkouts. -->
+    <key>Label</key>
+    <string>io.vectorize.engram-ingest.__PROJECT__</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__ENGRAM_HOME__/run-engram-ingest.sh</string>
+        <string>run</string>
+        <string>--project</string>
+        <string>__PROJECT__</string>
+        <string>--config</string>
+        <string>__CONFIG__</string>
+        <!-- BEGIN GIT SYNC -->
+        <string>--git-sync-project</string>
+        <string>__PROJECT__</string>
+        <!-- END GIT SYNC -->
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>__ENGRAM_HOME__/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+        <key>HOME</key>
+        <string>__HOME__</string>
+        <key>ENGRAM_HOME</key>
+        <string>__ENGRAM_HOME__</string>
+    </dict>
+    <key>WorkingDirectory</key>
+    <string>__ENGRAM_HOME__</string>
+    <key>KeepAlive</key>
+    <true/>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <!-- Match systemd's TimeoutStopSec: an in-flight issue page can take up
+         to the HTTP timeout before the drain completes. -->
+    <key>ExitTimeOut</key>
+    <integer>300</integer>
+    <key>StandardOutPath</key>
+    <string>__ENGRAM_HOME__/logs/engram-ingest-__PROJECT__-stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>__ENGRAM_HOME__/logs/engram-ingest-__PROJECT__-stderr.log</string>
+</dict>
+</plist>

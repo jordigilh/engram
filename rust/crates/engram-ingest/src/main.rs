@@ -141,6 +141,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let _signals = signals::install(shutdown.clone())?;
             let handle = match runtime.start(shutdown) {
                 Ok(handle) => handle,
+                Err(RuntimeError::Cancelled) if args.once => {
+                    return Err(std::io::Error::other(
+                        "startup was cancelled before every configured source and issue                          stream was attempted; rerun the one-shot ingestion",
+                    )
+                    .into())
+                }
                 Err(RuntimeError::Cancelled) => return Ok(()),
                 Err(error) => return Err(error.into()),
             };
@@ -150,20 +156,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!(
                 "engram-ingest: serving {} bank(s) from {} source(s)",
                 handle.bank_ids().len(),
-                handle.prepared().outcomes.len()
+                handle.prepared().outcomes.len() + handle.issue_stream_count()
             );
             let incomplete: Vec<String> = handle
                 .prepared()
-                .outcomes
+                .issue_failures
                 .iter()
-                .filter_map(|outcome| {
+                .cloned()
+                .chain(handle.prepared().outcomes.iter().filter_map(|outcome| {
                     if outcome.is_git_sync_deferral() {
                         // A failed/partial git pull is isolated and does not
                         // make a one-shot backfill fail; rerun after the pull
                         // recovers. The source was not applied.
                         eprintln!(
                             "engram-ingest: source not applied; git sync changed the \
-                             worktree; rerun after the pull recovers"
+                                     worktree; rerun after the pull recovers"
                         );
                         return None;
                     }
@@ -198,16 +205,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         _ => None,
                     }
-                })
+                }))
                 .collect();
 
             if args.once {
                 handle.drain(Duration::from_secs(args.drain_timeout))?;
                 if !incomplete.is_empty() {
                     return Err(std::io::Error::other(format!(
-                        "{} source(s) were not fully applied ({}); fix the root or \
-                         configuration, or pass --allow-empty-root if an empty root is a \
-                         genuine deletion",
+                        "{} configured source/stream(s) were not fully applied ({}); fix the \
+                         source root, provider credential, or stream configuration; pass \
+                         --allow-empty-root only when an empty root is a genuine deletion",
                         incomplete.len(),
                         incomplete.join(", ")
                     ))

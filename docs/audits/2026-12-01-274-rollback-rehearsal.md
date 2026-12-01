@@ -103,11 +103,28 @@ Result: **6 documents (5 Markdown chunks + 1 PDF document)**.
 Timings: native initial 0.29 s, Python switch-back 2.16 s, native roll-forward
 0.16 s (warm model/index; the live service is slower on a cold start).
 
+## Live docs-only switch-back
+
+A controlled live switch-back was run on the docs-only project:
+
+1. Stopped its native unit.
+2. Ran the deployed Python flow with `--mode backfill --apps docs` against the
+   same live configuration and docs bank.
+3. Restored the native unit and verified the startup scan.
+
+Observed: the docs bank held **6,322** memories before and after; Python
+processed 16 files as **16 unchanged**; no duplicate document IDs appeared; the
+native roll-forward retained 0 files. Elapsed from native stop to native
+running again: **22 s**.
+
+This is real service/plist evidence, not only the isolated harness. It does not
+cover issue polling, transcript windows, or the Python `git-sync` app.
+
 ## Source coverage
 
 | Source | Evidence | Status |
 |---|---|---|
-| Docs | Isolated native → Python → native rehearsal above | Tested |
+| Docs | Isolated rehearsal plus live docs-only switch-back (bank total unchanged) | Tested |
 | PDF | Isolated rehearsal includes one PDF; same IDs/content | Tested |
 | Issues | #243/#244 parity suites; stable IDs and full-snapshot replay; no live switch-back in this record | Parity-tested, not live-rehearsed |
 | Transcripts | #245/#254 and `transcripts_postgres`; watermarks are Postgres-owned and replay-safe | Parity-tested, not live-rehearsed |
@@ -122,8 +139,9 @@ multi-source Python unit, issue polling, transcript windows, or the Python
 
 End condition: before #232 removes the Python rollback artifacts, perform one
 live switch-back on a project that carries issues, transcripts, or the Python
-`git-sync` app, verify no duplicate/lost documents, and roll forward. Until
-then, the Python code, `cocoindex.*` tables, LMDB state, and plist backups stay
+`git-sync` app, verify no duplicate/lost documents, and roll forward. The live
+docs-only switch-back above is done; the multi-source arm remains. Until then,
+the Python code, `cocoindex.*` tables, LMDB state, and plist backups stay
 installed.
 
 ## Controls

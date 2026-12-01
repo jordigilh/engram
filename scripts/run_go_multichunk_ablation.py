@@ -58,6 +58,16 @@ def source_files(fixture: Path, manifest: dict[str, Any]) -> list[str]:
     return sorted(files)
 
 
+def snapshot_digest(root: Path, manifest: dict[str, Any]) -> str:
+    digest = hashlib.sha256()
+    for relative in source_files(root, manifest):
+        digest.update(relative.encode())
+        digest.update(b"\0")
+        digest.update((root / relative).read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
 def prepare_root(fixture: Path, manifest: dict[str, Any], work_root: Path) -> None:
     marker = work_root / ".ablation-root"
     if work_root.exists():
@@ -70,6 +80,12 @@ def prepare_root(fixture: Path, manifest: dict[str, Any], work_root: Path) -> No
         destination = work_root / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(fixture / relative, destination)
+    expected = manifest["source"]["snapshot_sha256"]
+    actual = snapshot_digest(work_root, manifest)
+    if actual != expected:
+        raise SystemExit(
+            f"copied source digest {actual} does not match manifest {expected}; regenerate the manifest before scoring"
+        )
 
 
 def run_query(binary: Path, root: Path, query: str, refresh: str, model_cache: Path) -> str:
@@ -116,7 +132,10 @@ def status_counts(binary: Path, root: Path) -> tuple[int, int]:
     files = re.search(r"Coverage\s+.*?\s+(\d+)\s*/\s*(\d+)\s+files", completed.stdout)
     if not entities or not files:
         raise SystemExit(f"could not parse zg --status:\n{completed.stdout[:2000]}")
-    return int(entities.group(1)), int(files.group(2))
+    indexed, total = int(files.group(1)), int(files.group(2))
+    if indexed != total:
+        raise SystemExit(f"zg indexed {indexed} of {total} files; refusing to score")
+    return int(entities.group(1)), total
 
 
 def spans_by_query(output: str) -> list[tuple[int, str, int, int]]:

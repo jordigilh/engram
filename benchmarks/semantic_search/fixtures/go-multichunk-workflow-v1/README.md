@@ -8,7 +8,7 @@ span-to-unit attribution, and chunk-level recall were never actually measured.
 - 8 production `.go` files, 83,815 bytes total (8.9-14.3 kB each)
 - 71 manifest units (22 types, 22 functions, 24 methods, 3 values)
 - 8 queries, 3-4 graded answer units each, plus co-located near-miss decoys
-- 8 queries × 71 units of judgments in `qrels.json` (draft)
+- 8 queries × 71 units of judgments in `qrels.json` (adjudicated)
 
 Files are deliberately multiple chunks long at a ~2,500-character chunking
 convention; zvec-grep's default code chunk is 3,600 characters, which still
@@ -134,7 +134,7 @@ python3 scripts/verify_go_multichunk_fixture.py
 Checks and prints PASS/FAIL per line: file presence and size (8-20 kB each),
 8 files and >= 80 kB total, recomputed snapshot digest, unit-span/anchor
 resolution, unique unit IDs, truth and qrels ID integrity, complete per-query
-coverage, per-query answer/decoy shape, draft status, `go build ./...`, and a
-`git status --porcelain` review that confirms only the new paths belong to this
-work (pre-existing dirty entries are listed but not attributed). Exits non-zero
+coverage, per-query answer/decoy shape, adjudicated status, `go build ./...`, and
+a `git status --porcelain` review that accepts tracked, staged, or newly added
+fixture paths and reports unrelated dirty entries without attributing them. Exits non-zero
 on any failure.

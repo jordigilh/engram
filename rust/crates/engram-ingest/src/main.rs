@@ -59,6 +59,17 @@ struct RunArgs {
     /// Allow an empty existing root to delete every active document.
     #[arg(long)]
     allow_empty_root: bool,
+    /// Activate git-sync for every selected project that sets
+    /// `git_sync = true`.
+    ///
+    /// This is explicit so a shared config does not start network pulls for a
+    /// project whose Python service did not select the git-sync app.
+    #[arg(long)]
+    git_sync: bool,
+    /// Activate git-sync only for this project. Repeat for multiple projects;
+    /// use this instead of --git-sync for a mixed multi-project runtime.
+    #[arg(long = "git-sync-project")]
+    git_sync_projects: Vec<String>,
     /// Days to retain append-only ingest audit events (default 90).
     #[arg(long)]
     audit_retention_days: Option<u32>,
@@ -101,6 +112,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(days) = args.audit_retention_days {
                 config = config.with_audit_retention_days(days)?;
             }
+            if !args.git_sync_projects.is_empty() {
+                config = config.with_git_sync_projects(&args.git_sync_projects)?;
+            } else {
+                if !args.git_sync && !config.git_sync.is_empty() {
+                    let projects: Vec<&str> = config
+                        .git_sync
+                        .iter()
+                        .map(|group| group.project.as_str())
+                        .collect();
+                    eprintln!(
+                        "engram-ingest: git_sync is configured but inactive \
+                         (pass --git-sync or --git-sync-project): {}",
+                        projects.join(", ")
+                    );
+                }
+                config = config.with_git_sync_enabled(args.git_sync);
+            }
+            if args.git_sync && config.git_sync.is_empty() {
+                eprintln!(
+                    "engram-ingest: --git-sync was passed but no selected project has an \
+                     enabled git_sync group; no repositories will be pulled"
+                );
+            }
 
             let runtime = Runtime::new(config)?;
             let shutdown = Shutdown::default();
@@ -122,36 +156,48 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .prepared()
                 .outcomes
                 .iter()
-                .filter_map(|outcome| match outcome {
-                    engram_ingest::runtime::SourceOutcome::Guarded { project, tag, .. } => {
-                        Some(format!("{project}/{tag} (guarded)"))
+                .filter_map(|outcome| {
+                    if outcome.is_git_sync_deferral() {
+                        // A failed/partial git pull is isolated and does not
+                        // make a one-shot backfill fail; rerun after the pull
+                        // recovers. The source was not applied.
+                        eprintln!(
+                            "engram-ingest: source not applied; git sync changed the \
+                             worktree; rerun after the pull recovers"
+                        );
+                        return None;
                     }
-                    engram_ingest::runtime::SourceOutcome::Skipped {
-                        project,
-                        tag,
-                        reason,
-                        ..
-                    } => Some(format!("{project}/{tag} (skipped: {reason})")),
-                    engram_ingest::runtime::SourceOutcome::Deferred { project, tag, .. } => {
-                        Some(format!("{project}/{tag} (deferred)"))
-                    }
-                    engram_ingest::runtime::SourceOutcome::Transcripts {
-                        project,
-                        tag,
-                        files_skipped,
-                        discovery_incomplete,
-                        ..
-                    } if *files_skipped > 0 || *discovery_incomplete => {
-                        let mut reasons = Vec::new();
-                        if *files_skipped > 0 {
-                            reasons.push(format!("{files_skipped} transcript file(s) skipped"));
+                    match outcome {
+                        engram_ingest::runtime::SourceOutcome::Guarded { project, tag, .. } => {
+                            Some(format!("{project}/{tag} (guarded)"))
                         }
-                        if *discovery_incomplete {
-                            reasons.push("transcript discovery incomplete".to_string());
+                        engram_ingest::runtime::SourceOutcome::Skipped {
+                            project,
+                            tag,
+                            reason,
+                            ..
+                        } => Some(format!("{project}/{tag} (skipped: {reason})")),
+                        engram_ingest::runtime::SourceOutcome::Deferred {
+                            project, tag, ..
+                        } => Some(format!("{project}/{tag} (deferred)")),
+                        engram_ingest::runtime::SourceOutcome::Transcripts {
+                            project,
+                            tag,
+                            files_skipped,
+                            discovery_incomplete,
+                            ..
+                        } if *files_skipped > 0 || *discovery_incomplete => {
+                            let mut reasons = Vec::new();
+                            if *files_skipped > 0 {
+                                reasons.push(format!("{files_skipped} transcript file(s) skipped"));
+                            }
+                            if *discovery_incomplete {
+                                reasons.push("transcript discovery incomplete".to_string());
+                            }
+                            Some(format!("{project}/{tag} ({})", reasons.join("; ")))
                         }
-                        Some(format!("{project}/{tag} ({})", reasons.join("; ")))
+                        _ => None,
                     }
-                    _ => None,
                 })
                 .collect();
 

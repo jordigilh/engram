@@ -56,9 +56,9 @@ discussions/project boards).
   Shadow mode; the `ContradictionResolver`/`MemoryInvalidator` traits stay
   injectable for a later classifier slice, and no external LLM calls or
   dependencies are added.
-- Git sync and CocoIndex/Python removal. The git-sync drop is rejected until a
-  native owner or documented deployment-level pull scheduler exists
-  (`docs/audits/2026-11-29-259-parity-closeout.md`, G3).
+- CocoIndex/Python removal. Git sync has a native owner (#272); see
+  [Git sync](#git-sync-259--g3) below for activation and the no-double-pull
+  rule.
 - Supervisor-level respawn/restart isolation. The runtime exposes per-slot health
   (`WorkerHandle::health`) and drains on shutdown; restart policy lands with the
   service switch.
@@ -395,6 +395,11 @@ transcripts = true
 transcript_bank = "example-transcripts"
 workspace_prefixes = ["Users-example-src-example-"]
 
+# Optional git-sync (#259 / G3). `git_sync = true` opts the project in; the
+# service must also pass `--git-sync` to activate pulls.
+git_sync = true
+git_sync_seconds = 21600
+
 [projects.example.paths]
 transcripts_dir = "~/.cursor/projects"
 
@@ -445,6 +450,59 @@ cannot look like a clean backfill. A moved or renamed root is a new source
 identity (`project, tag, root`), so it starts a fresh ledger row and does
 **not** migrate the old documents; keep roots stable or run an explicit
 migration.
+
+### Git sync (#259 / G3)
+
+`git_sync` is opt-in per project and is activated only when the service also
+passes `--git-sync` (all configured groups) or `--git-sync-project <name>`
+(repeatable, for a mixed multi-project runtime); a shared `projects.toml` with
+`git_sync = true` does not start network pulls by itself. `git_sync_seconds`
+defaults to 21600 and must be positive, matching
+`src/engram/project_config.py`.
+
+Roots are deduplicated across every `[[projects.<p>.sources]]` entry, including
+code-only sources owned by zvec-grep. Transcript roots are not pulled. A root
+qualifies when `root/.git` exists (a `.git` file for linked worktrees and
+submodules is accepted).
+
+- One forced pass runs before the startup scan, so `--once`/backfill see the
+  latest checkout even if Postgres is temporarily unavailable. A failed pull is
+  isolated: the scan may be deferred by the safety guard, but the one-shot run
+  still exits successfully and the resident scheduler retries.
+- Resident mode runs one thread per enabled project and sleeps the configured
+  interval after each pass, matching the Python thread loop. Shutdown joins the
+  thread for up to 10 s, then detaches it; the pull itself is still killed at
+  its process-group boundary.
+- Each `git pull --ff-only --quiet` has a 120 s timeout, runs in its own process
+  group, prompts disabled, and is killed/reaped on timeout or shutdown.
+- stderr is bounded to 300 characters and credential-redacted before logging.
+  Failures are isolated to the root and never fail ingestion.
+- A scan that overlaps a pull returns `Deferred` instead of applying a snapshot
+  that may have seen a transiently missing file. This is a same-process guard:
+  a pull in flight at either sample, a generation change, or a dirty root from
+  a timeout/shutdown kill defers the scan. The check covers every configured
+  git root that overlaps the scanned source root through canonicalized paths
+  (ancestor, descendant, or symlink alias). A dirty root retries after 60 s
+  instead of waiting the full sync interval; after 15 min the scan resumes with
+  retains but **without deletes** until a successful pull clears the dirty
+  state. Overlapping roots take their locks in canonical order, so disjoint
+  projects still pull independently. Cross-process safety requires one writer
+  per root; remove `git-sync` from the Python service before enabling the native
+  flag on the same checkout. This prevents `git pull` from producing Hindsight
+  deletes for worktree churn.
+- `engram_ingest_git_sync_total{project,outcome}` and
+  `engram_ingest_git_sync_last_success_timestamp_seconds{project}` are exposed
+  through the runtime metrics output and the CLI exit snapshot. The freshness
+  gauge advances only when every configured root in that project completed a
+  successful pass; a root with no `.git` entry is reported as
+  `outcome="skipped"` and does not count against the freshness gauge, matching
+  Python's no-op.
+
+Hooks are intentionally preserved because deployments use `post-merge` /
+`post-checkout` for Serena invalidation. Run the service under the same
+least-privilege account as the Python flow; never root. During a cutover,
+remove `git-sync` from the Python service before enabling `--git-sync` on the
+same roots to avoid two processes pulling the same checkout.
 
 ### Transcript sources in the runtime (issue #254)
 

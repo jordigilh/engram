@@ -22,6 +22,7 @@ use serde::Deserialize;
 
 use chrono::Utc;
 
+use crate::git_sync::{GitSyncGroup, DEFAULT_GIT_SYNC_SECONDS};
 use crate::transcript_ingest::TranscriptSource;
 
 pub const DEFAULT_HINDSIGHT_URL: &str = "http://localhost:8888";
@@ -100,6 +101,13 @@ pub struct RuntimeConfig {
     pub sources: Vec<DocsSource>,
     /// Enabled transcript sources, one per selected project (issue #254).
     pub transcripts: Vec<TranscriptSource>,
+    /// Configured git-sync groups (#259 / G3). These are inactive until the
+    /// explicit `--git-sync` selector is applied.
+    pub git_sync: Vec<GitSyncGroup>,
+    /// Fail-closed activation flag. `load` leaves this false so library
+    /// callers do not start network pulls just because a shared config sets
+    /// `git_sync = true`.
+    pub git_sync_enabled: bool,
 }
 
 impl RuntimeConfig {
@@ -138,6 +146,7 @@ impl RuntimeConfig {
         let env_database = env("COCOINDEX_PG_URL").filter(|value| !value.trim().is_empty());
         let mut sources = Vec::new();
         let mut transcripts = Vec::new();
+        let mut git_sync = Vec::new();
         let mut hindsight_url: Option<String> = None;
         let mut database_url: Option<String> = None;
         let mut seen_projects = HashSet::new();
@@ -152,6 +161,20 @@ impl RuntimeConfig {
                 .projects
                 .get(project)
                 .ok_or_else(|| ConfigError::UnknownProject(project.clone()))?;
+            let git_sync_enabled = table
+                .git_sync
+                .or(document.defaults.git_sync)
+                .unwrap_or(false);
+            let git_sync_seconds = table
+                .git_sync_seconds
+                .or(document.defaults.git_sync_seconds)
+                .unwrap_or(DEFAULT_GIT_SYNC_SECONDS as i64);
+            if git_sync_seconds <= 0 {
+                return Err(ConfigError::Invalid(format!(
+                    "project {project:?} setting 'git_sync_seconds' must be positive"
+                )));
+            }
+            let git_sync_seconds = git_sync_seconds as u64;
 
             let project_hindsight = table
                 .hindsight_url
@@ -292,6 +315,11 @@ impl RuntimeConfig {
                     )));
                 }
             }
+            let git_roots = if git_sync_enabled {
+                git_sync_roots(project, table, base, env)?
+            } else {
+                Vec::new()
+            };
             if project_sources.is_empty() && transcript.is_none() {
                 return Err(ConfigError::Invalid(format!(
                     "project {project:?} has no docs sources with docs_include patterns and no \
@@ -301,6 +329,13 @@ impl RuntimeConfig {
             sources.extend(project_sources);
             if let Some(transcript) = transcript {
                 transcripts.push(transcript);
+            }
+            if !git_roots.is_empty() {
+                git_sync.push(GitSyncGroup {
+                    project: project.clone(),
+                    interval: Duration::from_secs(git_sync_seconds),
+                    roots: git_roots,
+                });
             }
         }
 
@@ -333,6 +368,8 @@ impl RuntimeConfig {
             audit_retention_days: DEFAULT_AUDIT_RETENTION_DAYS,
             sources,
             transcripts,
+            git_sync,
+            git_sync_enabled: false,
         })
     }
 
@@ -361,6 +398,38 @@ impl RuntimeConfig {
     pub fn with_allow_empty_root(mut self, allow: bool) -> Self {
         self.allow_empty_root = allow;
         self
+    }
+
+    /// Explicit runtime activation: `git_sync = true` only opts a project in;
+    /// the service must also pass `--git-sync` (or call this with `true`).
+    pub fn with_git_sync_enabled(mut self, enabled: bool) -> Self {
+        self.git_sync_enabled = enabled;
+        if !enabled {
+            self.git_sync.clear();
+        }
+        self
+    }
+
+    /// Activate git-sync only for named projects. Unknown names and an empty
+    /// result are configuration errors so a typo cannot silently disable the
+    /// very freshness contract git-sync exists to provide.
+    pub fn with_git_sync_projects(mut self, projects: &[String]) -> Result<Self, ConfigError> {
+        if projects.is_empty() {
+            return Err(ConfigError::Invalid(
+                "--git-sync-project requires at least one project".to_string(),
+            ));
+        }
+        for project in projects {
+            if !self.git_sync.iter().any(|group| &group.project == project) {
+                return Err(ConfigError::Invalid(format!(
+                    "project {project:?} has no enabled git_sync group"
+                )));
+            }
+        }
+        self.git_sync
+            .retain(|group| projects.iter().any(|project| project == &group.project));
+        self.git_sync_enabled = true;
+        Ok(self)
     }
 
     /// Set audit-event retention (NIST AU-11). Zero is rejected so a misread
@@ -485,6 +554,40 @@ fn is_version_branch(branch: &str) -> bool {
 /// is set, even when transcripts are disabled; the directory comes from
 /// `paths.transcripts_dir` (project paths override `[defaults.paths]`) with
 /// `~`/environment expansion resolved against the config file.
+/// Roots for the Python-compatible git-sync app. This iterates the raw source
+/// table so code-only sources (owned by zvec-grep) still keep their checkout
+/// fresh, matching `config.sources` in `src/engram/project_config.py`.
+fn git_sync_roots(
+    project: &str,
+    table: &ProjectTable,
+    config_dir: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Vec<PathBuf>, ConfigError> {
+    let mut roots = Vec::new();
+    let mut seen = HashSet::new();
+    for (index, source) in table.sources.iter().enumerate() {
+        let root = source
+            .root
+            .as_deref()
+            .map(str::trim)
+            .filter(|root| !root.is_empty())
+            .ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "project {project:?} source {index} root must be a non-empty string for \
+                     git_sync"
+                ))
+            })?;
+        let root = resolve_root(root, config_dir, env)?;
+        // Canonicalize so two projects naming one checkout through a symlink,
+        // `..`, or `./` share one pull lock and one generation key.
+        let root = std::fs::canonicalize(&root).unwrap_or(root);
+        if seen.insert(root.clone()) {
+            roots.push(root);
+        }
+    }
+    Ok(roots)
+}
+
 fn transcript_source(
     project: &str,
     table: &ProjectTable,
@@ -831,6 +934,8 @@ struct DefaultsTable {
     scan_interval_seconds: Option<u64>,
     concurrency: Option<usize>,
     allow_empty_root: Option<bool>,
+    git_sync: Option<bool>,
+    git_sync_seconds: Option<i64>,
     #[serde(default)]
     transcripts: Option<bool>,
     #[serde(default)]
@@ -853,6 +958,8 @@ struct ProjectTable {
     banks: Vec<String>,
     hindsight_url: Option<String>,
     pg_dsn: Option<String>,
+    git_sync: Option<bool>,
+    git_sync_seconds: Option<i64>,
     #[serde(default)]
     sources: Vec<SourceTable>,
     #[serde(default)]
@@ -1001,6 +1108,182 @@ root = "checkout"
 docs_include = ["**/*.md"]
 docs_exclude = ["**/vendor/**"]
 "#
+    }
+
+    #[test]
+    fn git_sync_merges_defaults_and_collects_docs_and_code_only_roots() {
+        let (_dir, path) = write_config(
+            r#"
+[defaults]
+git_sync = true
+git_sync_seconds = 600
+
+[projects.example]
+docs_bank = "example-docs"
+
+[[projects.example.sources]]
+tag = "docs"
+root = "checkout"
+docs_include = ["**/*.md"]
+
+[[projects.example.sources]]
+tag = "code"
+root = "code-checkout"
+code_include = ["**/*.go"]
+"#,
+        );
+        let config = load(&path, &["example"], &HashMap::new()).expect("load");
+        assert_eq!(config.git_sync.len(), 1);
+        assert_eq!(config.git_sync[0].project, "example");
+        assert_eq!(config.git_sync[0].interval, Duration::from_secs(600));
+        assert_eq!(config.git_sync[0].roots.len(), 2);
+        assert!(config.git_sync[0].roots[0].ends_with("checkout"));
+        assert!(config.git_sync[0].roots[1].ends_with("code-checkout"));
+    }
+
+    #[test]
+    fn git_sync_project_override_disables_the_default() {
+        let (_dir, path) = write_config(
+            r#"
+[defaults]
+git_sync = true
+
+[projects.example]
+docs_bank = "example-docs"
+git_sync = false
+
+[[projects.example.sources]]
+tag = "docs"
+root = "checkout"
+docs_include = ["**/*.md"]
+"#,
+        );
+        let config = load(&path, &["example"], &HashMap::new()).expect("load");
+        assert!(config.git_sync.is_empty());
+    }
+
+    #[test]
+    fn git_sync_negative_default_can_be_replaced_by_a_valid_project_value() {
+        let (_dir, path) = write_config(
+            r#"
+[defaults]
+git_sync_seconds = -1
+
+[projects.example]
+docs_bank = "example-docs"
+git_sync = true
+git_sync_seconds = 600
+
+[[projects.example.sources]]
+tag = "docs"
+root = "checkout"
+docs_include = ["**/*.md"]
+"#,
+        );
+        let config = load(&path, &["example"], &HashMap::new()).expect("load");
+        assert_eq!(config.git_sync[0].interval, Duration::from_secs(600));
+    }
+
+    #[test]
+    fn git_sync_rejects_zero_seconds_even_when_disabled() {
+        let (_dir, path) = write_config(
+            r#"
+[projects.example]
+docs_bank = "example-docs"
+git_sync = false
+git_sync_seconds = 0
+
+[[projects.example.sources]]
+tag = "docs"
+root = "checkout"
+docs_include = ["**/*.md"]
+"#,
+        );
+        let error = load(&path, &["example"], &HashMap::new()).expect_err("zero");
+        assert!(error.to_string().contains("git_sync_seconds"), "{error}");
+    }
+
+    #[test]
+    fn git_sync_rejects_a_code_only_source_without_a_root() {
+        let (_dir, path) = write_config(
+            r#"
+[projects.example]
+docs_bank = "example-docs"
+git_sync = true
+
+[[projects.example.sources]]
+tag = "docs"
+root = "checkout"
+docs_include = ["**/*.md"]
+
+[[projects.example.sources]]
+tag = "code"
+code_include = ["**/*.go"]
+"#,
+        );
+        let error = load(&path, &["example"], &HashMap::new()).expect_err("root");
+        assert!(error.to_string().contains("git_sync"), "{error}");
+    }
+
+    #[test]
+    fn with_git_sync_enabled_false_clears_configured_groups() {
+        let (_dir, path) = write_config(
+            r#"
+[projects.example]
+docs_bank = "example-docs"
+git_sync = true
+
+[[projects.example.sources]]
+tag = "docs"
+root = "checkout"
+docs_include = ["**/*.md"]
+"#,
+        );
+        let config = load(&path, &["example"], &HashMap::new()).expect("load");
+        assert!(!config.git_sync_enabled, "load must be fail-closed");
+        assert_eq!(config.git_sync.len(), 1);
+        let enabled = config.clone().with_git_sync_enabled(true);
+        assert!(enabled.git_sync_enabled);
+        assert_eq!(enabled.git_sync.len(), 1);
+        let disabled = enabled.with_git_sync_enabled(false);
+        assert!(!disabled.git_sync_enabled);
+        assert!(disabled.git_sync.is_empty());
+    }
+
+    #[test]
+    fn git_sync_project_activation_filters_and_rejects_unknown_names() {
+        let (_dir, path) = write_config(
+            r#"
+[projects.one]
+docs_bank = "one-docs"
+git_sync = true
+
+[[projects.one.sources]]
+tag = "one"
+root = "one"
+docs_include = ["**/*.md"]
+
+[projects.two]
+docs_bank = "two-docs"
+git_sync = true
+
+[[projects.two.sources]]
+tag = "two"
+root = "two"
+docs_include = ["**/*.md"]
+"#,
+        );
+        let config = load(&path, &["one", "two"], &HashMap::new()).expect("load");
+        let active = config
+            .clone()
+            .with_git_sync_projects(&["one".to_string()])
+            .expect("one");
+        assert!(active.git_sync_enabled);
+        assert_eq!(active.git_sync.len(), 1);
+        assert_eq!(active.git_sync[0].project, "one");
+        assert!(config
+            .with_git_sync_projects(&["missing".to_string()])
+            .is_err());
     }
 
     #[test]

@@ -266,10 +266,10 @@ func mergeLabels(defaults, overrides map[string]string) map[string]string {
 	}
 	merged := make(map[string]string, len(defaults)+len(overrides))
 	for key, value := range defaults {
-		merged[Normalize(key)] = value
+		merged[NormalizeLabel(key)] = value
 	}
 	for key, value := range overrides {
-		merged[Normalize(key)] = value
+		merged[NormalizeLabel(key)] = value
 	}
 	return merged
 }

@@ -3,6 +3,8 @@ package discovery
 import (
 	"sort"
 	"strings"
+
+	"synthetic/go-multichunk-workflow/internal/catalog"
 )
 
 // Signal is the normalized form of an inbound alert or change event that should
@@ -124,14 +126,7 @@ func FiltersFromSignal(signal Signal) Filters {
 // uses the qualified form. The two functions share a name on purpose; the
 // package qualifier is the disambiguation.
 func Normalize(key string) string {
-	normalized := strings.ToLower(strings.TrimSpace(key))
-	for _, prefix := range []string{"labels.", "label.", "metadata."} {
-		normalized = strings.TrimPrefix(normalized, prefix)
-	}
-	normalized = strings.TrimSpace(normalized)
-	normalized = strings.ReplaceAll(normalized, "_", "-")
-	normalized = strings.Join(strings.Fields(normalized), "-")
-	return strings.Trim(normalized, "-")
+	return catalog.NormalizeLabel(key)
 }
 
 // ApplyLabelFilters keeps the candidates that satisfy every condition in the

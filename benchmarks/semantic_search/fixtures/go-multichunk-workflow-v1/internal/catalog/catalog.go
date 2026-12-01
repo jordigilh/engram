@@ -165,7 +165,7 @@ func (c *Catalog) SelectByLabel(selector map[string]string) []Workflow {
 		matched := 0
 		accepted := true
 		for labelKey, want := range selector {
-			got, ok := workflow.Labels[Normalize(labelKey)]
+			got, ok := workflow.Labels[NormalizeLabel(labelKey)]
 			if !ok {
 				// Tolerate catalogs whose label keys were authored with the
 				// original spelling rather than the normalized one. This is a
@@ -198,6 +198,30 @@ func (c *Catalog) SelectByLabel(selector map[string]string) []Workflow {
 	return selected
 }
 
+// NormalizeLabel converts a label selector key into its canonical form:
+// trimmed, lowercased, with repeated "labels."/"label."/"metadata." prefixes
+// stripped, underscores and whitespace folded into dashes, and dotted/slashed
+// qualifiers such as "app.kubernetes.io/name" preserved. It is idempotent.
+func NormalizeLabel(key string) string {
+	normalized := strings.ToLower(strings.TrimSpace(key))
+	for {
+		stripped := false
+		for _, prefix := range []string{"labels.", "label.", "metadata."} {
+			if strings.HasPrefix(normalized, prefix) {
+				normalized = strings.TrimPrefix(normalized, prefix)
+				stripped = true
+			}
+		}
+		if !stripped {
+			break
+		}
+	}
+	normalized = strings.TrimSpace(normalized)
+	normalized = strings.ReplaceAll(normalized, "_", "-")
+	normalized = strings.Join(strings.Fields(normalized), "-")
+	return strings.Trim(normalized, "-")
+}
+
 // Normalize converts a workflow identifier into its canonical form: trimmed,
 // lowercased, with underscores, slashes, dots, and whitespace folded into
 // single dashes.
@@ -205,10 +229,9 @@ func (c *Catalog) SelectByLabel(selector map[string]string) []Workflow {
 // Normalize is idempotent: Normalize(Normalize(id)) == Normalize(id). It does
 // not reject characters; validation is responsible for reporting identifiers
 // that normalize to an empty string. Callers that normalize label selector keys
-// should use discovery/filters.Normalize instead, which applies the label-key
-// rules (prefix stripping, dotted suffix handling) rather than the identifier
-// rules implemented here. The two functions intentionally share a name so that
-// a caller must choose the right package at each call site.
+// should use NormalizeLabel instead, which applies the label-key rules
+// (prefix stripping, dotted/slashed qualifier preservation) rather than the
+// identifier rules implemented here.
 func Normalize(id string) string {
 	lowered := strings.ToLower(strings.TrimSpace(id))
 	if lowered == "" {
@@ -334,7 +357,7 @@ func (w Workflow) Clone() Workflow {
 	if w.Labels != nil {
 		clone.Labels = make(map[string]string, len(w.Labels))
 		for key, value := range w.Labels {
-			clone.Labels[Normalize(key)] = value
+			clone.Labels[NormalizeLabel(key)] = value
 		}
 	}
 
@@ -345,7 +368,7 @@ func (w Workflow) Clone() Workflow {
 		if action.Labels != nil {
 			clone.Actions[i].Labels = make(map[string]string, len(action.Labels))
 			for key, value := range action.Labels {
-				clone.Actions[i].Labels[Normalize(key)] = value
+				clone.Actions[i].Labels[NormalizeLabel(key)] = value
 			}
 		}
 	}
@@ -375,4 +398,10 @@ func (e *ValidationError) Error() string {
 		return fmt.Sprintf("catalog: field %s: %s", e.Field, e.Reason)
 	}
 	return fmt.Sprintf("catalog: workflow %q field %s: %s", e.ID, e.Field, e.Reason)
+}
+
+// Unwrap reports the malformed-entry sentinel so errors.Is(err,
+// ErrInvalidWorkflow) succeeds while callers can still inspect Field and Reason.
+func (e *ValidationError) Unwrap() error {
+	return ErrInvalidWorkflow
 }

@@ -90,13 +90,12 @@ func NewRecorder(sink Sink, capacity int) (*Recorder, error) {
 	if capacity < 0 {
 		return nil, fmt.Errorf("audit: capacity must not be negative, got %d", capacity)
 	}
-	if sink == nil {
-		sink = &memorySink{records: make([]Record, 0, 16)}
-	}
-
 	resolved := capacity
 	if resolved == 0 {
 		resolved = 64
+	}
+	if sink == nil {
+		sink = &memorySink{records: make([]Record, 0, resolved), capacity: resolved}
 	}
 
 	return &Recorder{
@@ -240,12 +239,14 @@ func (r *Recorder) Counters() map[string]int64 {
 // selection fast or slow", not "what is p99". They are applied inline in Record
 // so that the bucket set stays visible next to the counter keys it produces.
 
-// memorySink retains every record it receives. It is used when NewRecorder is
-// called without a sink and is also convenient for tools that want to inspect a
-// batch after the fact.
+// memorySink retains records it receives. NewRecorder gives the default sink
+// the recorder's capacity so the default path is bounded too; an explicitly
+// constructed memorySink with capacity zero retains everything for tools that
+// want a full batch.
 type memorySink struct {
-	mu      sync.Mutex
-	records []Record
+	mu       sync.Mutex
+	records  []Record
+	capacity int
 }
 
 // Write appends the record.
@@ -261,6 +262,11 @@ func (m *memorySink) Write(record Record) error {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.capacity > 0 && len(m.records) >= m.capacity {
+		copy(m.records, m.records[1:])
+		m.records[len(m.records)-1] = record
+		return nil
+	}
 	m.records = append(m.records, record)
 	return nil
 }

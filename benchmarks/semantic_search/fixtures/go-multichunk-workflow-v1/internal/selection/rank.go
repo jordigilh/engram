@@ -193,7 +193,7 @@ func labelOverlap(workflowLabels, signalLabels map[string]string) int {
 		if trimmed == "" {
 			continue
 		}
-		if got, ok := normalized[discovery.Normalize(key)]; ok && got == trimmed {
+		if got, ok := normalized[discovery.Normalize(key)]; ok && strings.TrimSpace(got) == trimmed {
 			matches++
 		}
 	}

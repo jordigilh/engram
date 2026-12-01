@@ -6,9 +6,9 @@ every earlier Go fixture file fits in a single 2.5 kB chunk, so chunking,
 span-to-unit attribution, and chunk-level recall were never actually measured.
 
 - 8 production `.go` files, 82,451 bytes total (8.0-13.7 kB each)
-- 69 manifest units (22 types, 21 functions, 23 methods, 3 values)
+- 71 manifest units (22 types, 22 functions, 24 methods, 3 values)
 - 8 queries, 3-4 graded answer units each, plus co-located near-miss decoys
-- 8 queries × 69 units of judgments in `qrels.json` (draft)
+- 8 queries × 71 units of judgments in `qrels.json` (draft)
 
 Files are deliberately 3-6 chunks long at the claude-context splitter's
 2,500-character budget, so a retriever that returns "the right file" still has

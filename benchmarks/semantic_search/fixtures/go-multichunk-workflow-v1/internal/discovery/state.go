@@ -111,7 +111,7 @@ func (s *State) BeginAttempt(labels map[string]string) int {
 
 	copied := make(map[string]string, len(labels))
 	for key, value := range labels {
-		copied[catalog.Normalize(key)] = value
+		copied[key] = value
 	}
 
 	s.attempts[number] = &Attempt{

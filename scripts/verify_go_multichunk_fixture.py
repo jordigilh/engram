@@ -12,7 +12,8 @@ Checks, in order:
 6. every query has 2-4 grade>=2 units and at least 2 grade 0/1 units in the
    same file(s) as those answer units;
 7. ``go build ./...`` succeeds in the fixture module;
-8. ``git status --porcelain`` shows only the new fixture paths.
+8. the expected fixture paths are present as tracked files or as new
+   working-tree entries; unrelated dirty entries are reported, not attributed.
 
 Exit status is non-zero when any check fails.
 """
@@ -180,7 +181,24 @@ def main() -> int:
         ", ".join(unknown_qrels) if unknown_qrels else f"{len(qrels_ids)} referenced",
     )
 
-    # --- 5. qrels coverage ------------------------------------------------
+    # --- 5. query identity and qrels coverage ----------------------------
+    truth_query_ids = [query["id"] for query in truth["queries"]]
+    qrels_query_ids = [query["id"] for query in qrels["queries"]]
+    check(
+        len(truth_query_ids) == 8,
+        "truth has the documented eight queries",
+        f"{len(truth_query_ids)} queries",
+    )
+    check(
+        len(qrels_query_ids) == len(set(qrels_query_ids)),
+        "qrels query IDs are unique",
+        f"{len(qrels_query_ids)} queries",
+    )
+    check(
+        set(qrels_query_ids) == set(truth_query_ids),
+        "qrels query set matches truth",
+        f"truth={len(truth_query_ids)} qrels={len(qrels_query_ids)}",
+    )
     coverage_failures: list[str] = []
     for query in qrels["queries"]:
         rows = query["judgments"]
@@ -264,46 +282,53 @@ def main() -> int:
                 return True
         return False
 
+    def is_tracked(root: str) -> bool:
+        tracked = subprocess.run(
+            ["git", "ls-files", "--", root],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        return bool(tracked.stdout.strip())
+
+    tracked_roots = {root for root in expected if is_tracked(root)}
     ours: list[str] = []
-    preexisting: list[str] = []
-    violations: list[str] = []
+    unrelated: list[str] = []
+    deletions: list[str] = []
     for line in entries:
         code = line[:2]
         path = line[3:].strip()
         if path.startswith('"') and path.endswith('"'):
             path = path[1:-1]
-        if code == "??" and is_expected(path):
-            ours.append(path)
-        elif is_expected(path):
-            violations.append(line)
+        if is_expected(path):
+            if "D" in code:
+                deletions.append(line)
+            else:
+                ours.append(path)
         else:
-            preexisting.append(line)
+            unrelated.append(line)
 
-    covered = set()
+    covered = set(tracked_roots)
     for path in ours:
         stripped = path.rstrip("/")
         for wanted in expected:
-            if stripped == wanted or wanted.startswith(stripped + "/"):
+            if stripped == wanted or wanted.startswith(stripped + "/") or stripped.startswith(wanted + "/"):
                 covered.add(wanted)
     uncovered = sorted(expected - covered)
     check(
-        not violations,
-        "no tracked file under the new paths was modified",
-        "; ".join(violations) if violations else "none",
+        not deletions,
+        "expected fixture paths were not deleted",
+        "; ".join(deletions) if deletions else "none",
     )
     check(
         not uncovered,
-        "all new paths appear in git status",
+        "every expected fixture path is tracked or newly added",
         ", ".join(uncovered) if uncovered else f"{len(covered)} roots",
     )
-    check(
-        True,
-        "only the new paths are attributable to this work",
-        f"{len(ours)} new entries, {len(preexisting)} pre-existing dirty entries (not ours)",
-    )
-    if preexisting:
-        print("\npre-existing dirty entries (present before this fixture, left untouched):")
-        for line in preexisting:
+    print(f"INFO  unrelated working-tree entries: {len(unrelated)} (reported, not attributed to this fixture)")
+    if unrelated:
+        for line in unrelated:
             print(f"  {line}")
 
     # --- summary ----------------------------------------------------------

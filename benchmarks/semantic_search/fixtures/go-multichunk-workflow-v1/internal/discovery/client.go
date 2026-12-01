@@ -50,8 +50,9 @@ type ClientOptions struct {
 	// Zero selects the default of three; a negative value is rejected because
 	// "negative attempts" is a configuration mistake, not a policy.
 	MaxAttempts int
-	// Sleep is invoked between attempts. Nil selects time.Sleep.
-	Sleep func(time.Duration)
+	// Sleep waits between attempts. Nil selects a context-aware timer so a
+	// cancelled caller returns without waiting out the full backoff.
+	Sleep func(context.Context, time.Duration) error
 	// Backoff computes the delay before the given attempt number. Nil selects
 	// an exponential delay capped at one second.
 	Backoff func(attempt int) time.Duration
@@ -103,7 +104,19 @@ func NewClient(transport Transport, state *State, options ClientOptions) (*Clien
 		resolved.MaxAttempts = 3
 	}
 	if resolved.Sleep == nil {
-		resolved.Sleep = time.Sleep
+		resolved.Sleep = func(ctx context.Context, delay time.Duration) error {
+			if delay <= 0 {
+				return nil
+			}
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-timer.C:
+				return nil
+			}
+		}
 	}
 	if resolved.Backoff == nil {
 		resolved.Backoff = func(attempt int) time.Duration {
@@ -213,7 +226,9 @@ func (c *Client) Discover(ctx context.Context, signal Signal) ([]string, error) 
 		if attempt == c.options.MaxAttempts {
 			break
 		}
-		c.options.Sleep(c.options.Backoff(attempt))
+		if sleepErr := c.options.Sleep(ctx, c.options.Backoff(attempt)); sleepErr != nil {
+			return nil, sleepErr
+		}
 	}
 
 	return nil, &RetryError{

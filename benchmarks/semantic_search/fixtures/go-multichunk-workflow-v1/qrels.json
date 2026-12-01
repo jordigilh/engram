@@ -20,7 +20,7 @@
     "files": 8,
     "bytes": 82451
   },
-  "unit_count": 69,
+  "unit_count": 71,
   "queries": [
     {
       "id": "decode-to-validated-workflow",
@@ -371,6 +371,16 @@
           "unit_id": "internal/selection/validator.go::RejectionError.Error",
           "grade": 0,
           "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::NormalizeLabel",
+          "grade": 0,
+          "rationale": "Supporting declaration added with the label-normalization and sentinel fixes; not relevant to this query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ValidationError.Unwrap",
+          "grade": 0,
+          "rationale": "Supporting declaration added with the label-normalization and sentinel fixes; not relevant to this query."
         }
       ]
     },
@@ -723,6 +733,16 @@
           "unit_id": "internal/selection/validator.go::RejectionError.Error",
           "grade": 0,
           "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::NormalizeLabel",
+          "grade": 0,
+          "rationale": "Supporting declaration added with the label-normalization and sentinel fixes; not relevant to this query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ValidationError.Unwrap",
+          "grade": 0,
+          "rationale": "Supporting declaration added with the label-normalization and sentinel fixes; not relevant to this query."
         }
       ]
     },
@@ -1075,6 +1095,16 @@
           "unit_id": "internal/selection/validator.go::RejectionError.Error",
           "grade": 0,
           "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::NormalizeLabel",
+          "grade": 0,
+          "rationale": "Supporting declaration added with the label-normalization and sentinel fixes; not relevant to this query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ValidationError.Unwrap",
+          "grade": 0,
+          "rationale": "Supporting declaration added with the label-normalization and sentinel fixes; not relevant to this query."
         }
       ]
     },
@@ -1427,6 +1457,16 @@
           "unit_id": "internal/selection/validator.go::RejectionError.Error",
           "grade": 0,
           "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::NormalizeLabel",
+          "grade": 0,
+          "rationale": "Supporting declaration added with the label-normalization and sentinel fixes; not relevant to this query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ValidationError.Unwrap",
+          "grade": 0,
+          "rationale": "Supporting declaration added with the label-normalization and sentinel fixes; not relevant to this query."
         }
       ]
     },
@@ -1779,6 +1819,16 @@
           "unit_id": "internal/selection/validator.go::RejectionError.Error",
           "grade": 0,
           "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::NormalizeLabel",
+          "grade": 0,
+          "rationale": "Supporting declaration added with the label-normalization and sentinel fixes; not relevant to this query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ValidationError.Unwrap",
+          "grade": 0,
+          "rationale": "Supporting declaration added with the label-normalization and sentinel fixes; not relevant to this query."
         }
       ]
     },
@@ -2131,6 +2181,16 @@
           "unit_id": "internal/selection/validator.go::RejectionError.Error",
           "grade": 0,
           "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::NormalizeLabel",
+          "grade": 0,
+          "rationale": "Supporting declaration added with the label-normalization and sentinel fixes; not relevant to this query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ValidationError.Unwrap",
+          "grade": 0,
+          "rationale": "Supporting declaration added with the label-normalization and sentinel fixes; not relevant to this query."
         }
       ]
     },
@@ -2483,6 +2543,16 @@
           "unit_id": "internal/selection/validator.go::RejectionError.Error",
           "grade": 0,
           "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::NormalizeLabel",
+          "grade": 0,
+          "rationale": "Supporting declaration added with the label-normalization and sentinel fixes; not relevant to this query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ValidationError.Unwrap",
+          "grade": 0,
+          "rationale": "Supporting declaration added with the label-normalization and sentinel fixes; not relevant to this query."
         }
       ]
     },
@@ -2835,6 +2905,16 @@
           "unit_id": "internal/selection/validator.go::RejectionError.Error",
           "grade": 0,
           "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::NormalizeLabel",
+          "grade": 0,
+          "rationale": "Supporting declaration added with the label-normalization and sentinel fixes; not relevant to this query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ValidationError.Unwrap",
+          "grade": 0,
+          "rationale": "Supporting declaration added with the label-normalization and sentinel fixes; not relevant to this query."
         }
       ]
     }

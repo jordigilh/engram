@@ -2,7 +2,7 @@
   "schema_version": 1,
   "suite_id": "synthetic-go-multichunk-workflow",
   "fixture_id": "go-multichunk-workflow-v1",
-  "judgment_status": "draft",
+  "judgment_status": "adjudicated",
   "candidate_pool_complete": true,
   "source_truth": true,
   "source": {
@@ -2918,5 +2918,55 @@
         }
       ]
     }
-  ]
+  ],
+  "adjudication": {
+    "status": "adjudicated",
+    "decisions": [
+      {
+        "unit_id": "internal/catalog/loader.go::rawEntry.workflow",
+        "queries": [
+          "decode-to-validated-workflow"
+        ],
+        "grade": 3,
+        "confidence": "0.97",
+        "basis": "loader.go:200-253 converts a decoded entry into a Workflow (trim, defaults, display/version fallbacks, label normalization)."
+      },
+      {
+        "unit_id": "internal/catalog/loader.go::rawEntry.workflow",
+        "queries": [
+          "loader-defaults-precedence"
+        ],
+        "grade": 2,
+        "confidence": "0.93",
+        "basis": "loader.go:208-215 applies pointer-based defaults without clamping; 239-242 applies label overrides. Range validation remains validateWorkflow, so this is a required supporting unit, not the sole answer."
+      },
+      {
+        "unit_id": "internal/selection/validator.go::Validator.IsAllowed",
+        "queries": [
+          "reject-undiscovered-guard"
+        ],
+        "grade": 2,
+        "confidence": "0.95",
+        "basis": "validator.go:176-178 delegates to Validate; Validate performs the undiscovered rejection at 151-156. IsAllowed preserves the outcome and discards the reason."
+      },
+      {
+        "unit_id": "internal/discovery/filters.go::Normalize",
+        "queries": [
+          "signal-to-ranked-candidates"
+        ],
+        "grade": 1,
+        "confidence": "0.95",
+        "basis": "filters.go:128-130 is the shared label-key normalizer; it neither derives the selector nor scores candidates."
+      },
+      {
+        "unit_id": "internal/discovery/filters.go::Normalize",
+        "queries": [
+          "normalize-identifier-vs-label-key"
+        ],
+        "grade": 0,
+        "confidence": "0.98",
+        "basis": "Near-miss decoy: it preserves dots/slashes for label keys, while catalog.Normalize folds them for workflow identifiers."
+      }
+    ]
+  }
 }

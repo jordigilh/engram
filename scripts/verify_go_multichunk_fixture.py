@@ -237,9 +237,9 @@ def main() -> int:
     )
 
     check(
-        qrels.get("judgment_status") == "draft",
-        "qrels are marked draft",
-        f"status={qrels.get('judgment_status')!r} (Engram refuses draft qrels until adjudicated)",
+        qrels.get("judgment_status") == "adjudicated",
+        "qrels are adjudicated",
+        f"status={qrels.get('judgment_status')!r}",
     )
 
     # --- 7. build ---------------------------------------------------------
@@ -269,7 +269,8 @@ def main() -> int:
     fixture_rel = FIXTURE.relative_to(ROOT).as_posix()
     tool_rel = TOOL.relative_to(ROOT).as_posix()
     verifier_rel = VERIFIER.relative_to(ROOT).as_posix()
-    expected = {fixture_rel, tool_rel, verifier_rel}
+    ablation_rel = (ROOT / "scripts" / "run_go_multichunk_ablation.py").relative_to(ROOT).as_posix()
+    expected = {fixture_rel, tool_rel, verifier_rel, ablation_rel}
 
     def is_expected(path: str) -> bool:
         stripped = path.rstrip("/")

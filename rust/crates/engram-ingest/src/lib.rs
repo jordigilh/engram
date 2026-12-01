@@ -64,8 +64,10 @@ pub use hashing::{sha256_hex, ContentHash, HashError};
 pub use http::{HttpResponse, HttpTransport, ReqwestTransport};
 pub use ids::{chunk_document_id, document_base_id, pathlib_suffix, stable_section_key};
 pub use issue_poll::{
-    apply_snapshot, ingest_issue_stream, poll_board, poll_discussions, poll_github,
-    poll_issue_stream, poll_jira, stream_fingerprint, validate_bank_streams, IssueIngestError,
+    apply_snapshot, ingest_issue_stream, ingest_issue_stream_with_cancel, poll_board,
+    poll_board_with_cancel, poll_discussions, poll_discussions_with_cancel, poll_github,
+    poll_github_with_cancel, poll_issue_stream, poll_issue_stream_with_cancel, poll_jira,
+    poll_jira_with_cancel, stream_fingerprint, validate_bank_streams, IssueIngestError,
     IssueIngestOutcome, IssuePollOutcome, IssueProvider, IssueSnapshot, IssueStream, PollError,
     DEFAULT_GITHUB_API,
 };

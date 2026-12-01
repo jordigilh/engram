@@ -16,7 +16,9 @@ use crate::audit::AuditMetrics;
 use crate::config::{ConfigError, DocsSource, RuntimeConfig};
 use crate::git_sync::{GitSync, GitSyncHandle, GitSyncOutcome};
 use crate::http::{HttpTransport, ReqwestTransport};
-use crate::issue_poll::{ingest_issue_stream, IssueIngestError, IssueIngestOutcome, PollError};
+use crate::issue_poll::{
+    ingest_issue_stream_with_cancel, IssueIngestError, IssueIngestOutcome, PollError,
+};
 use crate::reconcile::{reconcile, Reconciliation};
 use crate::scan::{scan_source_with_shutdown, ScanError};
 use crate::sink::{HindsightSink, SinkError};
@@ -409,13 +411,14 @@ impl Runtime {
                 failures.push(reason);
                 continue;
             };
-            match ingest_issue_stream(
+            match ingest_issue_stream_with_cancel(
                 client,
                 source_id,
                 stream,
                 self.issue_transport.as_ref(),
                 token,
                 Utc::now(),
+                &|| shutdown.is_some_and(Shutdown::is_cancelled),
             ) {
                 Ok(IssueIngestOutcome::Applied { summary, cursor }) => {
                     self.issue_retry_after
@@ -441,6 +444,10 @@ impl Runtime {
                         "engram-ingest: {label}: not modified ({} item(s))",
                         cursor.item_count
                     );
+                }
+                Err(IssueIngestError::Cancelled) => {
+                    eprintln!("engram-ingest: {label}: poll cancelled by shutdown");
+                    break;
                 }
                 Err(error) => {
                     if let IssueIngestError::Poll(PollError::RateLimited {

@@ -637,6 +637,13 @@ path is reused unchanged.
 - Issue banks join `bank_ids()`, so the same bank-scoped worker delivers their
   retains and tombstones. Changing an existing source's bank is still rejected
   (`BankChanged`).
+- Shutdown is checked before every provider page request, at the poll
+  dispatch boundary, and before a polled snapshot is applied. A cancellation
+  observed before those points applies nothing and leaves the cursor
+  unchanged, so the next start replays the stream. A request already in flight
+  can still record an in-flight error, and a 304 is discarded when the
+  cancellation is observed at the dispatch check; replay handles both safely. `poll_issue_stream` and `ingest_issue_stream` remain
+  non-cancellable wrappers; the runtime uses the `*_with_cancel` variants.
 
 ## Running the Postgres harness
 

@@ -53,6 +53,8 @@ pub enum PollError {
     Invalid(String),
     #[error("provider snapshot was unstable: {0}")]
     Unstable(String),
+    #[error("poll cancelled by the caller")]
+    Cancelled,
     #[error(transparent)]
     Issue(#[from] IssueError),
 }
@@ -598,12 +600,42 @@ pub fn poll_issue_stream(
     stream: &IssueStream,
     cursor: Option<&IssueCursor>,
 ) -> Result<IssuePollOutcome, PollError> {
+    poll_issue_stream_with_cancel(transport, token, stream, cursor, &|| false)
+}
+
+/// Cancellable poll entrypoint. `cancel` is checked before every provider
+/// request and before a snapshot is returned; a cancelled poll never yields a
+/// partial snapshot.
+pub fn poll_issue_stream_with_cancel(
+    transport: &dyn HttpTransport,
+    token: &str,
+    stream: &IssueStream,
+    cursor: Option<&IssueCursor>,
+    cancel: &dyn Fn() -> bool,
+) -> Result<IssuePollOutcome, PollError> {
+    check_cancel(cancel)?;
     stream.validate()?;
-    match stream.provider {
-        IssueProvider::GitHub => poll_github(transport, token, DEFAULT_GITHUB_API, stream, cursor),
-        IssueProvider::Jira => poll_jira(transport, token, stream, cursor),
-        IssueProvider::GitHubDiscussions => poll_discussions(transport, token, stream, cursor),
-        IssueProvider::GitHubProjects => poll_board(transport, token, stream),
+    let outcome = match stream.provider {
+        IssueProvider::GitHub => {
+            poll_github_with_cancel(transport, token, DEFAULT_GITHUB_API, stream, cursor, cancel)
+        }
+        IssueProvider::Jira => poll_jira_with_cancel(transport, token, stream, cursor, cancel),
+        IssueProvider::GitHubDiscussions => {
+            poll_discussions_with_cancel(transport, token, stream, cursor, cancel)
+        }
+        IssueProvider::GitHubProjects => poll_board_with_cancel(transport, token, stream, cancel),
+    }?;
+    // Final boundary check: a provider can finish between two loop checks
+    // (for example a single empty page) after the caller asked to stop.
+    check_cancel(cancel)?;
+    Ok(outcome)
+}
+
+fn check_cancel(cancel: &dyn Fn() -> bool) -> Result<(), PollError> {
+    if cancel() {
+        Err(PollError::Cancelled)
+    } else {
+        Ok(())
     }
 }
 
@@ -613,6 +645,17 @@ pub fn poll_github(
     api_base: &str,
     stream: &IssueStream,
     cursor: Option<&IssueCursor>,
+) -> Result<IssuePollOutcome, PollError> {
+    poll_github_with_cancel(transport, token, api_base, stream, cursor, &|| false)
+}
+
+pub fn poll_github_with_cancel(
+    transport: &dyn HttpTransport,
+    token: &str,
+    api_base: &str,
+    stream: &IssueStream,
+    cursor: Option<&IssueCursor>,
+    cancel: &dyn Fn() -> bool,
 ) -> Result<IssuePollOutcome, PollError> {
     let repo = stream
         .repo
@@ -643,6 +686,7 @@ pub fn poll_github(
     let initial_url = url.clone();
 
     loop {
+        check_cancel(cancel)?;
         page_count += 1;
         if page_count > MAX_PAGES {
             return Err(PollError::Truncated(stream.limit));
@@ -655,6 +699,7 @@ pub fn poll_github(
         }
         let response = transport.get(&url, &request_headers)?;
         if page_count == 1 && response.status == 304 {
+            check_cancel(cancel)?;
             return Ok(IssuePollOutcome::NotModified);
         }
         if response.status != 200 {
@@ -710,6 +755,7 @@ pub fn poll_github(
             api_base,
             is_pr_stream,
             stream.limit,
+            cancel,
         ) {
             Ok(second) => first_identities == second,
             Err(PollError::Truncated(_)) => false,
@@ -719,6 +765,7 @@ pub fn poll_github(
 
     let mut plans = Vec::new();
     for item in items.iter() {
+        check_cancel(cancel)?;
         let is_pr = is_pr_stream || item.get("pull_request").is_some();
         if (kind == GitHubKind::Pr) != is_pr {
             continue;
@@ -729,7 +776,7 @@ pub fn poll_github(
             .ok_or_else(|| PollError::Invalid("issue without number".into()))?;
         // `/pulls` has no comment count; `/issues` exposes it for issues.
         let comments = if is_pr || item.get("comments").and_then(Value::as_u64).unwrap_or(0) > 0 {
-            github_comments(transport, api_base, &headers, repo, number)?
+            github_comments(transport, api_base, &headers, repo, number, cancel)?
         } else {
             Vec::new()
         };
@@ -743,6 +790,7 @@ pub fn poll_github(
         )?);
     }
 
+    check_cancel(cancel)?;
     Ok(IssuePollOutcome::Snapshot(IssueSnapshot {
         plans,
         page_count,
@@ -787,10 +835,12 @@ fn fetch_github_identities(
     api_base: &str,
     is_pr_stream: bool,
     limit: usize,
+    cancel: &dyn Fn() -> bool,
 ) -> Result<Vec<u64>, PollError> {
     let mut identities = Vec::new();
     let mut url = initial_url.to_string();
     for _ in 0..MAX_PAGES {
+        check_cancel(cancel)?;
         let response = transport.get(&url, headers)?;
         if response.status != 200 {
             return Err(PollError::from_status(
@@ -824,6 +874,7 @@ fn github_comments(
     headers: &[(&str, String)],
     repo: &str,
     number: u64,
+    cancel: &dyn Fn() -> bool,
 ) -> Result<Vec<Value>, PollError> {
     let mut url = format!(
         "{}/repos/{repo}/issues/{number}/comments?per_page={GITHUB_PAGE_SIZE}",
@@ -831,6 +882,7 @@ fn github_comments(
     );
     let mut comments = Vec::new();
     for _ in 0..MAX_PAGES {
+        check_cancel(cancel)?;
         let response = transport.get(&url, headers)?;
         if response.status != 200 {
             return Err(PollError::from_status(
@@ -923,7 +975,17 @@ pub fn poll_jira(
     transport: &dyn HttpTransport,
     token: &str,
     stream: &IssueStream,
+    cursor: Option<&IssueCursor>,
+) -> Result<IssuePollOutcome, PollError> {
+    poll_jira_with_cancel(transport, token, stream, cursor, &|| false)
+}
+
+pub fn poll_jira_with_cancel(
+    transport: &dyn HttpTransport,
+    token: &str,
+    stream: &IssueStream,
     _cursor: Option<&IssueCursor>,
+    cancel: &dyn Fn() -> bool,
 ) -> Result<IssuePollOutcome, PollError> {
     let server = stream
         .jira_server
@@ -962,6 +1024,7 @@ pub fn poll_jira(
     let mut last_updated: Option<String> = None;
 
     loop {
+        check_cancel(cancel)?;
         page_count += 1;
         if page_count > MAX_PAGES {
             return Err(PollError::Truncated(stream.limit));
@@ -1070,6 +1133,7 @@ pub fn poll_jira(
             stream.chunk_overlap,
         )?);
     }
+    check_cancel(cancel)?;
     Ok(IssuePollOutcome::Snapshot(IssueSnapshot {
         plans,
         page_count,
@@ -1221,7 +1285,17 @@ pub fn poll_discussions(
     transport: &dyn HttpTransport,
     token: &str,
     stream: &IssueStream,
+    cursor: Option<&IssueCursor>,
+) -> Result<IssuePollOutcome, PollError> {
+    poll_discussions_with_cancel(transport, token, stream, cursor, &|| false)
+}
+
+pub fn poll_discussions_with_cancel(
+    transport: &dyn HttpTransport,
+    token: &str,
+    stream: &IssueStream,
     _cursor: Option<&IssueCursor>,
+    cancel: &dyn Fn() -> bool,
 ) -> Result<IssuePollOutcome, PollError> {
     let repo = stream
         .repo
@@ -1239,6 +1313,7 @@ pub fn poll_discussions(
     let mut truncated = false;
 
     loop {
+        check_cancel(cancel)?;
         page_count += 1;
         if page_count > MAX_PAGES {
             return Err(PollError::Truncated(stream.limit));
@@ -1315,7 +1390,7 @@ pub fn poll_discussions(
         true
     } else {
         let identities: Vec<u64> = discussions.iter().map(|item| item.number).collect();
-        match fetch_discussion_numbers(transport, token, owner, name, stream.limit) {
+        match fetch_discussion_numbers(transport, token, owner, name, stream.limit, cancel) {
             Ok(second) => identities == second,
             Err(PollError::Truncated(_)) => false,
             Err(error) => return Err(error),
@@ -1333,6 +1408,7 @@ pub fn poll_discussions(
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
+    check_cancel(cancel)?;
     Ok(IssuePollOutcome::Snapshot(IssueSnapshot {
         plans,
         page_count,
@@ -1349,11 +1425,13 @@ fn fetch_discussion_numbers(
     owner: &str,
     name: &str,
     limit: usize,
+    cancel: &dyn Fn() -> bool,
 ) -> Result<Vec<u64>, PollError> {
     let mut numbers = Vec::new();
     let mut after = Value::Null;
     let mut cursors = BTreeSet::new();
     for _ in 0..MAX_PAGES {
+        check_cancel(cancel)?;
         let remaining = limit.saturating_sub(numbers.len());
         if remaining == 0 {
             return Err(PollError::Truncated(limit));
@@ -1424,6 +1502,7 @@ fn fetch_board_pass(
     token: &str,
     organization: &str,
     number: u64,
+    cancel: &dyn Fn() -> bool,
 ) -> Result<BoardPass, PollError> {
     let mut items: Vec<BoardItem> = Vec::new();
     let mut title = String::new();
@@ -1433,6 +1512,7 @@ fn fetch_board_pass(
     let mut page_count = 0usize;
 
     loop {
+        check_cancel(cancel)?;
         page_count += 1;
         if page_count > MAX_PAGES {
             return Err(PollError::Truncated(MAX_PAGES));
@@ -1512,6 +1592,15 @@ pub fn poll_board(
     token: &str,
     stream: &IssueStream,
 ) -> Result<IssuePollOutcome, PollError> {
+    poll_board_with_cancel(transport, token, stream, &|| false)
+}
+
+pub fn poll_board_with_cancel(
+    transport: &dyn HttpTransport,
+    token: &str,
+    stream: &IssueStream,
+    cancel: &dyn Fn() -> bool,
+) -> Result<IssuePollOutcome, PollError> {
     let organization = stream
         .github_organization
         .as_deref()
@@ -1519,11 +1608,12 @@ pub fn poll_board(
     let number = stream
         .github_project_number
         .ok_or_else(|| PollError::Invalid("board stream needs a project number".into()))?;
-    let first = fetch_board_pass(transport, token, organization, number)?;
+    let first = fetch_board_pass(transport, token, organization, number, cancel)?;
     // Offset-based item pages have no snapshot token; require a second
     // identical pass before replacing the board document. Two identical empty
     // passes are a confirmed empty board, not a transient partial page.
-    let second = fetch_board_pass(transport, token, organization, number)?;
+    check_cancel(cancel)?;
+    let second = fetch_board_pass(transport, token, organization, number, cancel)?;
     if first.title != second.title
         || first.description != second.description
         || first.items != second.items
@@ -1544,6 +1634,7 @@ pub fn poll_board(
         stream.document_prefix.as_deref(),
         Some(python_now_local_timestamp()),
     )?;
+    check_cancel(cancel)?;
     Ok(IssuePollOutcome::Snapshot(IssueSnapshot {
         item_count: board.items.len(),
         plans: vec![plan],
@@ -1569,6 +1660,10 @@ pub enum IssueIngestError {
     Poll(#[from] PollError),
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// Shutdown arrived mid-poll. Nothing was applied and the cursor is
+    /// unchanged, so the next start replays the stream.
+    #[error("issue poll cancelled by the caller")]
+    Cancelled,
 }
 
 /// Poll one stream, reconcile its full snapshot, enqueue ledger jobs, and only
@@ -1583,20 +1678,34 @@ pub fn ingest_issue_stream(
     token: &str,
     now: DateTime<Utc>,
 ) -> Result<IssueIngestOutcome, IssueIngestError> {
+    ingest_issue_stream_with_cancel(client, source_id, stream, transport, token, now, &|| false)
+}
+
+pub fn ingest_issue_stream_with_cancel(
+    client: &mut Client,
+    source_id: i64,
+    stream: &IssueStream,
+    transport: &dyn HttpTransport,
+    token: &str,
+    now: DateTime<Utc>,
+    cancel: &dyn Fn() -> bool,
+) -> Result<IssueIngestOutcome, IssueIngestError> {
     let previous = load_issue_cursor(client, source_id)?;
     let base_revision = load_source_revision(client, source_id)?;
     let fingerprint = stream_fingerprint(stream);
-    let outcome = match poll_issue_stream(transport, token, stream, previous.as_ref()) {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            let mut cursor = previous.unwrap_or_default();
-            cursor.last_polled_at = Some(now);
-            cursor.status = "error".to_string();
-            cursor.last_error = Some(error.to_string());
-            save_issue_cursor(client, source_id, &cursor, now)?;
-            return Err(IssueIngestError::Poll(error));
-        }
-    };
+    let outcome =
+        match poll_issue_stream_with_cancel(transport, token, stream, previous.as_ref(), cancel) {
+            Ok(outcome) => outcome,
+            Err(PollError::Cancelled) => return Err(IssueIngestError::Cancelled),
+            Err(error) => {
+                let mut cursor = previous.unwrap_or_default();
+                cursor.last_polled_at = Some(now);
+                cursor.status = "error".to_string();
+                cursor.last_error = Some(error.to_string());
+                save_issue_cursor(client, source_id, &cursor, now)?;
+                return Err(IssueIngestError::Poll(error));
+            }
+        };
     match outcome {
         IssuePollOutcome::NotModified => {
             let mut cursor = previous.unwrap_or_default();
@@ -1608,6 +1717,9 @@ pub fn ingest_issue_stream(
             Ok(IssueIngestOutcome::NotModified(cursor))
         }
         IssuePollOutcome::Snapshot(snapshot) => {
+            if cancel() {
+                return Err(IssueIngestError::Cancelled);
+            }
             // Drop the old ETag before applying so a crash between the ledger
             // commit and the new cursor cannot replay a 304 for the old list.
             let mut invalidated = previous.clone().unwrap_or_default();
@@ -1998,6 +2110,255 @@ mod tests {
         stream.limit = 1;
         let error = poll_jira(&transport, "token", &stream, None).unwrap_err();
         assert!(matches!(error, PollError::Truncated(1)));
+    }
+
+    #[test]
+    fn poll_entrypoints_wrap_and_route_every_provider() {
+        let transport = ScriptedTransport::new(vec![response(200, json!([]))]);
+        let IssuePollOutcome::Snapshot(snapshot) =
+            poll_issue_stream(&transport, "token", &stream(), None).unwrap()
+        else {
+            panic!("expected snapshot");
+        };
+        assert_eq!(snapshot.page_count, 1);
+
+        for stream in [stream(), jira_stream(), discussion_stream(), board_stream()] {
+            let error = poll_issue_stream_with_cancel(&transport, "token", &stream, None, &|| true)
+                .expect_err("cancel before the first request");
+            assert!(matches!(error, PollError::Cancelled));
+        }
+    }
+
+    #[test]
+    fn provider_entrypoint_checks_cancel_before_returning_not_modified() {
+        let transport = ScriptedTransport::new(vec![HttpResponse {
+            status: 304,
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+        }]);
+        let cursor = IssueCursor {
+            etag: Some("\"v1\"".to_string()),
+            fingerprint: Some(stream_fingerprint(&stream())),
+            page_count: 1,
+            ..Default::default()
+        };
+        let cancel = || !transport.requests().is_empty();
+        let error = poll_github_with_cancel(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            Some(&cursor),
+            &cancel,
+        )
+        .expect_err("cancel before a 304 result");
+        assert!(matches!(error, PollError::Cancelled));
+    }
+
+    #[test]
+    fn provider_entrypoint_checks_cancel_before_returning_a_snapshot() {
+        let transport = ScriptedTransport::new(vec![response(200, json!([]))]);
+        let cancel = || !transport.requests().is_empty();
+        let error = poll_github_with_cancel(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            None,
+            &cancel,
+        )
+        .expect_err("cancel after the empty page");
+        assert!(matches!(error, PollError::Cancelled));
+    }
+
+    #[test]
+    fn cancellation_after_an_empty_page_returns_no_snapshot() {
+        let transport = ScriptedTransport::new(vec![response(200, json!([]))]);
+        let cancel = || !transport.requests().is_empty();
+        let error = poll_issue_stream_with_cancel(&transport, "token", &stream(), None, &cancel)
+            .expect_err("cancel after the empty page");
+        assert!(matches!(error, PollError::Cancelled));
+    }
+
+    #[test]
+    fn board_cancellation_stops_inside_the_second_pass() {
+        let transport = ScriptedTransport::new(vec![
+            response(200, board_page(vec![board_node(130, "Done")], false, None)),
+            response(
+                200,
+                board_page(vec![board_node(130, "Done")], true, Some("c1")),
+            ),
+            response(200, board_page(vec![board_node(131, "Next")], false, None)),
+        ]);
+        let cancel = || transport.requests().len() >= 2;
+        let error = poll_board_with_cancel(&transport, "token", &board_stream(), &cancel)
+            .expect_err("cancel inside the stability pass");
+        assert!(matches!(error, PollError::Cancelled));
+        assert_eq!(transport.requests().len(), 2);
+    }
+
+    #[test]
+    fn comment_pagination_is_cancellable() {
+        let mut comments = response(
+            200,
+            json!([{"id": 1, "body": "A long enough comment.", "author_association": "MEMBER", "user": {"login": "alice"}}]),
+        );
+        comments.headers.insert(
+            "link".to_string(),
+            "<https://api.github.com/comments-next>; rel=\"next\"".to_string(),
+        );
+        let transport = ScriptedTransport::new(vec![
+            response(
+                200,
+                json!([github_item_with_comments(1, "2026-01-02T00:00:00Z", 1)]),
+            ),
+            comments,
+        ]);
+        let cancel = || transport.requests().len() >= 2;
+        let error = poll_github_with_cancel(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            None,
+            &cancel,
+        )
+        .expect_err("cancel between comment pages");
+        assert!(matches!(error, PollError::Cancelled));
+        assert_eq!(transport.requests().len(), 2);
+    }
+
+    #[test]
+    fn discussion_identity_pass_is_cancellable() {
+        let transport = ScriptedTransport::new(vec![
+            response(
+                200,
+                discussions_page(vec![discussion_node(2)], true, Some("c1")),
+            ),
+            response(200, discussions_page(vec![discussion_node(1)], false, None)),
+            response(
+                200,
+                discussions_page(vec![discussion_node(2)], true, Some("c1")),
+            ),
+        ]);
+        let cancel = || transport.requests().len() >= 3;
+        let error =
+            poll_discussions_with_cancel(&transport, "token", &discussion_stream(), None, &cancel)
+                .expect_err("cancel inside the identity pass");
+        assert!(matches!(error, PollError::Cancelled));
+        assert_eq!(transport.requests().len(), 3);
+    }
+
+    #[test]
+    fn github_cancellation_stops_before_the_next_page() {
+        let mut first = response(200, json!([github_item(1, "2026-01-02T00:00:00Z")]));
+        first.headers.insert(
+            "link".to_string(),
+            "<https://api.github.com/next>; rel=\"next\"".to_string(),
+        );
+        let transport = ScriptedTransport::new(vec![
+            first,
+            response(200, json!([github_item(2, "2026-01-03T00:00:00Z")])),
+        ]);
+        let cancel = || !transport.requests().is_empty();
+        let error = poll_github_with_cancel(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            None,
+            &cancel,
+        )
+        .expect_err("cancel after the first page");
+        assert!(matches!(error, PollError::Cancelled));
+        assert_eq!(transport.requests().len(), 1);
+    }
+
+    #[test]
+    fn board_cancellation_stops_before_the_second_pass() {
+        let transport = ScriptedTransport::new(vec![response(
+            200,
+            board_page(vec![board_node(130, "Done")], false, None),
+        )]);
+        let cancel = || !transport.requests().is_empty();
+        let error = poll_board_with_cancel(&transport, "token", &board_stream(), &cancel)
+            .expect_err("cancel before the stability pass");
+        assert!(matches!(error, PollError::Cancelled));
+        assert_eq!(transport.requests().len(), 1);
+    }
+
+    #[test]
+    fn github_identity_pass_cancellation_is_checked_before_its_first_request() {
+        let mut first = response(200, json!([github_item(1, "2026-01-02T00:00:00Z")]));
+        first.headers.insert(
+            "link".to_string(),
+            "<https://api.github.com/next>; rel=\"next\"".to_string(),
+        );
+        // Two pages complete the first pass; no response is needed after the
+        // cancellation check in the identity pass.
+        let transport = ScriptedTransport::new(vec![
+            first,
+            response(200, json!([github_item(2, "2026-01-03T00:00:00Z")])),
+        ]);
+        let cancel = || transport.requests().len() >= 2;
+        let error = poll_github_with_cancel(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            None,
+            &cancel,
+        )
+        .expect_err("cancel before the identity pass");
+        assert!(matches!(error, PollError::Cancelled));
+        assert_eq!(transport.requests().len(), 2);
+    }
+
+    #[test]
+    fn jira_cancellation_stops_before_the_next_page() {
+        let transport = ScriptedTransport::new(vec![
+            response(
+                200,
+                json!({"issues": [], "isLast": false, "nextPageToken": "next"}),
+            ),
+            response(200, json!({"issues": [], "isLast": true})),
+        ]);
+        let cancel = || !transport.requests().is_empty();
+        let error = poll_jira_with_cancel(&transport, "token", &jira_stream(), None, &cancel)
+            .expect_err("cancel after the first page");
+        assert!(matches!(error, PollError::Cancelled));
+        assert_eq!(transport.requests().len(), 1);
+    }
+
+    #[test]
+    fn discussion_cancellation_stops_before_the_next_page() {
+        let transport = ScriptedTransport::new(vec![response(
+            200,
+            discussions_page(vec![discussion_node(1)], true, Some("c1")),
+        )]);
+        let cancel = || !transport.requests().is_empty();
+        let error =
+            poll_discussions_with_cancel(&transport, "token", &discussion_stream(), None, &cancel)
+                .expect_err("cancel after the first page");
+        assert!(matches!(error, PollError::Cancelled));
+        assert_eq!(transport.requests().len(), 1);
+    }
+
+    #[test]
+    fn github_comments_cancellation_stops_before_the_request() {
+        let transport = ScriptedTransport::default();
+        let cancel = || true;
+        let error = github_comments(
+            &transport,
+            "https://api.github.com",
+            &github_headers("token"),
+            "org/repo",
+            1,
+            &cancel,
+        )
+        .expect_err("cancel before the comment request");
+        assert!(matches!(error, PollError::Cancelled));
+        assert!(transport.requests().is_empty());
     }
 
     #[test]

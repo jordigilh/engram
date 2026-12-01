@@ -6,7 +6,7 @@ mod support;
 use chrono::{Duration as LedgerDuration, Utc};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,8 +15,9 @@ use engram_ingest::git_sync::{GitPullError, GitRunner, GitSync, GitSyncGroup};
 use engram_ingest::runtime::{Runtime, RuntimeError, SourceOutcome};
 use engram_ingest::worker::Shutdown;
 use engram_ingest::{
-    claim_job, connect, count_drain_jobs, migrate, record_ingest_event, upsert_issue_source,
-    ContentHash, GitHubKind, IngestEvent, IssueStream,
+    claim_job, connect, count_drain_jobs, ingest_issue_stream, ingest_issue_stream_with_cancel,
+    migrate, record_ingest_event, upsert_issue_source, ContentHash, GitHubKind, IngestEvent,
+    IssueIngestError, IssueStream,
 };
 use postgres::Client;
 use support::TestServer;
@@ -1845,6 +1846,11 @@ impl IssueRoutes {
         }
     }
 
+    fn with_etag(mut self, etag: &str) -> Self {
+        self.etag = etag.to_string();
+        self
+    }
+
     fn failing(mut self, fragment: &str) -> Self {
         self.fail_fragment = Some(fragment.to_string());
         self
@@ -2202,4 +2208,167 @@ fn cross_service_repo_short_name_collision_is_rejected() {
         same_repo.repo.as_deref(),
     )
     .expect("same repo may share a bank");
+}
+
+#[test]
+fn cancelled_poll_does_not_apply_or_advance_the_cursor() {
+    let Some((_url, mut client)) = setup() else {
+        eprintln!("ENGRAM_INGEST_TEST_DATABASE_URL is not set; skipping Postgres harness");
+        return;
+    };
+    let stream = IssueStream::github(
+        "example",
+        "example-issues",
+        "org/repo",
+        GitHubKind::Issue,
+        None,
+        100,
+    );
+    let source_id =
+        upsert_issue_source(&mut client, &stream.source_record(), stream.repo.as_deref())
+            .expect("source");
+    let seeded = Arc::new(IssueRoutes::with_items(vec![github_issue(1)], Vec::new()));
+    ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        seeded.as_ref(),
+        "token",
+        Utc::now(),
+    )
+    .expect("seed ingest");
+    let cursor_before: String = client
+        .query_one(
+            "SELECT row_to_json(c)::text FROM engram_ingest.issue_cursors c WHERE source_id = $1",
+            &[&source_id],
+        )
+        .expect("cursor")
+        .get(0);
+    let jobs_before = count_jobs(&mut client, "pending");
+
+    // The empty page is the dangerous snapshot shape: if it reached apply it
+    // would plan deletes for every active document. The final dispatch check
+    // must stop it after the response.
+    // A different ETag forces a 200 empty snapshot instead of a 304, so the
+    // cancellation lands on the pre-apply guard rather than the poll boundary.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = IssueRoutes::with_items(Vec::new(), Vec::new()).with_etag("\"issue-v2\"");
+    let counter = Arc::clone(&calls);
+    let error = ingest_issue_stream_with_cancel(
+        &mut client,
+        source_id,
+        &stream,
+        &transport,
+        "token",
+        Utc::now(),
+        &|| counter.fetch_add(1, Ordering::SeqCst) >= 4,
+    )
+    .expect_err("cancelled poll");
+    assert!(matches!(error, IssueIngestError::Cancelled), "{error}");
+    let cursor_after: String = client
+        .query_one(
+            "SELECT row_to_json(c)::text FROM engram_ingest.issue_cursors c WHERE source_id = $1",
+            &[&source_id],
+        )
+        .expect("cursor")
+        .get(0);
+    assert_eq!(cursor_before, cursor_after);
+    assert_eq!(count_jobs(&mut client, "pending"), jobs_before);
+    let tombstones: i64 = client
+        .query_one("SELECT count(*) FROM engram_ingest.tombstones", &[])
+        .expect("tombstones")
+        .get(0);
+    assert_eq!(tombstones, 0);
+
+    // The next non-cancelled start replays the stream and converges without
+    // creating new work for unchanged content.
+    let replay =
+        IssueRoutes::with_items(vec![github_issue(1)], Vec::new()).with_etag("\"issue-v3\"");
+    let outcome = ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &replay,
+        "token",
+        Utc::now(),
+    )
+    .expect("replay");
+    assert!(matches!(
+        outcome,
+        engram_ingest::IssueIngestOutcome::Applied { .. }
+    ));
+    assert_eq!(count_jobs(&mut client, "pending"), jobs_before);
+}
+
+struct CancelOnRequest {
+    inner: Arc<IssueRoutes>,
+    shutdown: Shutdown,
+}
+
+impl engram_ingest::HttpTransport for CancelOnRequest {
+    fn get(
+        &self,
+        url: &str,
+        headers: &[(&str, String)],
+    ) -> Result<engram_ingest::HttpResponse, engram_ingest::PollError> {
+        let response = self.inner.get(url, headers);
+        self.shutdown.cancel();
+        response
+    }
+
+    fn post_json(
+        &self,
+        url: &str,
+        headers: &[(&str, String)],
+        body: &serde_json::Value,
+    ) -> Result<engram_ingest::HttpResponse, engram_ingest::PollError> {
+        self.inner.post_json(url, headers, body)
+    }
+}
+
+#[test]
+fn runtime_start_cancels_mid_poll_and_skips_remaining_streams() {
+    let Some((url, mut client)) = setup() else {
+        eprintln!("ENGRAM_INGEST_TEST_DATABASE_URL is not set; skipping Postgres harness");
+        return;
+    };
+    let disorder = temp_dir("runtime-cancel");
+    let (sink_url, _sink_log) = support::one_shot(200, "{}");
+    let path = write_issue_isolation_config(
+        disorder.path(),
+        &url,
+        &sink_url,
+        r#"[[projects.example.issue_sources]]
+provider = "github"
+repos = ["org/one", "org/two"]
+item_kinds = ["issue"]
+"#,
+    );
+    let mut config = load_config(&path);
+    config.issue_credentials.github_token = Some("token".to_string());
+    let shutdown = Shutdown::default();
+    let routes = Arc::new(IssueRoutes::with_items(vec![github_issue(1)], Vec::new()));
+    let transport = CancelOnRequest {
+        inner: routes,
+        shutdown: shutdown.clone(),
+    };
+    let result = Runtime::new(config)
+        .expect("runtime")
+        .with_issue_transport(Arc::new(transport))
+        .start(shutdown);
+    let Err(error) = result else {
+        panic!("expected cancellation");
+    };
+    assert!(matches!(error, RuntimeError::Cancelled), "{error}");
+    let sources: i64 = client
+        .query_one("SELECT count(*) FROM engram_ingest.sources", &[])
+        .expect("sources")
+        .get(0);
+    assert_eq!(sources, 1, "only the first stream was attempted");
+    assert_eq!(count_jobs(&mut client, "pending"), 0);
+    let cursors: i64 = client
+        .query_one("SELECT count(*) FROM engram_ingest.issue_cursors", &[])
+        .expect("cursors")
+        .get(0);
+    assert_eq!(cursors, 0);
 }

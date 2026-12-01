@@ -1,0 +1,661 @@
+{
+  "schema_version": 1,
+  "fixture_id": "go-multichunk-workflow-v1",
+  "language": "go",
+  "source": {
+    "repository": "synthetic/go-multichunk-workflow",
+    "revision": "fixture-v1",
+    "root": ".",
+    "include": [
+      "**/*.go"
+    ],
+    "exclude": [
+      "**/*_test.go",
+      "_tools/**"
+    ],
+    "files": 8,
+    "bytes": 83815,
+    "snapshot_sha256": "a4b3aa67d2d248ad5a72f0a5e6a2d9f3018075c049f601ef8f294997943bdf6f"
+  },
+  "units": [
+    {
+      "unit_id": "internal/audit/recorder.go::Record",
+      "path": "internal/audit/recorder.go",
+      "symbol": "Record",
+      "kind": "type",
+      "start_line": 24,
+      "end_line": 49,
+      "declaration_anchor": "type Record struct {"
+    },
+    {
+      "unit_id": "internal/audit/recorder.go::Sink",
+      "path": "internal/audit/recorder.go",
+      "symbol": "Sink",
+      "kind": "type",
+      "start_line": 59,
+      "end_line": 61,
+      "declaration_anchor": "type Sink interface {"
+    },
+    {
+      "unit_id": "internal/audit/recorder.go::Recorder",
+      "path": "internal/audit/recorder.go",
+      "symbol": "Recorder",
+      "kind": "type",
+      "start_line": 70,
+      "end_line": 80,
+      "declaration_anchor": "type Recorder struct {"
+    },
+    {
+      "unit_id": "internal/audit/recorder.go::NewRecorder",
+      "path": "internal/audit/recorder.go",
+      "symbol": "NewRecorder",
+      "kind": "function",
+      "start_line": 89,
+      "end_line": 107,
+      "declaration_anchor": "func NewRecorder(sink Sink, capacity int) (*Recorder, error) {"
+    },
+    {
+      "unit_id": "internal/audit/recorder.go::Recorder.Record",
+      "path": "internal/audit/recorder.go",
+      "symbol": "Recorder.Record",
+      "kind": "method",
+      "start_line": 127,
+      "end_line": 182,
+      "declaration_anchor": "func (r *Recorder) Record(record Record) error {"
+    },
+    {
+      "unit_id": "internal/audit/recorder.go::Recorder.Validate",
+      "path": "internal/audit/recorder.go",
+      "symbol": "Recorder.Validate",
+      "kind": "method",
+      "start_line": 192,
+      "end_line": 209,
+      "declaration_anchor": "func (r *Recorder) Validate() error {"
+    },
+    {
+      "unit_id": "internal/audit/recorder.go::Recorder.Counters",
+      "path": "internal/audit/recorder.go",
+      "symbol": "Recorder.Counters",
+      "kind": "method",
+      "start_line": 222,
+      "end_line": 236,
+      "declaration_anchor": "func (r *Recorder) Counters() map[string]int64 {"
+    },
+    {
+      "unit_id": "internal/audit/recorder.go::memorySink",
+      "path": "internal/audit/recorder.go",
+      "symbol": "memorySink",
+      "kind": "type",
+      "start_line": 246,
+      "end_line": 250,
+      "declaration_anchor": "type memorySink struct {"
+    },
+    {
+      "unit_id": "internal/audit/recorder.go::memorySink.Write",
+      "path": "internal/audit/recorder.go",
+      "symbol": "memorySink.Write",
+      "kind": "method",
+      "start_line": 258,
+      "end_line": 272,
+      "declaration_anchor": "func (m *memorySink) Write(record Record) error {"
+    },
+    {
+      "unit_id": "internal/catalog/catalog.go::ErrInvalidWorkflow",
+      "path": "internal/catalog/catalog.go",
+      "symbol": "ErrInvalidWorkflow",
+      "kind": "value",
+      "start_line": 29,
+      "end_line": 29,
+      "declaration_anchor": "var ErrInvalidWorkflow = errors.New(\"catalog: invalid workflow\")"
+    },
+    {
+      "unit_id": "internal/catalog/catalog.go::Action",
+      "path": "internal/catalog/catalog.go",
+      "symbol": "Action",
+      "kind": "type",
+      "start_line": 34,
+      "end_line": 47,
+      "declaration_anchor": "type Action struct {"
+    },
+    {
+      "unit_id": "internal/catalog/catalog.go::Workflow",
+      "path": "internal/catalog/catalog.go",
+      "symbol": "Workflow",
+      "kind": "type",
+      "start_line": 55,
+      "end_line": 76,
+      "declaration_anchor": "type Workflow struct {"
+    },
+    {
+      "unit_id": "internal/catalog/catalog.go::Catalog",
+      "path": "internal/catalog/catalog.go",
+      "symbol": "Catalog",
+      "kind": "type",
+      "start_line": 83,
+      "end_line": 86,
+      "declaration_anchor": "type Catalog struct {"
+    },
+    {
+      "unit_id": "internal/catalog/catalog.go::NewCatalog",
+      "path": "internal/catalog/catalog.go",
+      "symbol": "NewCatalog",
+      "kind": "function",
+      "start_line": 97,
+      "end_line": 121,
+      "declaration_anchor": "func NewCatalog(workflows []Workflow) (*Catalog, error) {"
+    },
+    {
+      "unit_id": "internal/catalog/catalog.go::Catalog.Lookup",
+      "path": "internal/catalog/catalog.go",
+      "symbol": "Catalog.Lookup",
+      "kind": "method",
+      "start_line": 133,
+      "end_line": 142,
+      "declaration_anchor": "func (c *Catalog) Lookup(id string) (Workflow, bool) {"
+    },
+    {
+      "unit_id": "internal/catalog/catalog.go::Catalog.SelectByLabel",
+      "path": "internal/catalog/catalog.go",
+      "symbol": "Catalog.SelectByLabel",
+      "kind": "method",
+      "start_line": 153,
+      "end_line": 199,
+      "declaration_anchor": "func (c *Catalog) SelectByLabel(selector map[string]string) []Workflow {"
+    },
+    {
+      "unit_id": "internal/catalog/catalog.go::NormalizeLabel",
+      "path": "internal/catalog/catalog.go",
+      "symbol": "NormalizeLabel",
+      "kind": "function",
+      "start_line": 205,
+      "end_line": 223,
+      "declaration_anchor": "func NormalizeLabel(key string) string {"
+    },
+    {
+      "unit_id": "internal/catalog/catalog.go::Normalize",
+      "path": "internal/catalog/catalog.go",
+      "symbol": "Normalize",
+      "kind": "function",
+      "start_line": 235,
+      "end_line": 263,
+      "declaration_anchor": "func Normalize(id string) string {"
+    },
+    {
+      "unit_id": "internal/catalog/catalog.go::validateWorkflow",
+      "path": "internal/catalog/catalog.go",
+      "symbol": "validateWorkflow",
+      "kind": "function",
+      "start_line": 272,
+      "end_line": 347,
+      "declaration_anchor": "func validateWorkflow(workflow Workflow) error {"
+    },
+    {
+      "unit_id": "internal/catalog/catalog.go::Workflow.Clone",
+      "path": "internal/catalog/catalog.go",
+      "symbol": "Workflow.Clone",
+      "kind": "method",
+      "start_line": 354,
+      "end_line": 377,
+      "declaration_anchor": "func (w Workflow) Clone() Workflow {"
+    },
+    {
+      "unit_id": "internal/catalog/catalog.go::ValidationError",
+      "path": "internal/catalog/catalog.go",
+      "symbol": "ValidationError",
+      "kind": "type",
+      "start_line": 383,
+      "end_line": 390,
+      "declaration_anchor": "type ValidationError struct {"
+    },
+    {
+      "unit_id": "internal/catalog/catalog.go::ValidationError.Error",
+      "path": "internal/catalog/catalog.go",
+      "symbol": "ValidationError.Error",
+      "kind": "method",
+      "start_line": 393,
+      "end_line": 401,
+      "declaration_anchor": "func (e *ValidationError) Error() string {"
+    },
+    {
+      "unit_id": "internal/catalog/catalog.go::ValidationError.Unwrap",
+      "path": "internal/catalog/catalog.go",
+      "symbol": "ValidationError.Unwrap",
+      "kind": "method",
+      "start_line": 405,
+      "end_line": 407,
+      "declaration_anchor": "func (e *ValidationError) Unwrap() error {"
+    },
+    {
+      "unit_id": "internal/catalog/loader.go::ErrEmptyCatalog",
+      "path": "internal/catalog/loader.go",
+      "symbol": "ErrEmptyCatalog",
+      "kind": "value",
+      "start_line": 21,
+      "end_line": 21,
+      "declaration_anchor": "var ErrEmptyCatalog = errors.New(\"catalog: document contains no entries\")"
+    },
+    {
+      "unit_id": "internal/catalog/loader.go::LoadOptions",
+      "path": "internal/catalog/loader.go",
+      "symbol": "LoadOptions",
+      "kind": "type",
+      "start_line": 27,
+      "end_line": 41,
+      "declaration_anchor": "type LoadOptions struct {"
+    },
+    {
+      "unit_id": "internal/catalog/loader.go::DefaultLoadOptions",
+      "path": "internal/catalog/loader.go",
+      "symbol": "DefaultLoadOptions",
+      "kind": "function",
+      "start_line": 50,
+      "end_line": 58,
+      "declaration_anchor": "func DefaultLoadOptions() LoadOptions {"
+    },
+    {
+      "unit_id": "internal/catalog/loader.go::LoadOptions.withDefaults",
+      "path": "internal/catalog/loader.go",
+      "symbol": "LoadOptions.withDefaults",
+      "kind": "method",
+      "start_line": 68,
+      "end_line": 81,
+      "declaration_anchor": "func (o LoadOptions) withDefaults() LoadOptions {"
+    },
+    {
+      "unit_id": "internal/catalog/loader.go::Load",
+      "path": "internal/catalog/loader.go",
+      "symbol": "Load",
+      "kind": "function",
+      "start_line": 93,
+      "end_line": 120,
+      "declaration_anchor": "func Load(reader io.Reader, options LoadOptions) (*Catalog, error) {"
+    },
+    {
+      "unit_id": "internal/catalog/loader.go::decodeEntries",
+      "path": "internal/catalog/loader.go",
+      "symbol": "decodeEntries",
+      "kind": "function",
+      "start_line": 128,
+      "end_line": 176,
+      "declaration_anchor": "func decodeEntries(reader io.Reader, options LoadOptions) ([]rawEntry, error) {"
+    },
+    {
+      "unit_id": "internal/catalog/loader.go::rawEntry",
+      "path": "internal/catalog/loader.go",
+      "symbol": "rawEntry",
+      "kind": "type",
+      "start_line": 181,
+      "end_line": 190,
+      "declaration_anchor": "type rawEntry struct {"
+    },
+    {
+      "unit_id": "internal/catalog/loader.go::rawEntry.workflow",
+      "path": "internal/catalog/loader.go",
+      "symbol": "rawEntry.workflow",
+      "kind": "method",
+      "start_line": 200,
+      "end_line": 254,
+      "declaration_anchor": "func (r rawEntry) workflow(options LoadOptions) (Workflow, error) {"
+    },
+    {
+      "unit_id": "internal/catalog/loader.go::mergeLabels",
+      "path": "internal/catalog/loader.go",
+      "symbol": "mergeLabels",
+      "kind": "function",
+      "start_line": 263,
+      "end_line": 275,
+      "declaration_anchor": "func mergeLabels(defaults, overrides map[string]string) map[string]string {"
+    },
+    {
+      "unit_id": "internal/discovery/client.go::Transport",
+      "path": "internal/discovery/client.go",
+      "symbol": "Transport",
+      "kind": "type",
+      "start_line": 18,
+      "end_line": 20,
+      "declaration_anchor": "type Transport interface {"
+    },
+    {
+      "unit_id": "internal/discovery/client.go::ClientOptions",
+      "path": "internal/discovery/client.go",
+      "symbol": "ClientOptions",
+      "kind": "type",
+      "start_line": 48,
+      "end_line": 59,
+      "declaration_anchor": "type ClientOptions struct {"
+    },
+    {
+      "unit_id": "internal/discovery/client.go::Client",
+      "path": "internal/discovery/client.go",
+      "symbol": "Client",
+      "kind": "type",
+      "start_line": 67,
+      "end_line": 71,
+      "declaration_anchor": "type Client struct {"
+    },
+    {
+      "unit_id": "internal/discovery/client.go::NewClient",
+      "path": "internal/discovery/client.go",
+      "symbol": "NewClient",
+      "kind": "function",
+      "start_line": 91,
+      "end_line": 138,
+      "declaration_anchor": "func NewClient(transport Transport, state *State, options ClientOptions) (*Client, error) {"
+    },
+    {
+      "unit_id": "internal/discovery/client.go::Client.Discover",
+      "path": "internal/discovery/client.go",
+      "symbol": "Client.Discover",
+      "kind": "method",
+      "start_line": 182,
+      "end_line": 239,
+      "declaration_anchor": "func (c *Client) Discover(ctx context.Context, signal Signal) ([]string, error) {"
+    },
+    {
+      "unit_id": "internal/discovery/client.go::retryable",
+      "path": "internal/discovery/client.go",
+      "symbol": "retryable",
+      "kind": "function",
+      "start_line": 249,
+      "end_line": 257,
+      "declaration_anchor": "func retryable(err error) bool {"
+    },
+    {
+      "unit_id": "internal/discovery/client.go::RetryError",
+      "path": "internal/discovery/client.go",
+      "symbol": "RetryError",
+      "kind": "type",
+      "start_line": 267,
+      "end_line": 274,
+      "declaration_anchor": "type RetryError struct {"
+    },
+    {
+      "unit_id": "internal/discovery/client.go::RetryError.Error",
+      "path": "internal/discovery/client.go",
+      "symbol": "RetryError.Error",
+      "kind": "method",
+      "start_line": 277,
+      "end_line": 288,
+      "declaration_anchor": "func (e *RetryError) Error() string {"
+    },
+    {
+      "unit_id": "internal/discovery/filters.go::Signal",
+      "path": "internal/discovery/filters.go",
+      "symbol": "Signal",
+      "kind": "type",
+      "start_line": 17,
+      "end_line": 28,
+      "declaration_anchor": "type Signal struct {"
+    },
+    {
+      "unit_id": "internal/discovery/filters.go::Filters",
+      "path": "internal/discovery/filters.go",
+      "symbol": "Filters",
+      "kind": "type",
+      "start_line": 37,
+      "end_line": 42,
+      "declaration_anchor": "type Filters struct {"
+    },
+    {
+      "unit_id": "internal/discovery/filters.go::Candidate",
+      "path": "internal/discovery/filters.go",
+      "symbol": "Candidate",
+      "kind": "type",
+      "start_line": 51,
+      "end_line": 60,
+      "declaration_anchor": "type Candidate struct {"
+    },
+    {
+      "unit_id": "internal/discovery/filters.go::FiltersFromSignal",
+      "path": "internal/discovery/filters.go",
+      "symbol": "FiltersFromSignal",
+      "kind": "function",
+      "start_line": 72,
+      "end_line": 96,
+      "declaration_anchor": "func FiltersFromSignal(signal Signal) Filters {"
+    },
+    {
+      "unit_id": "internal/discovery/filters.go::Normalize",
+      "path": "internal/discovery/filters.go",
+      "symbol": "Normalize",
+      "kind": "function",
+      "start_line": 128,
+      "end_line": 130,
+      "declaration_anchor": "func Normalize(key string) string {"
+    },
+    {
+      "unit_id": "internal/discovery/filters.go::ApplyLabelFilters",
+      "path": "internal/discovery/filters.go",
+      "symbol": "ApplyLabelFilters",
+      "kind": "function",
+      "start_line": 141,
+      "end_line": 181,
+      "declaration_anchor": "func ApplyLabelFilters(candidates []Candidate, filters Filters) []Candidate {"
+    },
+    {
+      "unit_id": "internal/discovery/filters.go::Filters.Matches",
+      "path": "internal/discovery/filters.go",
+      "symbol": "Filters.Matches",
+      "kind": "method",
+      "start_line": 191,
+      "end_line": 211,
+      "declaration_anchor": "func (f Filters) Matches(labels map[string]string) bool {"
+    },
+    {
+      "unit_id": "internal/discovery/filters.go::MergeFilters",
+      "path": "internal/discovery/filters.go",
+      "symbol": "MergeFilters",
+      "kind": "function",
+      "start_line": 219,
+      "end_line": 255,
+      "declaration_anchor": "func MergeFilters(base, override Filters) Filters {"
+    },
+    {
+      "unit_id": "internal/discovery/state.go::ErrUnknownAttempt",
+      "path": "internal/discovery/state.go",
+      "symbol": "ErrUnknownAttempt",
+      "kind": "value",
+      "start_line": 44,
+      "end_line": 44,
+      "declaration_anchor": "var ErrUnknownAttempt = errors.New(\"discovery: unknown attempt\")"
+    },
+    {
+      "unit_id": "internal/discovery/state.go::Attempt",
+      "path": "internal/discovery/state.go",
+      "symbol": "Attempt",
+      "kind": "type",
+      "start_line": 55,
+      "end_line": 69,
+      "declaration_anchor": "type Attempt struct {"
+    },
+    {
+      "unit_id": "internal/discovery/state.go::State",
+      "path": "internal/discovery/state.go",
+      "symbol": "State",
+      "kind": "type",
+      "start_line": 77,
+      "end_line": 83,
+      "declaration_anchor": "type State struct {"
+    },
+    {
+      "unit_id": "internal/discovery/state.go::NewState",
+      "path": "internal/discovery/state.go",
+      "symbol": "NewState",
+      "kind": "function",
+      "start_line": 90,
+      "end_line": 95,
+      "declaration_anchor": "func NewState() *State {"
+    },
+    {
+      "unit_id": "internal/discovery/state.go::State.BeginAttempt",
+      "path": "internal/discovery/state.go",
+      "symbol": "State.BeginAttempt",
+      "kind": "method",
+      "start_line": 105,
+      "end_line": 123,
+      "declaration_anchor": "func (s *State) BeginAttempt(labels map[string]string) int {"
+    },
+    {
+      "unit_id": "internal/discovery/state.go::State.RecordReturned",
+      "path": "internal/discovery/state.go",
+      "symbol": "State.RecordReturned",
+      "kind": "method",
+      "start_line": 137,
+      "end_line": 175,
+      "declaration_anchor": "func (s *State) RecordReturned(number int, ids []string) error {"
+    },
+    {
+      "unit_id": "internal/discovery/state.go::State.CompleteAttempt",
+      "path": "internal/discovery/state.go",
+      "symbol": "State.CompleteAttempt",
+      "kind": "method",
+      "start_line": 184,
+      "end_line": 201,
+      "declaration_anchor": "func (s *State) CompleteAttempt(number int, cause error) error {"
+    },
+    {
+      "unit_id": "internal/discovery/state.go::State.Attempt",
+      "path": "internal/discovery/state.go",
+      "symbol": "State.Attempt",
+      "kind": "method",
+      "start_line": 208,
+      "end_line": 224,
+      "declaration_anchor": "func (s *State) Attempt(number int) (Attempt, bool) {"
+    },
+    {
+      "unit_id": "internal/discovery/state.go::State.Contains",
+      "path": "internal/discovery/state.go",
+      "symbol": "State.Contains",
+      "kind": "method",
+      "start_line": 232,
+      "end_line": 242,
+      "declaration_anchor": "func (s *State) Contains(id string) bool {"
+    },
+    {
+      "unit_id": "internal/discovery/state.go::State.Discovered",
+      "path": "internal/discovery/state.go",
+      "symbol": "State.Discovered",
+      "kind": "method",
+      "start_line": 250,
+      "end_line": 258,
+      "declaration_anchor": "func (s *State) Discovered() []string {"
+    },
+    {
+      "unit_id": "internal/selection/rank.go::Scored",
+      "path": "internal/selection/rank.go",
+      "symbol": "Scored",
+      "kind": "type",
+      "start_line": 39,
+      "end_line": 46,
+      "declaration_anchor": "type Scored struct {"
+    },
+    {
+      "unit_id": "internal/selection/rank.go::Rank",
+      "path": "internal/selection/rank.go",
+      "symbol": "Rank",
+      "kind": "function",
+      "start_line": 60,
+      "end_line": 72,
+      "declaration_anchor": "func Rank(workflows []catalog.Workflow, signal discovery.Signal) []Scored {"
+    },
+    {
+      "unit_id": "internal/selection/rank.go::scoreWorkflow",
+      "path": "internal/selection/rank.go",
+      "symbol": "scoreWorkflow",
+      "kind": "function",
+      "start_line": 100,
+      "end_line": 166,
+      "declaration_anchor": "func scoreWorkflow(workflow catalog.Workflow, signal discovery.Signal) (int, []string) {"
+    },
+    {
+      "unit_id": "internal/selection/rank.go::labelOverlap",
+      "path": "internal/selection/rank.go",
+      "symbol": "labelOverlap",
+      "kind": "function",
+      "start_line": 180,
+      "end_line": 201,
+      "declaration_anchor": "func labelOverlap(workflowLabels, signalLabels map[string]string) int {"
+    },
+    {
+      "unit_id": "internal/selection/rank.go::sortScored",
+      "path": "internal/selection/rank.go",
+      "symbol": "sortScored",
+      "kind": "function",
+      "start_line": 215,
+      "end_line": 227,
+      "declaration_anchor": "func sortScored(items []Scored) {"
+    },
+    {
+      "unit_id": "internal/selection/validator.go::Validator",
+      "path": "internal/selection/validator.go",
+      "symbol": "Validator",
+      "kind": "type",
+      "start_line": 48,
+      "end_line": 52,
+      "declaration_anchor": "type Validator struct {"
+    },
+    {
+      "unit_id": "internal/selection/validator.go::NewValidator",
+      "path": "internal/selection/validator.go",
+      "symbol": "NewValidator",
+      "kind": "function",
+      "start_line": 68,
+      "end_line": 84,
+      "declaration_anchor": "func NewValidator(workflowCatalog *catalog.Catalog, state *discovery.State, options ...func(*Validator)) (*Validator, error) {"
+    },
+    {
+      "unit_id": "internal/selection/validator.go::WithRequireDiscovered",
+      "path": "internal/selection/validator.go",
+      "symbol": "WithRequireDiscovered",
+      "kind": "function",
+      "start_line": 92,
+      "end_line": 96,
+      "declaration_anchor": "func WithRequireDiscovered(required bool) func(*Validator) {"
+    },
+    {
+      "unit_id": "internal/selection/validator.go::Validator.Validate",
+      "path": "internal/selection/validator.go",
+      "symbol": "Validator.Validate",
+      "kind": "method",
+      "start_line": 123,
+      "end_line": 161,
+      "declaration_anchor": "func (v *Validator) Validate(id string) (catalog.Workflow, error) {"
+    },
+    {
+      "unit_id": "internal/selection/validator.go::Validator.IsAllowed",
+      "path": "internal/selection/validator.go",
+      "symbol": "Validator.IsAllowed",
+      "kind": "method",
+      "start_line": 176,
+      "end_line": 179,
+      "declaration_anchor": "func (v *Validator) IsAllowed(id string) bool {"
+    },
+    {
+      "unit_id": "internal/selection/validator.go::Validator.ValidateAll",
+      "path": "internal/selection/validator.go",
+      "symbol": "Validator.ValidateAll",
+      "kind": "method",
+      "start_line": 199,
+      "end_line": 219,
+      "declaration_anchor": "func (v *Validator) ValidateAll(ids []string) ([]catalog.Workflow, []error) {"
+    },
+    {
+      "unit_id": "internal/selection/validator.go::RejectionError",
+      "path": "internal/selection/validator.go",
+      "symbol": "RejectionError",
+      "kind": "type",
+      "start_line": 235,
+      "end_line": 243,
+      "declaration_anchor": "type RejectionError struct {"
+    },
+    {
+      "unit_id": "internal/selection/validator.go::RejectionError.Error",
+      "path": "internal/selection/validator.go",
+      "symbol": "RejectionError.Error",
+      "kind": "method",
+      "start_line": 246,
+      "end_line": 258,
+      "declaration_anchor": "func (e *RejectionError) Error() string {"
+    }
+  ]
+}

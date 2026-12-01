@@ -179,13 +179,13 @@ else
         ok "ledger sources for the selected projects: $sources"
     fi
     transcript_sources="$(query "SELECT count(*) FROM engram_ingest.sources WHERE source_kind = 'transcript' AND project IN ($PROJECT_SQL)" || echo "?")"
-    watermarks="$(query "SELECT count(*) FROM engram_ingest.transcript_watermarks w JOIN engram_ingest.sources s ON s.id = w.source_id WHERE s.project IN ($PROJECT_SQL)" || echo "?")"
+    uncovered="$(query "SELECT count(*) FROM engram_ingest.sources s WHERE s.source_kind = 'transcript' AND s.project IN ($PROJECT_SQL) AND NOT EXISTS (SELECT 1 FROM engram_ingest.transcript_watermarks w WHERE w.source_id = s.id)" || echo "?")"
     if [ "$transcript_sources" = "0" ]; then
         ok "no transcript source configured for the selected projects"
-    elif [ "$watermarks" -ge "$transcript_sources" ] 2>/dev/null; then
-        ok "transcript watermarks present: $watermarks"
+    elif [ "$uncovered" = "0" ]; then
+        ok "every transcript source has a watermark"
     else
-        fail "transcript sources without a watermark: sources=$transcript_sources watermarks=$watermarks"
+        fail "transcript sources without a watermark: $uncovered"
     fi
 fi
 

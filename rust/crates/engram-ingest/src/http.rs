@@ -156,10 +156,11 @@ mod tests {
                 }
             }
             let request = String::from_utf8_lossy(&buffer).to_ascii_lowercase();
-            let content_types = request
+            let content_types: Vec<String> = request
                 .lines()
-                .filter(|line| line.starts_with("content-type:"))
-                .count();
+                .filter_map(|line| line.strip_prefix("content-type:"))
+                .map(|value| value.trim().to_string())
+                .collect();
             let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
             let _ = stream.write_all(response);
             content_types
@@ -173,6 +174,9 @@ mod tests {
             )
             .expect("post");
         assert_eq!(response.status, 200);
-        assert_eq!(handle.join().expect("server"), 1);
+        assert_eq!(
+            handle.join().expect("server"),
+            vec!["application/json".to_string()]
+        );
     }
 }

@@ -5,7 +5,8 @@
 //! shared Hindsight sink. `RuntimeHandle::run` owns the bounded periodic scan
 //! and converts SIGINT/SIGTERM cancellation into a worker drain and join.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -15,7 +16,7 @@ use crate::audit::AuditMetrics;
 use crate::config::{ConfigError, DocsSource, RuntimeConfig};
 use crate::git_sync::{GitSync, GitSyncHandle, GitSyncOutcome};
 use crate::http::{HttpTransport, ReqwestTransport};
-use crate::issue_poll::{ingest_issue_stream, IssueIngestOutcome};
+use crate::issue_poll::{ingest_issue_stream, IssueIngestError, IssueIngestOutcome, PollError};
 use crate::reconcile::{reconcile, Reconciliation};
 use crate::scan::{scan_source_with_shutdown, ScanError};
 use crate::sink::{HindsightSink, SinkError};
@@ -216,6 +217,10 @@ pub struct Runtime {
     audit: AuditMetrics,
     git_sync: Arc<GitSync>,
     issue_transport: Arc<dyn HttpTransport>,
+    /// Per-stream provider retry deadline. A rate-limited stream is skipped
+    /// until the provider's Retry-After elapses, so later streams still get a
+    /// chance in the current quota window. In-memory: a restart retries.
+    issue_retry_after: Mutex<HashMap<i64, Instant>>,
 }
 
 impl Runtime {
@@ -253,6 +258,7 @@ impl Runtime {
             audit: AuditMetrics::default(),
             git_sync,
             issue_transport,
+            issue_retry_after: Mutex::new(HashMap::new()),
         })
     }
 
@@ -374,6 +380,21 @@ impl Runtime {
                     continue;
                 }
             };
+            if let Some(deadline) = self
+                .issue_retry_after
+                .lock()
+                .expect("issue retry deadlines")
+                .get(&source_id)
+                .copied()
+            {
+                if Instant::now() < deadline {
+                    let reason =
+                        format!("{label}: deferred until the provider retry delay elapses");
+                    eprintln!("engram-ingest: {reason}");
+                    failures.push(reason);
+                    continue;
+                }
+            }
             let Some(token) = self.config.issue_credentials.for_provider(stream.provider) else {
                 let reason = format!(
                     "{label}: no {} credential in the environment (GITHUB_TOKEN/GH_TOKEN or \
@@ -392,20 +413,41 @@ impl Runtime {
                 token,
                 Utc::now(),
             ) {
-                Ok(IssueIngestOutcome::Applied { summary, cursor }) => eprintln!(
-                    "engram-ingest: {label}: {} item(s), {} page(s), {} job(s) created, \
+                Ok(IssueIngestOutcome::Applied { summary, cursor }) => {
+                    self.issue_retry_after
+                        .lock()
+                        .expect("issue retry deadlines")
+                        .remove(&source_id);
+                    eprintln!(
+                        "engram-ingest: {label}: {} item(s), {} page(s), {} job(s) created, \
                      {} retained chunk(s), {} deleted",
-                    cursor.item_count,
-                    cursor.page_count,
-                    summary.jobs_created,
-                    summary.retained_chunks,
-                    summary.deleted_chunks
-                ),
-                Ok(IssueIngestOutcome::NotModified(cursor)) => eprintln!(
-                    "engram-ingest: {label}: not modified ({} item(s))",
-                    cursor.item_count
-                ),
+                        cursor.item_count,
+                        cursor.page_count,
+                        summary.jobs_created,
+                        summary.retained_chunks,
+                        summary.deleted_chunks
+                    );
+                }
+                Ok(IssueIngestOutcome::NotModified(cursor)) => {
+                    self.issue_retry_after
+                        .lock()
+                        .expect("issue retry deadlines")
+                        .remove(&source_id);
+                    eprintln!(
+                        "engram-ingest: {label}: not modified ({} item(s))",
+                        cursor.item_count
+                    );
+                }
                 Err(error) => {
+                    if let IssueIngestError::Poll(PollError::RateLimited {
+                        retry_after: Some(delay),
+                    }) = &error
+                    {
+                        self.issue_retry_after
+                            .lock()
+                            .expect("issue retry deadlines")
+                            .insert(source_id, Instant::now() + *delay);
+                    }
                     let reason = format!("{label}: {error}");
                     eprintln!("engram-ingest: issue stream failed: {reason}");
                     failures.push(reason);
@@ -478,9 +520,19 @@ impl Runtime {
             if shutdown.is_some_and(Shutdown::is_cancelled) {
                 break;
             }
-            match self.scan_source(client, source, shutdown)? {
-                Some(outcome) => outcomes.push(outcome),
-                None => break,
+            match self.scan_source(client, source, shutdown) {
+                Ok(Some(outcome)) => outcomes.push(outcome),
+                Ok(None) => break,
+                // A source-specific scan failure (for example a path
+                // collision) must not stop independent issue streams. The
+                // ledger remains usable; record the source and continue.
+                Err(RuntimeError::Scan(error)) => outcomes.push(SourceOutcome::Skipped {
+                    project: source.project.clone(),
+                    tag: source.tag.clone(),
+                    root: source.root.to_string_lossy().to_string(),
+                    reason: error.to_string(),
+                }),
+                Err(error) => return Err(error),
             }
         }
         for source in &self.config.transcripts {
@@ -814,6 +866,12 @@ impl RuntimeHandle {
 
     pub fn bank_ids(&self) -> &[String] {
         &self.bank_ids
+    }
+
+    /// Configured issue streams served by this runtime. Used by the CLI
+    /// startup summary so an issue-only project is not reported as zero.
+    pub fn issue_stream_count(&self) -> usize {
+        self.runtime.config.issue_streams.len()
     }
 
     pub fn shutdown(&self) {

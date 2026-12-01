@@ -811,7 +811,6 @@ fn issue_streams_for(
     config_dir: &Path,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Vec<IssueStream>, ConfigError> {
-    let bank = resolve_issues_bank(project, table, defaults)?;
     if let Some(provider) = table
         .issue_provider
         .as_deref()
@@ -861,7 +860,7 @@ fn issue_streams_for(
         if issues_repos.is_empty() && pr_repos.is_empty() && !jira_configured {
             return Ok(streams);
         }
-        let bank = bank.clone().ok_or_else(|| {
+        let bank = resolve_issues_bank(project, table, defaults)?.ok_or_else(|| {
             ConfigError::Invalid(format!(
                 "project {project:?} has issue sources but no issues_bank and no banks entry \
                  ending in -issues"
@@ -901,21 +900,34 @@ fn issue_streams_for(
             );
         }
         if jira_configured {
-            let jira = JiraSettings::merged(table, defaults, config_dir, env)?;
+            let jira = JiraSettings::merged(table, defaults)?;
             let limit = positive_limit(
                 project,
                 "jira_limit",
                 table.jira_limit.or(defaults.jira_limit),
                 10_000,
             )?;
-            if let Some(stream) = jira.into_stream(project, &bank, None, limit)? {
+            if let Some(stream) = jira.into_stream(
+                JiraStreamArgs {
+                    project,
+                    bank: &bank,
+                    prefix: None,
+                    limit,
+                    config_dir,
+                    required: provider == "jira",
+                },
+                env,
+            )? {
                 streams.push(stream);
             }
         }
         return Ok(streams);
     }
 
-    let bank = bank.ok_or_else(|| {
+    if raw_sources.is_empty() {
+        return Ok(streams);
+    }
+    let bank = resolve_issues_bank(project, table, defaults)?.ok_or_else(|| {
         ConfigError::Invalid(format!(
             "project {project:?} has issue sources but no issues_bank and no banks entry \
              ending in -issues"
@@ -977,7 +989,12 @@ fn issue_streams_for(
                 }
             }
             "github_projects" => {
-                positive_limit(project, "limit", raw.limit, 10_000)?;
+                if raw.limit.is_some() {
+                    return Err(ConfigError::Invalid(format!(
+                        "project {project:?} issue source {name:?} does not support limit; \
+                         board snapshots are always complete"
+                    )));
+                }
                 let organization = raw
                     .organization
                     .as_deref()
@@ -1006,11 +1023,19 @@ fn issue_streams_for(
                 }
             }
             "jira" => {
-                let jira = JiraSettings::merged_source(raw, table, defaults, config_dir, env)?;
+                let jira = JiraSettings::merged_source(raw, table, defaults)?;
                 let limit = positive_limit(project, "limit", raw.limit, 10_000)?;
-                if let Some(stream) =
-                    jira.into_stream(project, &bank, raw.document_prefix.as_deref(), limit)?
-                {
+                if let Some(stream) = jira.into_stream(
+                    JiraStreamArgs {
+                        project,
+                        bank: &bank,
+                        prefix: raw.document_prefix.as_deref(),
+                        limit,
+                        config_dir,
+                        required: true,
+                    },
+                    env,
+                )? {
                     streams.push(stream);
                 }
             }
@@ -1079,6 +1104,15 @@ fn apply_chunking(
     Ok(())
 }
 
+struct JiraStreamArgs<'a> {
+    project: &'a str,
+    bank: &'a str,
+    prefix: Option<&'a str>,
+    limit: usize,
+    config_dir: &'a Path,
+    required: bool,
+}
+
 struct JiraInput<'a> {
     server: Option<&'a str>,
     email: Option<&'a str>,
@@ -1102,124 +1136,106 @@ struct JiraSettings {
 }
 
 impl JiraSettings {
-    fn merged(
-        table: &ProjectTable,
-        defaults: &DefaultsTable,
-        config_dir: &Path,
-        env: &dyn Fn(&str) -> Option<String>,
-    ) -> Result<Self, ConfigError> {
+    fn merged(table: &ProjectTable, defaults: &DefaultsTable) -> Result<Self, ConfigError> {
         let nested = table.jira.clone().unwrap_or_default();
         let default_nested = defaults.jira.clone().unwrap_or_default();
-        Self::build(
-            JiraInput {
-                server: nested
-                    .server
-                    .as_deref()
-                    .or(default_nested.server.as_deref())
-                    .or(table.jira_server.as_deref())
-                    .or(defaults.jira_server.as_deref()),
-                email: nested
-                    .email
-                    .as_deref()
-                    .or(default_nested.email.as_deref())
-                    .or(table.jira_email.as_deref())
-                    .or(defaults.jira_email.as_deref()),
-                jql: nested
-                    .jql
-                    .as_deref()
-                    .or(default_nested.jql.as_deref())
-                    .or(table.jira_jql.as_deref())
-                    .or(defaults.jira_jql.as_deref()),
-                jql_file: nested
-                    .jql_file
-                    .as_deref()
-                    .or(default_nested.jql_file.as_deref())
-                    .or(table.jira_jql_file.as_deref())
-                    .or(defaults.jira_jql_file.as_deref()),
-                template: nested
-                    .jql_template
-                    .as_deref()
-                    .or(default_nested.jql_template.as_deref())
-                    .or(table.jira_jql_template.as_deref())
-                    .or(defaults.jira_jql_template.as_deref()),
-                project: table
-                    .jira_project
-                    .as_deref()
-                    .or(defaults.jira_project.as_deref())
-                    .or(nested.project.as_deref())
-                    .or(nested.tracker_project.as_deref())
-                    .or(default_nested.project.as_deref())
-                    .or(default_nested.tracker_project.as_deref()),
-            },
-            config_dir,
-            env,
-        )
+        Self::build(JiraInput {
+            server: nested
+                .server
+                .as_deref()
+                .or(default_nested.server.as_deref())
+                .or(table.jira_server.as_deref())
+                .or(defaults.jira_server.as_deref()),
+            email: nested
+                .email
+                .as_deref()
+                .or(default_nested.email.as_deref())
+                .or(table.jira_email.as_deref())
+                .or(defaults.jira_email.as_deref()),
+            jql: nested
+                .jql
+                .as_deref()
+                .or(default_nested.jql.as_deref())
+                .or(table.jira_jql.as_deref())
+                .or(defaults.jira_jql.as_deref()),
+            jql_file: nested
+                .jql_file
+                .as_deref()
+                .or(default_nested.jql_file.as_deref())
+                .or(table.jira_jql_file.as_deref())
+                .or(defaults.jira_jql_file.as_deref()),
+            template: nested
+                .jql_template
+                .as_deref()
+                .or(default_nested.jql_template.as_deref())
+                .or(table.jira_jql_template.as_deref())
+                .or(defaults.jira_jql_template.as_deref()),
+            project: table
+                .jira_project
+                .as_deref()
+                .or(defaults.jira_project.as_deref())
+                .or(nested.project.as_deref())
+                .or(nested.tracker_project.as_deref())
+                .or(default_nested.project.as_deref())
+                .or(default_nested.tracker_project.as_deref()),
+        })
     }
 
     fn merged_source(
         raw: &IssueSourceTable,
         table: &ProjectTable,
         defaults: &DefaultsTable,
-        config_dir: &Path,
-        env: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Self, ConfigError> {
-        let fallback = Self::merged(table, defaults, config_dir, env)?;
+        let fallback = Self::merged(table, defaults)?;
         let nested = raw.jira.clone().unwrap_or_default();
-        Self::build(
-            JiraInput {
-                server: raw
-                    .server
-                    .as_deref()
-                    .or(nested.server.as_deref())
-                    .or(fallback.server.as_deref()),
-                email: raw
-                    .email
-                    .as_deref()
-                    .or(nested.email.as_deref())
-                    .or(fallback.email.as_deref()),
-                jql: raw
-                    .jql
-                    .as_deref()
-                    .or(nested.jql.as_deref())
-                    .or(fallback.jql.as_deref()),
-                jql_file: raw
-                    .jql_file
-                    .as_deref()
-                    .or(nested.jql_file.as_deref())
-                    .or(fallback.jql_file.as_deref()),
-                template: raw
-                    .jql_template
-                    .as_deref()
-                    .or(nested.jql_template.as_deref())
-                    .or(Some(fallback.template.as_str())),
-                project: raw
-                    .project
-                    .as_deref()
-                    .or(raw.tracker_project.as_deref())
-                    .or(nested.project.as_deref())
-                    .or(nested.tracker_project.as_deref())
-                    .or(fallback.project.as_deref()),
-            },
-            config_dir,
-            env,
-        )
+        Self::build(JiraInput {
+            server: raw
+                .server
+                .as_deref()
+                .or(nested.server.as_deref())
+                .or(fallback.server.as_deref()),
+            email: raw
+                .email
+                .as_deref()
+                .or(nested.email.as_deref())
+                .or(fallback.email.as_deref()),
+            jql: raw
+                .jql
+                .as_deref()
+                .or(nested.jql.as_deref())
+                .or(fallback.jql.as_deref()),
+            jql_file: raw
+                .jql_file
+                .as_deref()
+                .or(nested.jql_file.as_deref())
+                .or(fallback.jql_file.as_deref()),
+            template: raw
+                .jql_template
+                .as_deref()
+                .or(nested.jql_template.as_deref())
+                .or(Some(fallback.template.as_str())),
+            project: raw
+                .project
+                .as_deref()
+                .or(raw.tracker_project.as_deref())
+                .or(nested.project.as_deref())
+                .or(nested.tracker_project.as_deref())
+                .or(fallback.project.as_deref()),
+        })
     }
 
-    fn build(
-        input: JiraInput<'_>,
-        config_dir: &Path,
-        env: &dyn Fn(&str) -> Option<String>,
-    ) -> Result<Self, ConfigError> {
+    fn build(input: JiraInput<'_>) -> Result<Self, ConfigError> {
         let template = input
             .template
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .unwrap_or("key in ({keys}) order by updated desc")
             .to_string();
-        let jql_file = match input.jql_file {
-            Some(raw) if !raw.trim().is_empty() => Some(resolve_root(raw.trim(), config_dir, env)?),
-            _ => None,
-        };
+        let jql_file = input
+            .jql_file
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
         Ok(Self {
             server: input
                 .server
@@ -1236,7 +1252,7 @@ impl JiraSettings {
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .map(str::to_string),
-            jql_file: jql_file.map(|path| path.to_string_lossy().to_string()),
+            jql_file,
             template,
             project: input
                 .project
@@ -1248,15 +1264,18 @@ impl JiraSettings {
 
     fn into_stream(
         self,
-        project: &str,
-        bank: &str,
-        prefix: Option<&str>,
-        limit: usize,
+        args: JiraStreamArgs<'_>,
+        env: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Option<IssueStream>, ConfigError> {
-        let (Some(server), Some(email)) = (self.server, self.email) else {
-            return Err(ConfigError::Invalid(format!(
-                "project {project:?} Jira source requires server and email"
-            )));
+        let project = args.project;
+        let (server, email) = match (self.server, self.email) {
+            (Some(server), Some(email)) => (server, email),
+            _ if args.required => {
+                return Err(ConfigError::Invalid(format!(
+                    "project {project:?} Jira source requires server and email"
+                )))
+            }
+            _ => return Ok(None),
         };
         // Python prefers an explicit JQL, then a project-derived query, and
         // only then the configured file (`_jql_from_provider`).
@@ -1270,23 +1289,36 @@ impl JiraSettings {
                 "project {project:?} Jira source requires jql, jql_file, or project"
             )));
         }
+        // A file-driven query must consume the keys. A template that ignores
+        // `{keys}` would turn a scoped key list into a project-wide query.
+        if jql.is_none() && self.jql_file.is_some() && !self.template.contains("{keys}") {
+            return Err(ConfigError::Invalid(format!(
+                "project {project:?} jira_jql_template must contain {{keys}} when jql_file is used"
+            )));
+        }
+        let jql_file = self
+            .jql_file
+            .as_deref()
+            .map(|raw| resolve_root(raw, args.config_dir, env))
+            .transpose()?
+            .map(|path| path.to_string_lossy().to_string());
         let tracker = self
             .project
             .clone()
             .or_else(|| jql.as_deref().and_then(derive_jira_project))
             .unwrap_or_else(|| "jira".to_string());
         let mut stream = IssueStream::jira(
-            project,
-            bank,
+            args.project,
+            args.bank,
             &server,
             &email,
             jql.as_deref().unwrap_or(""),
             &tracker,
-            limit,
+            args.limit,
         )
-        .with_document_prefix(prefix);
+        .with_document_prefix(args.prefix);
         stream.jira_jql = jql;
-        stream.jira_jql_file = self.jql_file;
+        stream.jira_jql_file = jql_file;
         stream.jira_jql_template = Some(self.template);
         Ok(Some(stream))
     }
@@ -1680,10 +1712,14 @@ impl IssueSourceTable {
         } else {
             &self.project_numbers
         };
-        if let Some(value) = raw.iter().find(|value| **value <= 0) {
+        if let Some(value) = raw
+            .iter()
+            .find(|value| **value <= 0 || **value > i32::MAX as i64)
+        {
             return Err(ConfigError::Invalid(format!(
-                "project {project:?} issue source {name:?} project_numbers must be positive, \
-                 got {value}"
+                "project {project:?} issue source {name:?} project_numbers must be between 1 \
+                 and {}, got {value}",
+                i32::MAX
             )));
         }
         Ok(raw.iter().map(|value| *value as u64).collect())
@@ -3467,6 +3503,137 @@ project_numbers = 2
     }
 
     #[test]
+    fn docs_only_project_does_not_resolve_an_ambiguous_issue_bank() {
+        let (_dir, path) = write_config(&transcript_config(
+            r#"
+[projects.example]
+docs_bank = "example-docs"
+banks = ["a-issues", "b-issues"]
+
+[[projects.example.sources]]
+tag = "repo"
+root = "/tmp/repo"
+docs_include = ["**/*.md"]
+"#,
+        ));
+        let config = load(&path, &["example"], &HashMap::new()).expect("load");
+        assert!(config.issue_streams.is_empty());
+    }
+
+    #[test]
+    fn inherited_jira_project_does_not_block_github_streams() {
+        let (_dir, path) = write_config(&transcript_config(
+            r#"
+[projects.example]
+issues_bank = "example-issues"
+issues_repos = ["org/repo"]
+"#,
+        ));
+        let body = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("[defaults]", "[defaults]\njira_project = \"ABC\"\n");
+        std::fs::write(&path, body).unwrap();
+        let config = load(&path, &["example"], &HashMap::new()).expect("load");
+        assert_eq!(config.issue_streams.len(), 2);
+        assert!(config
+            .issue_streams
+            .iter()
+            .all(|stream| stream.provider == IssueProvider::GitHub));
+    }
+
+    #[test]
+    fn source_jql_file_overrides_an_unexpandable_inherited_default() {
+        let (_dir, path) = write_config(&transcript_config(
+            r#"
+[projects.example]
+issues_bank = "example-issues"
+jira_server = "https://jira.example"
+jira_email = "ops@example"
+
+[[projects.example.issue_sources]]
+provider = "jira"
+jql_file = "keys.txt"
+"#,
+        ));
+        let body = std::fs::read_to_string(&path).unwrap().replace(
+            "[defaults]",
+            "[defaults.jira]\njql_file = \"$UNSET_EMPTY\"\n",
+        );
+        std::fs::write(&path, body).unwrap();
+        let config = load(&path, &["example"], &HashMap::new()).expect("load");
+        assert!(config.issue_streams[0]
+            .jira_jql_file
+            .as_deref()
+            .unwrap()
+            .ends_with("keys.txt"));
+    }
+
+    #[test]
+    fn rejects_a_jira_template_that_ignores_the_key_file() {
+        let (_dir, path) = write_config(&transcript_config(
+            r#"
+[projects.example]
+issues_bank = "example-issues"
+
+[[projects.example.issue_sources]]
+provider = "jira"
+server = "https://jira.example"
+email = "ops@example"
+jql_file = "keys.txt"
+jql_template = "project = ABC"
+"#,
+        ));
+        let error = load(&path, &["example"], &HashMap::new()).expect_err("template");
+        assert!(error.to_string().contains("{keys}"));
+    }
+
+    #[test]
+    fn rejects_repositories_that_shorten_to_the_same_document_id() {
+        let (_dir, path) = write_config(&transcript_config(
+            r#"
+[projects.example]
+issues_bank = "example-issues"
+
+[[projects.example.issue_sources]]
+provider = "github"
+repos = ["alpha/widget", "beta/widget"]
+"#,
+        ));
+        let error = load(&path, &["example"], &HashMap::new()).expect_err("collision");
+        assert!(error.to_string().contains("collide"));
+    }
+
+    #[test]
+    fn rejects_a_board_limit_and_out_of_range_project_numbers() {
+        for body in [
+            r#"
+[[projects.example.issue_sources]]
+provider = "github_projects"
+organization = "org"
+project_numbers = [2]
+limit = 50
+"#,
+            r#"
+[[projects.example.issue_sources]]
+provider = "github_projects"
+organization = "org"
+project_numbers = [2147483648]
+"#,
+        ] {
+            let (_dir, path) = write_config(&transcript_config(&format!(
+                r#"
+[projects.example]
+issues_bank = "example-issues"
+{body}"#
+            )));
+            assert!(
+                load(&path, &["example"], &HashMap::new()).is_err(),
+                "invalid board source must be rejected: {body}"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_ambiguous_issue_kinds_and_chunk_sizes() {
         for body in [
             r#"
@@ -3513,13 +3680,12 @@ issues_bank = "example-issues"
             credentials.for_provider(IssueProvider::Jira),
             Some("jira-token")
         );
+        let debug = format!("{credentials:?}");
+        assert!(!debug.contains("gh-token"));
+        assert!(!debug.contains("jira-token"));
 
         let empty = env_map(&[("GITHUB_TOKEN", "   ")]);
         let credentials = IssueCredentials::from_env(&|key| empty.get(key).cloned());
         assert_eq!(credentials.github_token, None);
-
-        let debug = format!("{credentials:?}");
-        assert!(!debug.contains("gh-token"));
-        assert!(!debug.contains("jira-token"));
     }
 }

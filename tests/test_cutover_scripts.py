@@ -180,16 +180,16 @@ repos = ["org/repo"]
     assert str(decoy / "projects.toml") not in result.stdout
 
 
-def test_explicit_projects_config_wins_over_home(tmp_path: pathlib.Path) -> None:
+def test_explicit_config_flag_wins_over_home(tmp_path: pathlib.Path) -> None:
     env = _home(tmp_path)
-    engram = pathlib.Path(env["ENGRAM_HOME"])
     explicit = tmp_path / "explicit.toml"
-    explicit.write_text((engram / "projects.toml").read_text() if (engram / "projects.toml").exists() else "")
-    # _home writes the config at ENGRAM_PROJECTS_CONFIG, not under the home.
     explicit.write_text(pathlib.Path(env["ENGRAM_PROJECTS_CONFIG"]).read_text())
+    env.pop("ENGRAM_PROJECTS_CONFIG", None)
     result = _run(
         "--home",
         str(tmp_path / "other-engram"),
+        "--config",
+        str(explicit),
         "--project",
         "plain",
         "--render-only",
@@ -197,5 +197,18 @@ def test_explicit_projects_config_wins_over_home(tmp_path: pathlib.Path) -> None
         env=env,
     )
     assert result.returncode == 0, result.stderr
-    assert str(explicit) not in result.stdout
-    assert str(pathlib.Path(env["ENGRAM_PROJECTS_CONFIG"])) in result.stdout
+    assert str(explicit) in result.stdout
+    assert str(tmp_path / "other-engram" / "projects.toml") not in result.stdout
+
+
+def test_render_only_cannot_retire_a_python_unit(tmp_path: pathlib.Path) -> None:
+    result = _run(
+        "--project",
+        "plain",
+        "--render-only",
+        "--retire-python",
+        "io.vectorize.cocoindex.example",
+        env=_home(tmp_path),
+    )
+    assert result.returncode != 0
+    assert "cannot retire" in result.stderr

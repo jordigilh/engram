@@ -155,11 +155,18 @@ code and restarted:
 A rate-limited issue stream is not a data-loss condition: the cursor records
 the error, the next scan retries, and no delete is planned from a failed poll.
 The quota is per token and resets hourly; the first cold snapshot is the
-expensive pass. A deployment with dozens of high-volume streams can consume a
-full 5,000-call window, so the remaining streams converge over the next one or
-two windows. Once a stream succeeds, its ETag/fingerprint keeps later passes
-cheap. The runtime records the provider retry hint, does not plan deletes from
-a failed poll, and retries on the next scan.
+expensive pass. Only single-page snapshots can use an ETag fast path; a
+multi-page stream re-fetches every page until its first complete snapshot is
+stored. A deployment with dozens of high-volume streams can therefore consume
+a full 5,000-call window, and config order alone would let early streams
+starve later ones.
+
+The runtime records a per-stream retry deadline when a provider returns
+`Retry-After` and skips that stream until the deadline, so later streams get
+the remaining window; a restart retries immediately. Convergence is bounded
+by the number and size of streams, but not guaranteed in one window. Operators
+can stagger projects or raise the token quota. A failed poll never plans
+deletes and never marks the stream applied.
 
 Two provider-adapter defects were found by the adversarial review and fixed
 before the final restart:
@@ -235,6 +242,18 @@ psql "$PG_DSN" -Atqc "SELECT count(*) FROM engram_ingest.transcript_watermarks"
 
 Do not run both writers on one root: the native `git-sync` and the Python
 `git-sync` app must never pull the same checkout concurrently.
+
+Board-specific rollback: the Python board query is one closing brace short and
+GitHub rejects it. Apply this one-line patch to the restored rollback artifact
+before relying on board ingestion:
+
+```diff
+-}
++} }
+```
+
+The frozen PDF oracle pins `configured.py`'s hash, so this PR does not change
+it. The patch is the operable rollback step until G6 fixes the artifact.
 
 ## Residual risks and open decisions
 

@@ -32,10 +32,13 @@ if [ -z "${JIRA_API_TOKEN:-}" ] && command -v security >/dev/null 2>&1; then
     account="${JIRA_KEYCHAIN_ACCOUNT:-jira-cli}"
     service="${JIRA_KEYCHAIN_SERVICE:-jira-cloud-api-token}"
     PROJECT=""
+    CONFIG_ARG=""
     previous=""
     for argument in "$@"; do
         if [ "$previous" = "--project" ]; then
             PROJECT="$argument"
+        elif [ "$previous" = "--config" ]; then
+            CONFIG_ARG="$argument"
         fi
         previous="$argument"
     done
@@ -43,7 +46,7 @@ if [ -z "${JIRA_API_TOKEN:-}" ] && command -v security >/dev/null 2>&1; then
     # (`[projects.<p>.jira] keychain_account/keychain_service`). Read them so
     # a deployment that does not use the default item still starts with a
     # token. The file is local; no value is printed.
-    CONFIG_FILE="${ENGRAM_PROJECTS_CONFIG:-$ENGRAM_HOME/projects.toml}"
+    CONFIG_FILE="${CONFIG_ARG:-${ENGRAM_PROJECTS_CONFIG:-$ENGRAM_HOME/projects.toml}}"
     if [ -n "$PROJECT" ] && [ -r "$CONFIG_FILE" ]; then
         keychain="$(PROJECT="$PROJECT" CONFIG_FILE="$CONFIG_FILE" python3 - <<'PY' 2>/dev/null || true
 import os, tomllib

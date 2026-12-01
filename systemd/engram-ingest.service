@@ -2,15 +2,14 @@
 # project (issue #273 / G5). Direct analog of
 # launchd/io.vectorize.engram-ingest.plist.
 #
-# Render with scripts/engram-ingest-cutover.sh; it substitutes __PROJECT__,
-# __HOME__, and __GIT_SYNC_ARGS__ (empty unless the project sets
+# Render with scripts/engram-ingest-cutover.sh; it substitutes __ENGRAM_HOME__,
+# __PROJECT__, __CONFIG__, and __GIT_SYNC_ARGS__ (empty unless the project sets
 # git_sync = true). Credentials are read at process start by
 # run-engram-ingest.sh, never written into this unit.
 #
-# Install (user-level):
-#   scripts/engram-ingest-cutover.sh --project <name> --enable
-#   systemctl --user daemon-reload
-#   systemctl --user enable --now engram-ingest-<name>.service
+# Install (user-level; --enable does daemon-reload and enable --now):
+#   scripts/engram-ingest-cutover.sh --project <name> --enable \
+#       --retire-python <unit>   # or --python-already-retired
 
 [Unit]
 Description=Engram native ingestion (docs, issues, transcripts)

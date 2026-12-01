@@ -141,6 +141,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let _signals = signals::install(shutdown.clone())?;
             let handle = match runtime.start(shutdown) {
                 Ok(handle) => handle,
+                Err(RuntimeError::Cancelled) if args.once => {
+                    return Err(std::io::Error::other(
+                        "startup was cancelled before every configured source and issue                          stream was attempted; rerun the one-shot ingestion",
+                    )
+                    .into())
+                }
                 Err(RuntimeError::Cancelled) => return Ok(()),
                 Err(error) => return Err(error.into()),
             };
@@ -150,7 +156,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!(
                 "engram-ingest: serving {} bank(s) from {} source(s)",
                 handle.bank_ids().len(),
-                handle.prepared().outcomes.len()
+                handle.prepared().outcomes.len() + handle.issue_stream_count()
             );
             let incomplete: Vec<String> = handle
                 .prepared()

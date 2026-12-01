@@ -1994,6 +1994,11 @@ fn runtime_polls_issue_streams_with_dedup_and_replay() {
         .expect("prepare");
     assert!(report.issue_failures.is_empty());
     assert_eq!(count_jobs(&mut client, "pending"), 1);
+    let cursor_status: String = client
+        .query_one("SELECT status FROM engram_ingest.issue_cursors", &[])
+        .expect("cursor")
+        .get(0);
+    assert_eq!(cursor_status, "not_modified");
     assert!(routes.request_count() >= 2);
 }
 
@@ -2061,7 +2066,7 @@ fn one_failed_issue_stream_does_not_block_the_healthy_stream() {
         &sink_url,
         r#"[[projects.example.issue_sources]]
 provider = "github"
-repos = ["org/good", "org/bad"]
+repos = ["org/bad", "org/good"]
 item_kinds = ["issue"]
 "#,
     );
@@ -2118,15 +2123,15 @@ fn an_unreadable_jira_query_file_fails_only_that_stream() {
         &url,
         &sink_url,
         r#"[[projects.example.issue_sources]]
-provider = "github"
-repos = ["org/good"]
-item_kinds = ["issue"]
-
-[[projects.example.issue_sources]]
 provider = "jira"
 server = "https://jira.example"
 email = "ops@example"
 jql_file = "missing-keys.txt"
+
+[[projects.example.issue_sources]]
+provider = "github"
+repos = ["org/good"]
+item_kinds = ["issue"]
 "#,
     );
     let mut config = load_config(&path);

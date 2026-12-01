@@ -61,6 +61,9 @@ done
 if [ "$CONFIG_EXPLICIT" -eq 0 ] && [ -z "${ENGRAM_PROJECTS_CONFIG:-}" ]; then
     CONFIG="$ENGRAM_HOME/projects.toml"
 fi
+ENGRAM_HOME="$(python3 -c 'import os,sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$ENGRAM_HOME")"
+CONFIG="$(python3 -c 'import os,sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$CONFIG")"
+BINARY="$ENGRAM_HOME/bin/engram-ingest"
 case "$PROJECT" in
     [A-Za-z0-9]*) ;;
     *) echo "invalid project name: $PROJECT" >&2; exit 1 ;;
@@ -73,17 +76,21 @@ if [ "$RENDER_ONLY" -eq 1 ] && [ "$ENABLE" -eq 1 ]; then
     echo "--render-only and --enable are mutually exclusive" >&2
     exit 1
 fi
+if [ "$RENDER_ONLY" -eq 1 ] && [ -n "$RETIRE_PYTHON" ]; then
+    echo "--render-only cannot retire a Python unit" >&2
+    exit 1
+fi
+if [ -n "$RETIRE_PYTHON" ] && [ "$ALREADY_RETIRED" -eq 1 ]; then
+    echo "--retire-python and --python-already-retired are mutually exclusive" >&2
+    exit 1
+fi
 if [ "$ENABLE" -eq 1 ] && [ -z "$RETIRE_PYTHON" ] && [ "$ALREADY_RETIRED" -eq 0 ]; then
     echo "--enable needs --retire-python <unit> or --python-already-retired;" >&2
     echo "refusing to start a second writer beside the Python flow" >&2
     exit 1
 fi
-if [ "$ENABLE" -eq 1 ] && [ -n "$RETIRE_PYTHON" ] && [ "$ALREADY_RETIRED" -eq 1 ]; then
-    echo "--retire-python and --python-already-retired are mutually exclusive" >&2
-    exit 1
-fi
 
-BINARY="$ENGRAM_HOME/bin/engram-ingest"
+
 if [ "$RENDER_ONLY" -eq 0 ] && [ ! -x "$BINARY" ]; then
     echo "native binary is not installed at $BINARY (build it with:" >&2
     echo "  cargo build --release -p engram-ingest --locked && install -m 0755 rust/target/release/engram-ingest $BINARY)" >&2
@@ -244,8 +251,12 @@ case "$(uname -s)" in
     Darwin)
         LABEL="io.vectorize.engram-ingest.$PROJECT"
         TARGET="$HOME/Library/LaunchAgents/$LABEL.plist"
+        RENDER_TARGET="$TARGET"
+        if [ "$ENABLE" -eq 0 ]; then
+            RENDER_TARGET="$ENGRAM_HOME/runtime/rendered/$LABEL.plist"
+        fi
         install_wrapper
-        render launchd "$REPO_ROOT/launchd/io.vectorize.engram-ingest.plist" "$TARGET"
+        render launchd "$REPO_ROOT/launchd/io.vectorize.engram-ingest.plist" "$RENDER_TARGET"
         # Retire Python first: two writers for one checkout/stream would double
         # retain and double `git pull`. The short gap is preferable to overlap.
         if [ -n "$RETIRE_PYTHON" ] && [ "$DRY_RUN" -eq 0 ]; then
@@ -256,6 +267,7 @@ case "$(uname -s)" in
             if ! launchctl bootstrap "gui/$(id -u)" "$TARGET"; then
                 echo "native bootstrap failed; restoring the retired Python unit" >&2
                 if [ -n "$RETIRE_PYTHON" ] && restore_python "$RETIRE_PYTHON"; then
+                    rm -f "$TARGET"
                     echo "restored $RETIRE_PYTHON" >&2
                 else
                     echo "restore manually from ${BACKUP:-<no backup>}" >&2
@@ -265,13 +277,17 @@ case "$(uname -s)" in
             launchctl kickstart -k "gui/$(id -u)/$LABEL"
             echo "enabled $LABEL"
         fi
-        echo "native unit: $TARGET"
+        echo "native unit: $RENDER_TARGET"
         ;;
     Linux)
         UNIT="engram-ingest-$PROJECT.service"
         TARGET="$HOME/.config/systemd/user/$UNIT"
+        RENDER_TARGET="$TARGET"
+        if [ "$ENABLE" -eq 0 ]; then
+            RENDER_TARGET="$ENGRAM_HOME/runtime/rendered/$UNIT"
+        fi
         install_wrapper
-        render systemd "$REPO_ROOT/systemd/engram-ingest.service" "$TARGET"
+        render systemd "$REPO_ROOT/systemd/engram-ingest.service" "$RENDER_TARGET"
         # Retire Python first: two writers for one checkout/stream would double
         # retain and double `git pull`. The short gap is preferable to overlap.
         if [ -n "$RETIRE_PYTHON" ] && [ "$DRY_RUN" -eq 0 ]; then
@@ -285,7 +301,7 @@ case "$(uname -s)" in
             fi
             echo "enabled $UNIT"
         fi
-        echo "native unit: $TARGET"
+        echo "native unit: $RENDER_TARGET"
         ;;
     *)
         echo "unsupported platform: $(uname -s)" >&2

@@ -464,8 +464,26 @@ pub fn validate_bank_streams(streams: &[IssueStream]) -> Result<(), PollError> {
     let mut jira_prefixes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut discussion_scopes: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
     let mut board_scopes: BTreeMap<String, BTreeSet<(String, u64)>> = BTreeMap::new();
+    let mut repo_short_names: BTreeMap<(String, String), String> = BTreeMap::new();
     for stream in streams {
         stream.validate()?;
+        if matches!(
+            stream.provider,
+            IssueProvider::GitHub | IssueProvider::GitHubDiscussions
+        ) {
+            if let Some(repo) = stream.repo.as_deref().filter(|repo| !repo.is_empty()) {
+                let short = short_repo(repo);
+                let key = (stream.bank_id.clone(), short.clone());
+                if let Some(existing) = repo_short_names.insert(key, repo.to_string()) {
+                    if existing != repo {
+                        return Err(PollError::Invalid(format!(
+                            "repositories {existing:?} and {repo:?} in bank {} both shorten to                              {short:?}; their document ids would collide",
+                            stream.bank_id
+                        )));
+                    }
+                }
+            }
+        }
         if !identities
             .entry(stream.bank_id.clone())
             .or_default()

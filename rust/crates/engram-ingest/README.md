@@ -612,9 +612,11 @@ path is reused unchanged.
 - Supported providers: `github` (issues and PRs), `jira`, `github_discussions`,
   and `github_projects`. `item_kinds`, `limit`, `chunk_size`, `chunk_overlap`,
   `document_prefix`, `jql_file` + `jql_template`, nested `[jira]`, and a unique
-  `-issues` bank fallback are parsed with the Python contract. `jql_file` is
-  read on every poll, so editing the key list takes effect without a restart;
-  an unreadable or empty file fails only that Jira stream.
+  `-issues` bank fallback are parsed with the Python contract. An explicit
+  JQL or a project-derived query wins; `jql_file` is read on every poll only
+  when neither is set, so editing the key list takes effect without a restart
+  and an unreadable or empty file fails only that Jira stream. A `jql_template`
+  used with `jql_file` must contain `{keys}`.
 - A Jira stream defined by JQL alone has no `tracker_project` in Python. The
   native stream derives one from `project = ABC` or the first `ABC-1` key so
   its identity is non-empty; the document IDs are unaffected.

@@ -1,0 +1,2842 @@
+{
+  "schema_version": 1,
+  "suite_id": "synthetic-go-multichunk-workflow",
+  "fixture_id": "go-multichunk-workflow-v1",
+  "judgment_status": "draft",
+  "candidate_pool_complete": true,
+  "source_truth": true,
+  "source": {
+    "repository": "synthetic/go-multichunk-workflow",
+    "revision": "fixture-v1",
+    "root": ".",
+    "include": [
+      "**/*.go"
+    ],
+    "exclude": [
+      "**/*_test.go",
+      "_tools/**"
+    ],
+    "snapshot_sha256": "1c71e68970851b94f7dbfd3f7e6a85fc8150c01d01231ae90849a8675d3db7cc",
+    "files": 8,
+    "bytes": 82451
+  },
+  "unit_count": 69,
+  "queries": [
+    {
+      "id": "decode-to-validated-workflow",
+      "query": "Which units turn a decoded catalog document into validated Workflow values, and in what order do they participate?",
+      "category": "exact implementation / data flow",
+      "judgments": [
+        {
+          "unit_id": "internal/audit/recorder.go::Record",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Sink",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::NewRecorder",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder.Record",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder.Validate",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder.Counters",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::memorySink",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::memorySink.Write",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ErrInvalidWorkflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Action",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Workflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Catalog",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::NewCatalog",
+          "grade": 2,
+          "rationale": "Receives the converted workflows, validates each entry with validateWorkflow, rejects duplicate normalized identifiers, deep-copies the values into the index, and returns the sorted catalog."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Catalog.Lookup",
+          "grade": 0,
+          "rationale": "Reads an already-built catalog; it is downstream of the decode-to-validate flow and performs no conversion."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Catalog.SelectByLabel",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Normalize",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::validateWorkflow",
+          "grade": 2,
+          "rationale": "Enforces the model constraints on a converted entry: non-empty normalized ID, display name, and version, attempt and timeout bounds, non-empty unique actions, weight bounds, and dependency closure."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Workflow.Clone",
+          "grade": 1,
+          "rationale": "Copies an already-converted Workflow, including normalizing label keys, but does not decode or validate anything."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ValidationError",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ValidationError.Error",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::ErrEmptyCatalog",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::LoadOptions",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::DefaultLoadOptions",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::LoadOptions.withDefaults",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::Load",
+          "grade": 1,
+          "rationale": "Orchestrates the stages (withDefaults, decodeEntries, rawEntry.workflow, NewCatalog) but applies no per-field conversion itself; the actual data flow lives in the units it calls."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::decodeEntries",
+          "grade": 3,
+          "rationale": "Reads the whole document, accepts either an object envelope with a workflows array or a bare array, applies DisallowUnknownFields in strict mode, and rejects trailing JSON. It is the entry point that produces []rawEntry."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::rawEntry",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::rawEntry.workflow",
+          "grade": 3,
+          "rationale": "Converts one decoded entry into a Workflow: trims the ID and action names, applies attempt and timeout defaults, fills display name and version fallbacks, and normalizes labels through mergeLabels."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::mergeLabels",
+          "grade": 1,
+          "rationale": "Participates in the conversion by normalizing label keys, but it only handles labels and never touches identifiers, actions, or bounds."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::Transport",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::ClientOptions",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::Client",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::NewClient",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::Client.Discover",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::retryable",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::RetryError",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::RetryError.Error",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Signal",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Filters",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Candidate",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::FiltersFromSignal",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Normalize",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::ApplyLabelFilters",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Filters.Matches",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::MergeFilters",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::ErrUnknownAttempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::Attempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::NewState",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.BeginAttempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.RecordReturned",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.CompleteAttempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.Attempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.Contains",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.Discovered",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::Scored",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::Rank",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::scoreWorkflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::labelOverlap",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::sortScored",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::NewValidator",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::WithRequireDiscovered",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator.Validate",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator.IsAllowed",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator.ValidateAll",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::RejectionError",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::RejectionError.Error",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        }
+      ]
+    },
+    {
+      "id": "signal-to-ranked-candidates",
+      "query": "How does a producer signal become an ordered candidate list: which unit derives the selector from the signal, which unit narrows candidates, and which unit scores the survivors?",
+      "category": "cross-file call chain",
+      "judgments": [
+        {
+          "unit_id": "internal/audit/recorder.go::Record",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Sink",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::NewRecorder",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder.Record",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder.Validate",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder.Counters",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::memorySink",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::memorySink.Write",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ErrInvalidWorkflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Action",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Workflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Catalog",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::NewCatalog",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Catalog.Lookup",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Catalog.SelectByLabel",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Normalize",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::validateWorkflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Workflow.Clone",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ValidationError",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ValidationError.Error",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::ErrEmptyCatalog",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::LoadOptions",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::DefaultLoadOptions",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::LoadOptions.withDefaults",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::Load",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::decodeEntries",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::rawEntry",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::rawEntry.workflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::mergeLabels",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::Transport",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::ClientOptions",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::Client",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::NewClient",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::Client.Discover",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::retryable",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::RetryError",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::RetryError.Error",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Signal",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Filters",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Candidate",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::FiltersFromSignal",
+          "grade": 3,
+          "rationale": "Builds the Filters value from the signal: non-empty labels become required match pairs, empty-valued labels become exclusions, severity is copied, and empty-normalizing keys are dropped."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Normalize",
+          "grade": 1,
+          "rationale": "Supplies the label-key normalization used by both filter and score comparisons, but it neither derives the selector nor scores anything."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::ApplyLabelFilters",
+          "grade": 2,
+          "rationale": "Applies the derived Filters to upstream candidates, checks match and exclusion labels, applies the severity floor, then orders by upstream score and identifier and truncates to Limit."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Filters.Matches",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::MergeFilters",
+          "grade": 1,
+          "rationale": "Merges an operator override onto a base filter and is not part of the signal-to-candidate path; it is used when a caller already has a filter to amend."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::ErrUnknownAttempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::Attempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::NewState",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.BeginAttempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.RecordReturned",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.CompleteAttempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.Attempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.Contains",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.Discovered",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::Scored",
+          "grade": 0,
+          "rationale": "Defines the output shape (workflow, score, reasons) but contains no selection or scoring logic."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::Rank",
+          "grade": 3,
+          "rationale": "Takes workflows and the original signal, calls scoreWorkflow for each, and orders the results with sortScored. This is the scoring stage of the cross-file chain."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::scoreWorkflow",
+          "grade": 2,
+          "rationale": "Computes the additive score from label agreement, matched action weight capped at 30, severity fit, and owner presence, appending a reason string per component."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::labelOverlap",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::sortScored",
+          "grade": 1,
+          "rationale": "Orders already-scored entries by score, normalized identifier, and version; it runs after scoring and contributes no candidate selection."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::NewValidator",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::WithRequireDiscovered",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator.Validate",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator.IsAllowed",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator.ValidateAll",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::RejectionError",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::RejectionError.Error",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        }
+      ]
+    },
+    {
+      "id": "reject-undiscovered-guard",
+      "query": "Which unit rejects a workflow that is valid in the catalog but was never returned by discovery, and which membership predicate does that rejection consult?",
+      "category": "rejection / guard behavior",
+      "judgments": [
+        {
+          "unit_id": "internal/audit/recorder.go::Record",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Sink",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::NewRecorder",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder.Record",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder.Validate",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder.Counters",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::memorySink",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::memorySink.Write",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ErrInvalidWorkflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Action",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Workflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Catalog",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::NewCatalog",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Catalog.Lookup",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Catalog.SelectByLabel",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Normalize",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::validateWorkflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Workflow.Clone",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ValidationError",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ValidationError.Error",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::ErrEmptyCatalog",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::LoadOptions",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::DefaultLoadOptions",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::LoadOptions.withDefaults",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::Load",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::decodeEntries",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::rawEntry",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::rawEntry.workflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::mergeLabels",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::Transport",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::ClientOptions",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::Client",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::NewClient",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::Client.Discover",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::retryable",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::RetryError",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::RetryError.Error",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Signal",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Filters",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Candidate",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::FiltersFromSignal",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Normalize",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::ApplyLabelFilters",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Filters.Matches",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::MergeFilters",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::ErrUnknownAttempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::Attempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::NewState",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.BeginAttempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.RecordReturned",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.CompleteAttempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.Attempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.Contains",
+          "grade": 2,
+          "rationale": "Provides the membership predicate the validator consults: it normalizes the identifier with catalog.Normalize and checks the flow-wide discovered set under the read lock."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.Discovered",
+          "grade": 1,
+          "rationale": "Returns a copy of the identifiers observed so far for audit and diagnostics; it is a listing accessor, not the membership predicate used by the guard."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::Scored",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::Rank",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::scoreWorkflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::labelOverlap",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::sortScored",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::NewValidator",
+          "grade": 0,
+          "rationale": "Constructs the validator and rejects a nil catalog, but performs no per-workflow guard logic."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::WithRequireDiscovered",
+          "grade": 0,
+          "rationale": "Toggles the validator's discovery requirement at construction time; it never evaluates an identifier and cannot reject anything by itself."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator.Validate",
+          "grade": 3,
+          "rationale": "Runs the ordered guard: catalog lookup with reason unknown_workflow, then discovery membership with reason undiscovered_workflow, and discovery_state_unavailable when membership is required but no state was supplied."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator.IsAllowed",
+          "grade": 2,
+          "rationale": "Delegates to Validate for callers that only need a boolean, so it enforces the same undiscovered rejection while discarding the reason."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator.ValidateAll",
+          "grade": 1,
+          "rationale": "Loops over a batch and calls Validate per identifier; the policy decision is made in Validate, and this unit only partitions accepted from rejected."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::RejectionError",
+          "grade": 2,
+          "rationale": "Carries the stable reason token (including undiscovered_workflow) that the guard returns and that the audit recorder counts, separating machine grouping from human detail."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::RejectionError.Error",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        }
+      ]
+    },
+    {
+      "id": "retry-preserves-partial-results",
+      "query": "During a retrying discovery call, which units keep identifiers from a failed or partial attempt available to later attempts, and where are those identifiers recorded before the retry decision?",
+      "category": "retry / state preservation",
+      "judgments": [
+        {
+          "unit_id": "internal/audit/recorder.go::Record",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Sink",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::NewRecorder",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder.Record",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder.Validate",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder.Counters",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::memorySink",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::memorySink.Write",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ErrInvalidWorkflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Action",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Workflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Catalog",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::NewCatalog",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Catalog.Lookup",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Catalog.SelectByLabel",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Normalize",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::validateWorkflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Workflow.Clone",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ValidationError",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ValidationError.Error",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::ErrEmptyCatalog",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::LoadOptions",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::DefaultLoadOptions",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::LoadOptions.withDefaults",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::Load",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::decodeEntries",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::rawEntry",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::rawEntry.workflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::mergeLabels",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::Transport",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::ClientOptions",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::Client",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::NewClient",
+          "grade": 0,
+          "rationale": "Applies retry defaults and validates dependencies at construction time; it runs once before any attempt and has no per-attempt behaviour."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::Client.Discover",
+          "grade": 3,
+          "rationale": "Calls RecordReturned whenever the transport returned any identifiers, before it examines the error, then completes the attempt and decides whether to retry; the ledger is never reset between attempts."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::retryable",
+          "grade": 2,
+          "rationale": "Decides whether another attempt is made: cancellation is permanent, every other error is retried while budget remains, which is what allows a failed attempt's partial results to be followed by another call."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::RetryError",
+          "grade": 1,
+          "rationale": "Reports the give-up outcome and snapshots the identifiers discovered across attempts; it reports preservation after the fact rather than performing it."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::RetryError.Error",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Signal",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Filters",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Candidate",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::FiltersFromSignal",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Normalize",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::ApplyLabelFilters",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Filters.Matches",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::MergeFilters",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::ErrUnknownAttempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::Attempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::NewState",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.BeginAttempt",
+          "grade": 2,
+          "rationale": "Allocates a fresh monotonic attempt number and copies the match labels, but explicitly does not clear previously discovered identifiers, which is the state-preservation guarantee."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.RecordReturned",
+          "grade": 3,
+          "rationale": "Merges identifiers into both the attempt record and the flow-wide discovered set, deduplicating on normalized IDs and preserving first-seen order, so evidence survives a later failure."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.CompleteAttempt",
+          "grade": 1,
+          "rationale": "Marks an attempt terminal and records the failure text; it does not record identifiers and does not affect the flow-wide discovered set."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.Attempt",
+          "grade": 1,
+          "rationale": "Returns a defensive copy of one attempt record for inspection; it is a read accessor and preserves nothing by itself."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.Contains",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.Discovered",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::Scored",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::Rank",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::scoreWorkflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::labelOverlap",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::sortScored",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::NewValidator",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::WithRequireDiscovered",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator.Validate",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator.IsAllowed",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator.ValidateAll",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::RejectionError",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::RejectionError.Error",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        }
+      ]
+    },
+    {
+      "id": "loader-defaults-precedence",
+      "query": "Which units decide that an omitted max_attempts or timeout inherits the loader option, that an authored value is never clamped into range, and that label overrides win?",
+      "category": "configuration defaulting / precedence",
+      "judgments": [
+        {
+          "unit_id": "internal/audit/recorder.go::Record",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Sink",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::NewRecorder",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder.Record",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder.Validate",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder.Counters",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::memorySink",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::memorySink.Write",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ErrInvalidWorkflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Action",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Workflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Catalog",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::NewCatalog",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Catalog.Lookup",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Catalog.SelectByLabel",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Normalize",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::validateWorkflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Workflow.Clone",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ValidationError",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ValidationError.Error",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::ErrEmptyCatalog",
+          "grade": 0,
+          "rationale": "A sentinel error for an empty document; it is unrelated to defaulting or precedence."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::LoadOptions",
+          "grade": 1,
+          "rationale": "Declares the option fields and their documentation, but it carries no resolution logic."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::DefaultLoadOptions",
+          "grade": 3,
+          "rationale": "Defines the package baseline: two attempts, sixty seconds, no strict mode, no owner requirement, and a 512-entry cap."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::LoadOptions.withDefaults",
+          "grade": 3,
+          "rationale": "Resolves loader-level zero values to defaults for the numeric fields only, preserves a negative MaxWorkflows as the documented opt-out, and leaves booleans alone because false cannot mean unset."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::Load",
+          "grade": 1,
+          "rationale": "Calls withDefaults once and then delegates each entry to rawEntry.workflow; it is the caller of the precedence rules rather than their implementation."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::decodeEntries",
+          "grade": 0,
+          "rationale": "Decodes JSON into rawEntry values, including the pointer fields, but applies no default and compares no precedence."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::rawEntry",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::rawEntry.workflow",
+          "grade": 2,
+          "rationale": "Applies the per-entry precedence: the pointer fields distinguish an omitted numeric from an explicit zero, and an authored value is passed through unchanged for validateWorkflow to accept or reject."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::mergeLabels",
+          "grade": 2,
+          "rationale": "Implements the label precedence rule: defaults are written first, overrides second, so the override wins, and both sides are normalized so differently spelled keys collide."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::Transport",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::ClientOptions",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::Client",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::NewClient",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::Client.Discover",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::retryable",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::RetryError",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::RetryError.Error",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Signal",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Filters",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Candidate",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::FiltersFromSignal",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Normalize",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::ApplyLabelFilters",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Filters.Matches",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::MergeFilters",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::ErrUnknownAttempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::Attempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::NewState",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.BeginAttempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.RecordReturned",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.CompleteAttempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.Attempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.Contains",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.Discovered",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::Scored",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::Rank",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::scoreWorkflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::labelOverlap",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::sortScored",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::NewValidator",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::WithRequireDiscovered",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator.Validate",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator.IsAllowed",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator.ValidateAll",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::RejectionError",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::RejectionError.Error",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        }
+      ]
+    },
+    {
+      "id": "audit-sequence-and-counters",
+      "query": "Where are selection decisions sequenced and counted, and which unit exposes the aggregate decision, reason, and latency counters?",
+      "category": "audit / metrics recording",
+      "judgments": [
+        {
+          "unit_id": "internal/audit/recorder.go::Record",
+          "grade": 0,
+          "rationale": "Defines the record shape (sequence, workflow, decision, reason, actor, attempt, labels, duration) but contains no sequencing or counting behaviour."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Sink",
+          "grade": 0,
+          "rationale": "Declares the one-method sink contract; it defines where records go, not how they are sequenced or counted."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder",
+          "grade": 2,
+          "rationale": "Holds the sequence, sink, capacity, ring buffer, dropped count, and counter map that make sequencing and counting possible under one mutex."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::NewRecorder",
+          "grade": 2,
+          "rationale": "Sets the retention default of 64 records, rejects a negative capacity, and substitutes the in-memory sink when none is supplied."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder.Record",
+          "grade": 3,
+          "rationale": "Validates the decision token, assigns a monotonic sequence under the lock, copies labels, increments decision, reason, and latency-bucket counters, appends to the bounded ring, and writes to the sink."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder.Validate",
+          "grade": 1,
+          "rationale": "Checks recorder configuration (sink present, capacity sane, buffer allocated); it is not the recording path and counts nothing."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder.Counters",
+          "grade": 3,
+          "rationale": "Returns a copy of the counter map plus retention:dropped and sink:failures, which is the aggregate view of decisions, reasons, and latency buckets."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::memorySink",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::memorySink.Write",
+          "grade": 1,
+          "rationale": "Appends the finished record to the in-memory sink; it is the downstream copy and does not sequence, validate, or count."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ErrInvalidWorkflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Action",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Workflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Catalog",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::NewCatalog",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Catalog.Lookup",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Catalog.SelectByLabel",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Normalize",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::validateWorkflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Workflow.Clone",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ValidationError",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ValidationError.Error",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::ErrEmptyCatalog",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::LoadOptions",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::DefaultLoadOptions",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::LoadOptions.withDefaults",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::Load",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::decodeEntries",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::rawEntry",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::rawEntry.workflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::mergeLabels",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::Transport",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::ClientOptions",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::Client",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::NewClient",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::Client.Discover",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::retryable",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::RetryError",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::RetryError.Error",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Signal",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Filters",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Candidate",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::FiltersFromSignal",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Normalize",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::ApplyLabelFilters",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Filters.Matches",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::MergeFilters",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::ErrUnknownAttempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::Attempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::NewState",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.BeginAttempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.RecordReturned",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.CompleteAttempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.Attempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.Contains",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.Discovered",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::Scored",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::Rank",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::scoreWorkflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::labelOverlap",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::sortScored",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::NewValidator",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::WithRequireDiscovered",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator.Validate",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator.IsAllowed",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator.ValidateAll",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::RejectionError",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::RejectionError.Error",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        }
+      ]
+    },
+    {
+      "id": "shared-state-under-lock",
+      "query": "Which units mutate shared discovery or audit state while holding a write lock, and which units only observe that state?",
+      "category": "concurrency / shared-state mutation",
+      "judgments": [
+        {
+          "unit_id": "internal/audit/recorder.go::Record",
+          "grade": 0,
+          "rationale": "A plain value type with no locking and no shared state."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Sink",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::NewRecorder",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder.Record",
+          "grade": 3,
+          "rationale": "Takes the recorder mutex before assigning the sequence, mutating counters, and writing the ring buffer, so concurrent callers receive a total order."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder.Validate",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder.Counters",
+          "grade": 2,
+          "rationale": "Acquires the recorder's full lock (not a read lock) and copies every counter into a snapshot, so readers never observe a half-updated map."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::memorySink",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::memorySink.Write",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ErrInvalidWorkflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Action",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Workflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Catalog",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::NewCatalog",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Catalog.Lookup",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Catalog.SelectByLabel",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Normalize",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::validateWorkflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Workflow.Clone",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ValidationError",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ValidationError.Error",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::ErrEmptyCatalog",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::LoadOptions",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::DefaultLoadOptions",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::LoadOptions.withDefaults",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::Load",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::decodeEntries",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::rawEntry",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::rawEntry.workflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::mergeLabels",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::Transport",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::ClientOptions",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::Client",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::NewClient",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::Client.Discover",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::retryable",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::RetryError",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::RetryError.Error",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Signal",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Filters",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Candidate",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::FiltersFromSignal",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Normalize",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::ApplyLabelFilters",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Filters.Matches",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::MergeFilters",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::ErrUnknownAttempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::Attempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::NewState",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.BeginAttempt",
+          "grade": 2,
+          "rationale": "Takes the write lock to increment the attempt counter and insert a new attempt record into the shared map."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.RecordReturned",
+          "grade": 3,
+          "rationale": "Takes the write lock to append to the attempt result slice, the flow-wide discovered map, and the first-seen order slice, after rejecting terminal attempts."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.CompleteAttempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.Attempt",
+          "grade": 1,
+          "rationale": "Reads one attempt under the read lock and returns a copy with its own label map and result slice."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.Contains",
+          "grade": 1,
+          "rationale": "Observes the discovered set under the read lock and never mutates it."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.Discovered",
+          "grade": 1,
+          "rationale": "Reads the order slice under the read lock and returns a copy; it performs no mutation."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::Scored",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::Rank",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::scoreWorkflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::labelOverlap",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::sortScored",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::NewValidator",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::WithRequireDiscovered",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator.Validate",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator.IsAllowed",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator.ValidateAll",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::RejectionError",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::RejectionError.Error",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        }
+      ]
+    },
+    {
+      "id": "normalize-identifier-vs-label-key",
+      "query": "Which Normalize should be called for a workflow identifier such as Payments_Retry rather than for a selector key such as app.kubernetes.io/name?",
+      "category": "ambiguity probe / near-miss decoy",
+      "judgments": [
+        {
+          "unit_id": "internal/audit/recorder.go::Record",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Sink",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::NewRecorder",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder.Record",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder.Validate",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::Recorder.Counters",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::memorySink",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/audit/recorder.go::memorySink.Write",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ErrInvalidWorkflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Action",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Workflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Catalog",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::NewCatalog",
+          "grade": 2,
+          "rationale": "Uses the identifier normalizer as its index key, so two identifiers differing only by case or separators collide and the duplicate is rejected."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Catalog.Lookup",
+          "grade": 2,
+          "rationale": "Normalizes the caller's identifier with the catalog rule before the map lookup, which is why Payments_Retry resolves to payments-retry."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Catalog.SelectByLabel",
+          "grade": 1,
+          "rationale": "Normalizes selector and label keys during matching; it is a label-key consumer, not an identifier normalizer."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Normalize",
+          "grade": 3,
+          "rationale": "The identifier normalizer: trims, lowercases, folds underscores, slashes, dots, and whitespace into single dashes, trims dashes, and is idempotent."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::validateWorkflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::Workflow.Clone",
+          "grade": 1,
+          "rationale": "Calls the identifier normalizer on label keys while copying, which is a different purpose than normalizing the workflow ID itself."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ValidationError",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/catalog.go::ValidationError.Error",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::ErrEmptyCatalog",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::LoadOptions",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::DefaultLoadOptions",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::LoadOptions.withDefaults",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::Load",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::decodeEntries",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::rawEntry",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::rawEntry.workflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/catalog/loader.go::mergeLabels",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::Transport",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::ClientOptions",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::Client",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::NewClient",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::Client.Discover",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::retryable",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::RetryError",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/client.go::RetryError.Error",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Signal",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Filters",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Candidate",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::FiltersFromSignal",
+          "grade": 0,
+          "rationale": "Calls the label-key normalizer to build match and exclusion sets; it never normalizes a workflow identifier."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Normalize",
+          "grade": 0,
+          "rationale": "Near-miss decoy: this is the label-key normalizer. It strips labels./label./metadata. prefixes and folds underscores and spaces, but deliberately preserves dots and slashes so app.kubernetes.io/name survives intact. Using it for a workflow identifier would fail to fold dots."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::ApplyLabelFilters",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::Filters.Matches",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/filters.go::MergeFilters",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::ErrUnknownAttempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::Attempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::NewState",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.BeginAttempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.RecordReturned",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.CompleteAttempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.Attempt",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.Contains",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/discovery/state.go::State.Discovered",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::Scored",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::Rank",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::scoreWorkflow",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::labelOverlap",
+          "grade": 0,
+          "rationale": "Uses the label-key normalizer to compare signal and workflow labels; it is unrelated to identifier canonicalization."
+        },
+        {
+          "unit_id": "internal/selection/rank.go::sortScored",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::NewValidator",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::WithRequireDiscovered",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator.Validate",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator.IsAllowed",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::Validator.ValidateAll",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::RejectionError",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        },
+        {
+          "unit_id": "internal/selection/validator.go::RejectionError.Error",
+          "grade": 0,
+          "rationale": "Source-authored fixture negative: this unit is not an answer site for the query."
+        }
+      ]
+    }
+  ]
+}

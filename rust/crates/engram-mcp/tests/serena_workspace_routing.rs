@@ -123,6 +123,15 @@ async fn mock_post(
                     "result": {"content": [{"type": "text", "text": "not ready"}], "isError": true}
                 }));
             }
+            if name == "find_symbol"
+                && arguments.get("name_path_pattern").and_then(Value::as_str) == Some("EmptyReady")
+            {
+                return sse(json!({
+                    "jsonrpc": "2.0",
+                    "id": message.get("id").cloned().unwrap_or(Value::Null),
+                    "result": {"content": [{"type": "text", "text": "[]"}], "isError": false}
+                }));
+            }
             match name.as_str() {
                 "initial_instructions" => sse(json!({
                     "jsonrpc": "2.0",
@@ -294,6 +303,21 @@ impl ProcessLauncher for MockLauncher {
     }
 }
 
+const GIT_ENV_VARS: [&str; 6] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+];
+
+fn strip_git_environment(command: &mut std::process::Command) {
+    for key in GIT_ENV_VARS {
+        command.env_remove(key);
+    }
+}
+
 fn temp_dir(label: &str) -> std::path::PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
@@ -306,10 +330,10 @@ fn temp_dir(label: &str) -> std::path::PathBuf {
     // Freshness admission probes the worktree, so every fixture workspace is a
     // real git checkout with a resolved HEAD (production workspaces are too).
     let git = |args: &[&str]| {
-        assert!(std::process::Command::new("git")
-            .arg("-C")
-            .arg(&path)
-            .args(args)
+        let mut command = std::process::Command::new("git");
+        command.arg("-C").arg(&path).args(args);
+        strip_git_environment(&mut command);
+        assert!(command
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
@@ -487,6 +511,14 @@ async fn gateway(
     spec: &SerenaSupervisorSpec,
     launcher: Arc<MockLauncher>,
 ) -> (Router, Arc<SerenaSupervisor>) {
+    gateway_with_timeout(spec, launcher, 5.0).await
+}
+
+async fn gateway_with_timeout(
+    spec: &SerenaSupervisorSpec,
+    launcher: Arc<MockLauncher>,
+    timeout_seconds: f64,
+) -> (Router, Arc<SerenaSupervisor>) {
     let supervisor = Arc::new(
         SerenaSupervisor::new(
             spec,
@@ -497,7 +529,8 @@ async fn gateway(
         .unwrap(),
     );
     let adapter: Arc<dyn engram_mcp::BackendAdapter> = Arc::new(
-        SerenaWorkspaceAdapter::with_supervisor(spec, Arc::clone(&supervisor), 5.0).unwrap(),
+        SerenaWorkspaceAdapter::with_supervisor(spec, Arc::clone(&supervisor), timeout_seconds)
+            .unwrap(),
     );
     let project = Project::with_backends("family", vec![("serena".into(), adapter)]);
     project.prewarm().await;
@@ -898,12 +931,10 @@ async fn a_real_spawned_process_serves_each_workspace_and_is_reaped() {
 }
 
 fn git(path: &std::path::Path, args: &[&str]) {
-    let status = std::process::Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(args)
-        .status()
-        .unwrap();
+    let mut command = std::process::Command::new("git");
+    command.arg("-C").arg(path).args(args);
+    strip_git_environment(&mut command);
+    let status = command.status().unwrap();
     assert!(status.success(), "git {args:?} failed");
 }
 
@@ -1419,6 +1450,35 @@ async fn readiness_has_its_own_budget_after_a_slow_cold_spawn() {
 }
 
 #[tokio::test]
+async fn an_empty_readiness_result_returns_typed_flushing() {
+    let alpha = temp_dir("readiness-empty");
+    let mut spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    spec.freshness.spool_dir = Some(
+        plain_temp_dir("readiness-empty-spool")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    spec.freshness.readiness_symbol = Some("EmptyReady".into());
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
+    let session = initialize(&app, "family", &alpha).await;
+    let (status, headers, payload) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers["x-engram-error"], "workspace_flushing");
+    assert_eq!(payload["error"]["data"]["kind"], "workspace_flushing");
+    supervisor.stop().await;
+}
+
+#[tokio::test]
 async fn a_readiness_tool_error_returns_typed_flushing() {
     let alpha = temp_dir("readiness-tool-error");
     let mut spec = specification(std::slice::from_ref(&alpha), next_test_port());
@@ -1533,5 +1593,33 @@ async fn a_readiness_timeout_returns_typed_flushing_with_an_epoch() {
     assert_eq!(headers["x-engram-error"], "workspace_flushing");
     assert_eq!(payload["error"]["data"]["kind"], "workspace_flushing");
     assert!(payload["error"]["data"]["epoch"].is_u64());
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn readiness_uses_its_budget_instead_of_the_general_http_timeout() {
+    let alpha = temp_dir("readiness-budget");
+    let mut spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    spec.freshness.spool_dir = Some(
+        plain_temp_dir("readiness-budget-spool")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    spec.freshness.readiness_symbol = Some("SlowReady".into());
+    spec.freshness.readiness_timeout_s = 2.0;
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let (app, supervisor) = gateway_with_timeout(&spec, Arc::clone(&launcher), 0.05).await;
+    let session = initialize(&app, "family", &alpha).await;
+    let (status, _, payload) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
     supervisor.stop().await;
 }

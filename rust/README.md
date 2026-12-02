@@ -84,8 +84,8 @@ Implemented:
   `invalidation_spool_dir` is configured (matching the Python multiplex), and
   enabling it requires `readiness_symbol` or `readiness_file`; startup fails
   closed otherwise. `activation_deadline_s` is floored to
-  `ready_timeout_s + 5 s` so a cold spawn is never cancelled before the
-  supervisor's own budget. A planned supervisor recycle maps to a
+  `ready_timeout_s + TERMINATE_GRACE (5 s) + settle_s + 5 s` so a cold spawn
+  and the configured settle delay fit inside the activation budget. A planned supervisor recycle maps to a
   runtime-generation bump so a lost upstream is never served as ready.
 - Typed `-32002` envelopes: upstream `workspace_unbound` (409) and
   `workspace_flushing` (503 + `Retry-After`) are relayed unchanged;

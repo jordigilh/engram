@@ -320,7 +320,9 @@ Landed:
   freshness admission is enabled only when `invalidation_spool_dir` is
   configured, and enabling it requires `readiness_symbol` or `readiness_file`;
   readiness has its own `readiness_timeout_s` (default 120 s) and is re-checked
-  by a final CAS before ready.
+  by a final CAS before ready. The Rust readiness probe is a symbol/file
+  availability check; file-hash revision verification from section 3.6 is not
+  implemented (the Python reference does not implement it either).
   The Rust activation deadline is floored to the supervisor spawn budget plus
   a settle margin (`ready_timeout_s + terminate grace + 5 s`) so a cold start
   cannot be cancelled and retried forever. Differential tests run the Python state machine and the Rust state machine

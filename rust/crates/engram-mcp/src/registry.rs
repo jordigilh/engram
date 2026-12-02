@@ -669,9 +669,15 @@ fn optional_non_negative_f64(
         Some(value) => value
             .as_float()
             .or_else(|| value.as_integer().map(|value| value as f64))
-            .filter(|value| value.is_finite() && *value >= 0.0)
+            .filter(|value| {
+                value.is_finite()
+                    && *value >= 0.0
+                    && std::time::Duration::try_from_secs_f64(*value).is_ok()
+            })
             .ok_or_else(|| {
-                format!("Backend {project:?}/{backend:?} {key} must be a non-negative number")
+                format!(
+                    "Backend {project:?}/{backend:?} {key} must be a non-negative number representable as a duration"
+                )
             }),
         None => Ok(default),
     }
@@ -707,9 +713,15 @@ fn optional_positive_f64(
         Some(value) => value
             .as_float()
             .or_else(|| value.as_integer().map(|value| value as f64))
-            .filter(|value| value.is_finite() && *value > 0.0)
+            .filter(|value| {
+                value.is_finite()
+                    && *value > 0.0
+                    && std::time::Duration::try_from_secs_f64(*value).is_ok()
+            })
             .ok_or_else(|| {
-                format!("Backend {project:?}/{backend:?} {key} must be a positive number")
+                format!(
+                    "Backend {project:?}/{backend:?} {key} must be a positive number representable as a duration"
+                )
             }),
         None => Ok(default),
     }

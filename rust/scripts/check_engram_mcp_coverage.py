@@ -37,8 +37,8 @@ def production_coverage(file: dict) -> tuple[int, int, float]:
             break
     line_counts: dict[int, int] = {}
     for segment in file["segments"]:
-        line, _column, count, has_count, is_region = segment[:5]
-        if has_count and is_region and line < cutoff:
+        line, _column, count, has_count = segment[:4]
+        if has_count and line < cutoff:
             line_counts[line] = max(line_counts.get(line, 0), count)
     covered = sum(1 for count in line_counts.values() if count > 0)
     total = len(line_counts)

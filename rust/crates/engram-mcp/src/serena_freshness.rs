@@ -90,8 +90,17 @@ pub fn probe_worktree(workspace: &Path, timeout: Duration) -> ProbeResult {
             error: Some("cannot resolve git metadata directory".into()),
         };
     };
-    let reference = run_git(workspace, &["symbolic-ref", "-q", "HEAD"], timeout)
-        .filter(|value| !value.is_empty());
+    let reference = match run_git_status(workspace, &["symbolic-ref", "-q", "HEAD"], timeout) {
+        Ok(value) => value.filter(|value| !value.is_empty()),
+        Err(()) => {
+            return ProbeResult {
+                head: Some(head),
+                fingerprint: String::new(),
+                lock_held: false,
+                error: Some("git symbolic-ref probe failed".into()),
+            }
+        }
+    };
 
     let git_dir = if Path::new(&git_dir).is_absolute() {
         PathBuf::from(&git_dir)
@@ -108,20 +117,29 @@ pub fn probe_worktree(workspace: &Path, timeout: Duration) -> ProbeResult {
     }
     if let Some(reference) = &reference {
         let lock_argument = format!("{reference}.lock");
-        if let Some(lock_path) = run_git(
+        let lock_path = match run_git_status(
             workspace,
             &["rev-parse", "--git-path", &lock_argument],
             timeout,
         ) {
-            let lock_path = if Path::new(&lock_path).is_absolute() {
-                PathBuf::from(lock_path)
-            } else {
-                workspace.join(lock_path)
-            };
-            if lock_path.exists() {
-                lock_held = true;
-                parts.push(format!("lock:{lock_argument}"));
+            Ok(Some(lock_path)) => lock_path,
+            Ok(None) | Err(()) => {
+                return ProbeResult {
+                    head: Some(head),
+                    fingerprint: String::new(),
+                    lock_held: false,
+                    error: Some("cannot resolve the checked-out ref lock path".into()),
+                }
             }
+        };
+        let lock_path = if Path::new(&lock_path).is_absolute() {
+            PathBuf::from(lock_path)
+        } else {
+            workspace.join(lock_path)
+        };
+        if lock_path.exists() {
+            lock_held = true;
+            parts.push(format!("lock:{lock_argument}"));
         }
     }
     parts.push(format!("ref:{}", reference.as_deref().unwrap_or("")));
@@ -322,7 +340,7 @@ impl WorkspaceBarrier {
             .mode(0o600)
             .open(&self.path)
             .map_err(|_| ())?;
-        let deadline = Instant::now() + timeout;
+        let started = Instant::now();
         loop {
             let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
             if result == 0 {
@@ -331,7 +349,7 @@ impl WorkspaceBarrier {
             let would_block = std::io::Error::last_os_error()
                 .raw_os_error()
                 .is_some_and(|code| code == libc::EWOULDBLOCK || code == libc::EAGAIN);
-            if !would_block || Instant::now() >= deadline {
+            if !would_block || started.elapsed() >= timeout {
                 return Err(());
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -610,19 +628,33 @@ impl WorkspaceRuntime {
     }
 
     /// Drain this workspace's pending hook events. Corrupt files are removed;
-    /// event files for other workspaces are left for their own drain.
-    pub fn drain_spool(&self) -> usize {
+    /// event files for other workspaces are left for their own drain. A queued
+    /// event that cannot be applied (for example a persistence failure) keeps
+    /// its file and makes admission fail closed instead of silently dropping a
+    /// pending invalidation.
+    pub fn drain_spool(&self) -> Result<usize, String> {
         let Some(directory) = &self.spool_dir else {
-            return 0;
+            return Ok(0);
         };
         let mut applied = 0;
+        let mut failures = Vec::new();
         for (event, path) in read_spool_events(directory, Some(&self.workspace)) {
-            if self.apply_event(&event).is_ok() {
-                let _ = fs::remove_file(path);
-                applied += 1;
+            match self.apply_event(&event) {
+                Ok(_) => {
+                    let _ = fs::remove_file(path);
+                    applied += 1;
+                }
+                Err(error) => failures.push(error),
             }
         }
-        applied
+        if failures.is_empty() {
+            Ok(applied)
+        } else {
+            Err(format!(
+                "pending invalidation could not be applied: {}",
+                failures.join("; ")
+            ))
+        }
     }
 
     /// Acquire the FIFO gate and snapshot the post-probe epoch/generation.
@@ -757,6 +789,8 @@ impl WorkspaceRuntime {
             }
             state.state = WorkspacePhase::Ready;
             state.activated_epoch = admission.epoch;
+            state.last_observed_head = settled.head.clone();
+            state.last_observed_fingerprint = Some(settled.fingerprint.clone());
         }
         admission.generation = start_generation;
         admission.probe = settled;
@@ -962,6 +996,17 @@ fn git_command() -> Command {
 }
 
 fn run_git(workspace: &Path, arguments: &[&str], timeout: Duration) -> Option<String> {
+    run_git_status(workspace, arguments, timeout).ok().flatten()
+}
+
+/// `Ok(None)` means the command ran and exited non-zero (for example a
+/// detached HEAD from `symbolic-ref -q`). `Err(())` means the probe could not
+/// be completed (spawn, timeout, or I/O) and callers must fail closed.
+fn run_git_status(
+    workspace: &Path,
+    arguments: &[&str],
+    timeout: Duration,
+) -> Result<Option<String>, ()> {
     let mut command = git_command();
     command
         .arg("-C")
@@ -970,38 +1015,38 @@ fn run_git(workspace: &Path, arguments: &[&str], timeout: Duration) -> Option<St
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .process_group(0);
-    let mut child = command.spawn().ok()?;
-    let deadline = Instant::now() + timeout;
+    let mut child = command.spawn().map_err(|_| ())?;
+    let started = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => {
+            Ok(None) if started.elapsed() < timeout => {
                 std::thread::sleep(Duration::from_millis(10));
             }
             Ok(None) => {
                 terminate_group(child.id(), libc::SIGTERM);
                 if wait_until(&mut child, Duration::from_millis(250)) {
-                    return None;
+                    return Err(());
                 }
                 terminate_group(child.id(), libc::SIGKILL);
                 let _ = child.wait();
-                return None;
+                return Err(());
             }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                return Err(());
             }
         }
     };
     if !status.success() {
-        return None;
+        return Ok(None);
     }
     let mut output = String::new();
     if let Some(mut stdout) = child.stdout.take() {
-        stdout.read_to_string(&mut output).ok()?;
+        stdout.read_to_string(&mut output).map_err(|_| ())?;
     }
-    Some(output.trim().to_string())
+    Ok(Some(output.trim().to_string()))
 }
 
 fn terminate_group(pid: u32, signal: i32) {
@@ -1120,6 +1165,8 @@ mod tests {
     use std::collections::HashMap;
     use std::io::Write;
     use std::sync::atomic::AtomicUsize;
+
+    const TEST_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
     fn probe(head: &str, lock: bool) -> ProbeResult {
         ProbeResult {
@@ -1309,7 +1356,7 @@ mod tests {
         run(&["add", "a.txt"]);
         run(&["commit", "-qm", "init"]);
 
-        let before = probe_worktree(&directory, PROBE_TIMEOUT);
+        let before = probe_worktree(&directory, TEST_PROBE_TIMEOUT);
         assert!(before.error.is_none());
         assert!(!before.lock_held);
         let status = Command::new("git")
@@ -1319,14 +1366,14 @@ mod tests {
             .output()
             .unwrap();
         assert!(status.status.success());
-        let after = probe_worktree(&directory, PROBE_TIMEOUT);
+        let after = probe_worktree(&directory, TEST_PROBE_TIMEOUT);
         assert_eq!(before.fingerprint, after.fingerprint);
 
         fs::File::create(directory.join(".git/index.lock"))
             .unwrap()
             .write_all(b"")
             .unwrap();
-        let locked = probe_worktree(&directory, PROBE_TIMEOUT);
+        let locked = probe_worktree(&directory, TEST_PROBE_TIMEOUT);
         assert!(locked.lock_held);
         assert!(locked.fingerprint.contains("lock:index.lock"));
     }
@@ -1477,7 +1524,7 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("barrier.lock");
+        let path = directory.join(format!("{}.lock", workspace_digest("/tmp/ws")));
         let runtime = Arc::new(WorkspaceRuntime::new(
             "/tmp/ws",
             Arc::new(ScriptedProbe::new(vec![
@@ -1611,6 +1658,8 @@ mod extra_tests {
     use std::io::Write;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    const TEST_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
     fn unique_dir(label: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "engram-287-extra-{label}-{}-{}",
@@ -1679,9 +1728,41 @@ mod extra_tests {
 
     #[test]
     fn probe_of_a_missing_worktree_fails_closed() {
-        let result = probe_worktree(Path::new("/nonexistent/engram-287-worktree"), PROBE_TIMEOUT);
+        let result = probe_worktree(
+            Path::new("/nonexistent/engram-287-worktree"),
+            TEST_PROBE_TIMEOUT,
+        );
         assert!(result.error.is_some());
         assert!(result.fingerprint.is_empty());
+    }
+
+    #[test]
+    fn probe_accepts_a_detached_head_but_still_checks_index_locks() {
+        let directory = unique_dir("detached");
+        let git = |args: &[&str]| {
+            assert!(Command::new("git")
+                .arg("-C")
+                .arg(&directory)
+                .args(args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success());
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "test"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "init"]);
+        git(&["checkout", "-q", "--detach"]);
+        let result = probe_worktree(&directory, TEST_PROBE_TIMEOUT);
+        assert!(result.error.is_none());
+        assert!(result.fingerprint.ends_with("ref:"));
+        fs::File::create(directory.join(".git/index.lock"))
+            .unwrap()
+            .write_all(b"")
+            .unwrap();
+        assert!(probe_worktree(&directory, TEST_PROBE_TIMEOUT).lock_held);
     }
 
     #[test]
@@ -1707,7 +1788,7 @@ mod extra_tests {
             .unwrap()
             .write_all(b"")
             .unwrap();
-        let result = probe_worktree(&directory, PROBE_TIMEOUT);
+        let result = probe_worktree(&directory, TEST_PROBE_TIMEOUT);
         assert!(result.lock_held);
         assert!(result.fingerprint.contains("lock:HEAD.lock"));
         fs::remove_file(&head_lock).unwrap();
@@ -1724,7 +1805,7 @@ mod extra_tests {
         let ref_lock = directory.join(".git").join(format!("{reference}.lock"));
         fs::create_dir_all(ref_lock.parent().unwrap()).unwrap();
         fs::File::create(&ref_lock).unwrap().write_all(b"").unwrap();
-        let result = probe_worktree(&directory, PROBE_TIMEOUT);
+        let result = probe_worktree(&directory, TEST_PROBE_TIMEOUT);
         assert!(result.lock_held);
         assert!(result
             .fingerprint
@@ -1772,7 +1853,37 @@ mod extra_tests {
     #[test]
     fn drain_spool_without_configuration_is_a_noop() {
         let runtime = runtime(Arc::new(ScriptedProbe::new(vec![])), "/tmp/ws-no-spool");
-        assert_eq!(runtime.drain_spool(), 0);
+        assert_eq!(runtime.drain_spool(), Ok(0));
+    }
+
+    #[test]
+    fn a_pending_event_that_cannot_persist_blocks_the_drain() {
+        let directory = unique_dir("drain-failure");
+        let runtime = WorkspaceRuntime::new(
+            "/tmp/ws-drain-failure",
+            Arc::new(ScriptedProbe::new(vec![])),
+            WorkspaceRuntimeConfig {
+                spool_dir: Some(directory.clone()),
+                ..Default::default()
+            },
+        );
+        let state_path = runtime.state_path.clone().unwrap();
+        fs::create_dir_all(&state_path).unwrap();
+        let event = directory.join("event.json");
+        fs::write(
+            &event,
+            json!({
+                "workspace": "/tmp/ws-drain-failure",
+                "mutation_id": "m1",
+                "transaction_id": "t1",
+                "phase": "begin"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let error = runtime.drain_spool().unwrap_err();
+        assert!(error.contains("could not be applied"));
+        assert!(event.exists(), "a failed event stays replayable");
     }
 
     #[test]
@@ -1799,7 +1910,7 @@ mod extra_tests {
 
     #[test]
     fn probe_worktree_handles_a_relative_git_directory() {
-        let result = probe_worktree(Path::new("."), PROBE_TIMEOUT);
+        let result = probe_worktree(Path::new("."), TEST_PROBE_TIMEOUT);
         assert!(result.error.is_none());
         assert!(result.fingerprint.contains("ref:"));
     }
@@ -1915,11 +2026,11 @@ mod extra_tests {
     fn scripted_probe_fallback_is_returned_after_the_script() {
         let probe = ScriptedProbe::new(vec![probe("a", false)]).with_fallback(probe("b", false));
         assert_eq!(
-            probe.probe(Path::new("/tmp/ws"), PROBE_TIMEOUT).head,
+            probe.probe(Path::new("/tmp/ws"), TEST_PROBE_TIMEOUT).head,
             Some("a".into())
         );
         assert_eq!(
-            probe.probe(Path::new("/tmp/ws"), PROBE_TIMEOUT).head,
+            probe.probe(Path::new("/tmp/ws"), TEST_PROBE_TIMEOUT).head,
             Some("b".into())
         );
         assert!(probe.called());

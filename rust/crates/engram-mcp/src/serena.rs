@@ -1350,10 +1350,12 @@ impl SerenaWorkspaceAdapter {
             // call on the same recycle.
             // Keep a settle-probe margin on top of the spawn budget too, so a
             // spawn that uses its full deadline still reaches the settle CAS.
-            activation_deadline_s: spec
-                .freshness
-                .activation_deadline_s
-                .max(spec.ready_timeout_s + TERMINATE_GRACE.as_secs_f64() + 5.0),
+            activation_deadline_s: spec.freshness.activation_deadline_s.max(
+                spec.ready_timeout_s
+                    + TERMINATE_GRACE.as_secs_f64()
+                    + spec.freshness.settle_s
+                    + 5.0,
+            ),
             queue_timeout_s: spec.freshness.queue_timeout_s,
             barrier_timeout_s: spec.freshness.barrier_timeout_s,
             barrier_dir: spec.freshness.barrier_dir.as_deref().map(expand_home),
@@ -1432,9 +1434,12 @@ impl SerenaWorkspaceAdapter {
             None => {
                 if previous.is_some() {
                     // The supervised process exited since the last admission.
+                    // Keep the last generation so a concurrent admission that
+                    // pins a replacement still observes the change and aborts.
                     runtime.runtime_lost();
+                } else {
+                    generations.remove(workspace);
                 }
-                generations.remove(workspace);
             }
         }
         Ok(())
@@ -1496,10 +1501,18 @@ impl SerenaWorkspaceAdapter {
             .await
             .map_err(|error| error.message())?;
         if self.freshness.settle_s > 0.0 {
-            tokio::time::sleep(Duration::from_secs_f64(self.freshness.settle_s)).await;
+            let settle = Duration::try_from_secs_f64(self.freshness.settle_s)
+                .map_err(|_| "settle_s is not a representable duration".to_string())?;
+            tokio::time::sleep(settle).await;
         }
         self.remember_generation(workspace).await;
         Ok(())
+    }
+
+    fn readiness_result_present(result: &Value) -> bool {
+        let text = result_message(result);
+        let text = text.trim();
+        !text.is_empty() && !matches!(text, "[]" | "{}" | "null")
     }
 
     async fn readiness_call(&self, url: &Url, workspace: &str) -> Result<(), UpstreamFailure> {
@@ -1514,12 +1527,19 @@ impl SerenaWorkspaceAdapter {
             return Ok(());
         };
         match self
-            .call_once(url, workspace, name, arguments, self.activation_required)
+            .call_once_with_timeout(
+                url,
+                workspace,
+                name,
+                arguments,
+                self.activation_required,
+                self.readiness_timeout,
+            )
             .await?
         {
             UpstreamResponse::Ok(result)
                 if result.get("isError").and_then(Value::as_bool) != Some(true)
-                    && !result_message(&result).trim().is_empty() =>
+                    && Self::readiness_result_present(&result) =>
             {
                 Ok(())
             }
@@ -1592,6 +1612,7 @@ impl SerenaWorkspaceAdapter {
         payload: &Value,
         session: Option<&UpstreamSession>,
         dispatched_on_failure: bool,
+        timeout: Duration,
     ) -> Result<(reqwest::StatusCode, reqwest::header::HeaderMap, Vec<u8>), UpstreamFailure> {
         let failure = |message: String| {
             if dispatched_on_failure {
@@ -1604,7 +1625,7 @@ impl SerenaWorkspaceAdapter {
             .client
             .post(url.clone())
             .headers(self.headers(session))
-            .timeout(self.timeout)
+            .timeout(timeout)
             .json(payload)
             .send()
             .await
@@ -1624,7 +1645,7 @@ impl SerenaWorkspaceAdapter {
         Ok((status, headers, body))
     }
 
-    async fn open(&self, url: &Url) -> Result<UpstreamSession, UpstreamFailure> {
+    async fn open(&self, url: &Url, timeout: Duration) -> Result<UpstreamSession, UpstreamFailure> {
         let response = self
             .post(
                 url,
@@ -1640,6 +1661,7 @@ impl SerenaWorkspaceAdapter {
                 }),
                 None,
                 false,
+                timeout,
             )
             .await?;
         if !response.0.is_success() {
@@ -1664,7 +1686,9 @@ impl SerenaWorkspaceAdapter {
             session.protocol_version = version.to_string();
         }
         let notification = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-        let (status, _, _) = self.post(url, &notification, Some(&session), false).await?;
+        let (status, _, _) = self
+            .post(url, &notification, Some(&session), false, timeout)
+            .await?;
         if !status.is_success() {
             return Err(UpstreamFailure::before_dispatch(format!(
                 "Serena initialized notification failed with HTTP {}",
@@ -1674,14 +1698,20 @@ impl SerenaWorkspaceAdapter {
         Ok(session)
     }
 
-    async fn serena_session_id(&self, url: &Url, session: &UpstreamSession) -> Option<String> {
+    async fn serena_session_id(
+        &self,
+        url: &Url,
+        session: &UpstreamSession,
+        timeout: Duration,
+    ) -> Option<String> {
         let call = json!({
             "jsonrpc": "2.0",
             "id": next_request_id(),
             "method": "tools/call",
             "params": {"name": "initial_instructions", "arguments": {}}
         });
-        let Ok((status, _, body)) = self.post(url, &call, Some(session), false).await else {
+        let Ok((status, _, body)) = self.post(url, &call, Some(session), false, timeout).await
+        else {
             return None;
         };
         if !status.is_success() {
@@ -1697,6 +1727,7 @@ impl SerenaWorkspaceAdapter {
         session: &UpstreamSession,
         workspace: &str,
         serena_session_id: Option<String>,
+        timeout: Duration,
     ) -> Result<(), UpstreamFailure> {
         let mut arguments = json!({"project": workspace});
         if let Some(serena_session_id) = serena_session_id {
@@ -1709,7 +1740,7 @@ impl SerenaWorkspaceAdapter {
             "method": "tools/call",
             "params": {"name": "activate_project", "arguments": arguments}
         });
-        let (status, _, body) = self.post(url, &call, Some(session), false).await?;
+        let (status, _, body) = self.post(url, &call, Some(session), false, timeout).await?;
         if !status.is_success() {
             return Err(UpstreamFailure::before_dispatch(format!(
                 "activate_project failed with HTTP {}",
@@ -1752,11 +1783,24 @@ impl SerenaWorkspaceAdapter {
         arguments: Value,
         activate: bool,
     ) -> Result<UpstreamResponse, UpstreamFailure> {
-        let session = self.open(url).await?;
+        self.call_once_with_timeout(url, workspace, name, arguments, activate, self.timeout)
+            .await
+    }
+
+    async fn call_once_with_timeout(
+        &self,
+        url: &Url,
+        workspace: &str,
+        name: &str,
+        arguments: Value,
+        activate: bool,
+        timeout: Duration,
+    ) -> Result<UpstreamResponse, UpstreamFailure> {
+        let session = self.open(url, timeout).await?;
         let outcome = async {
             if activate {
-                let serena_session_id = self.serena_session_id(url, &session).await;
-                self.activate(url, &session, workspace, serena_session_id)
+                let serena_session_id = self.serena_session_id(url, &session, timeout).await;
+                self.activate(url, &session, workspace, serena_session_id, timeout)
                     .await?;
             }
             let call_id = next_request_id();
@@ -1766,7 +1810,7 @@ impl SerenaWorkspaceAdapter {
                 "method": "tools/call",
                 "params": {"name": name, "arguments": arguments}
             });
-            let (status, _, body) = self.post(url, &call, Some(&session), true).await?;
+            let (status, _, body) = self.post(url, &call, Some(&session), true, timeout).await?;
             if !status.is_success() {
                 if is_session_loss(status.as_u16(), &body) {
                     return Ok(UpstreamResponse::SessionLost(format!(
@@ -1829,7 +1873,25 @@ impl SerenaWorkspaceAdapter {
         let runtime = self.runtime_for(workspace);
         self.reconcile_generation(&runtime, workspace).await?;
         let drain_runtime = Arc::clone(&runtime);
-        let _ = tokio::task::spawn_blocking(move || drain_runtime.drain_spool()).await;
+        match tokio::task::spawn_blocking(move || drain_runtime.drain_spool()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(message)) => {
+                return Err(BackendError::transient(message).typed(
+                    TypedError::flushing()
+                        .in_workspace(workspace.to_string())
+                        .with_epoch(runtime.epoch()),
+                ));
+            }
+            Err(_) => {
+                return Err(
+                    BackendError::transient("Serena invalidation spool drain task failed").typed(
+                        TypedError::flushing()
+                            .in_workspace(workspace.to_string())
+                            .with_epoch(runtime.epoch()),
+                    ),
+                );
+            }
+        }
 
         let mut admission = runtime.admit().await.map_err(busy_to_backend)?;
         if runtime.needs_refresh(&admission) {
@@ -1878,6 +1940,28 @@ impl SerenaWorkspaceAdapter {
             runtime
                 .check_reconciled(&admission)
                 .map_err(busy_to_backend)?;
+        }
+
+        // Pin the proven process for the whole dispatch. Without this lease a
+        // process exit between readiness and forward could let the write land
+        // on a replacement that was never readiness-proven.
+        let (_pinned_url, pinned_lease) =
+            self.supervisor.lease(workspace).await.map_err(|error| {
+                BackendError::transient(format!(
+                    "could not pin Serena for {workspace}: {}",
+                    error.message()
+                ))
+                .typed(
+                    TypedError::flushing()
+                        .in_workspace(workspace.to_string())
+                        .with_epoch(runtime.epoch()),
+                )
+            })?;
+        if self.observe_generation(&runtime, workspace, pinned_lease.generation()) {
+            return Err(busy_to_backend(WorkspaceBusy::flushing(
+                workspace,
+                Some(runtime.epoch()),
+            )));
         }
 
         // A write holds the shared git barrier across dispatch. Git hooks hold
@@ -2007,7 +2091,7 @@ impl SerenaWorkspaceAdapter {
     }
 
     async fn fetch_tools(&self, url: &Url) -> Result<Vec<Value>, BackendError> {
-        let session = self.open(url).await.map_err(|failure| {
+        let session = self.open(url, self.timeout).await.map_err(|failure| {
             BackendError::transient(format!(
                 "Serena tools/list session failed: {}",
                 failure.message
@@ -2034,7 +2118,9 @@ impl SerenaWorkspaceAdapter {
                 "method": "tools/list",
                 "params": params
             });
-            let response = self.post(url, &request, Some(&session), false).await;
+            let response = self
+                .post(url, &request, Some(&session), false, self.timeout)
+                .await;
             let (status, _, body) = match response {
                 Ok(response) => response,
                 Err(failure) => {
@@ -2864,15 +2950,19 @@ mod tests {
 
     #[tokio::test]
     async fn reconcile_generation_fences_a_changed_supervisor_generation() {
-        let (adapter, _) = scripted_adapter(Vec::new()).await;
+        let settings = spec(&["serena", "--port", "{port}"]);
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let supervisor = Arc::new(supervised(&settings, launcher, probe, FakeClock::new()));
+        let adapter = SerenaWorkspaceAdapter::with_supervisor(&settings, supervisor, 5.0).unwrap();
         let runtime = adapter.runtime_for("/workspace/alpha");
         adapter
             .generations
             .lock()
             .unwrap()
             .insert("/workspace/alpha".into(), 0);
-        let (url, lease) = adapter.supervisor.lease("/workspace/alpha").await.unwrap();
-        debug_assert!(url.port().is_some());
+        let (_url, lease) = adapter.supervisor.lease("/workspace/alpha").await.unwrap();
         drop(lease);
         adapter
             .reconcile_generation(&runtime, "/workspace/alpha")
@@ -2897,8 +2987,12 @@ mod tests {
 
     #[test]
     fn adapter_exposes_its_supervisor_and_authorizer() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let (adapter, _) = runtime.block_on(scripted_adapter(Vec::new()));
+        let settings = spec(&["serena", "--port", "{port}"]);
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let supervisor = Arc::new(supervised(&settings, launcher, probe, FakeClock::new()));
+        let adapter = SerenaWorkspaceAdapter::with_supervisor(&settings, supervisor, 5.0).unwrap();
         assert!(Arc::ptr_eq(&adapter.authorizer(), &adapter.authorizer()));
         assert!(Arc::ptr_eq(&adapter.supervisor(), &adapter.supervisor()));
     }
@@ -3006,12 +3100,13 @@ mod tests {
         let mut settings = spec(&["serena", "--port", "{port}"]);
         settings.ready_timeout_s = 30.0;
         settings.freshness.activation_deadline_s = 20.0;
+        settings.freshness.settle_s = 45.0;
         settings.freshness.spool_dir = Some("/tmp/engram-spool".into());
         settings.freshness.readiness_symbol = Some("Ready".into());
         let adapter = SerenaWorkspaceAdapter::from_spec(&settings, 5.0).unwrap();
         assert!(
-            adapter.freshness.activation_deadline_s >= 35.0,
-            "a 20 s activation deadline would cancel a cold 30 s spawn"
+            adapter.freshness.activation_deadline_s >= 85.0,
+            "the activation budget must include spawn, termination, settle, and a probe margin"
         );
     }
 

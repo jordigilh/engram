@@ -999,6 +999,7 @@ struct SharedSerena {
     runtimes:
         Arc<std::sync::Mutex<HashMap<String, Arc<crate::serena_freshness::WorkspaceRuntime>>>>,
     generations: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+    prewarmed: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 struct SharedStdio {
@@ -1082,6 +1083,7 @@ pub fn build_project_adapters_with_cache(
                     Arc::clone(&existing.supervisor),
                     Arc::clone(&existing.runtimes),
                     Arc::clone(&existing.generations),
+                    Arc::clone(&existing.prewarmed),
                 )
             } else {
                 let created = Arc::new(crate::serena::SerenaSupervisor::with_default_runtime(
@@ -1089,15 +1091,17 @@ pub fn build_project_adapters_with_cache(
                 )?);
                 let runtimes = Arc::new(std::sync::Mutex::new(HashMap::new()));
                 let generations = Arc::new(std::sync::Mutex::new(HashMap::new()));
+                let prewarmed = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
                 cache.serena_routers.insert(
                     fingerprint.clone(),
                     SharedSerena {
                         supervisor: Arc::clone(&created),
                         runtimes: Arc::clone(&runtimes),
                         generations: Arc::clone(&generations),
+                        prewarmed: Arc::clone(&prewarmed),
                     },
                 );
-                (created, runtimes, generations)
+                (created, runtimes, generations, prewarmed)
             };
             let adapter: Arc<dyn BackendAdapter> = Arc::new(
                 crate::serena::SerenaWorkspaceAdapter::with_supervisor_and_state(
@@ -1106,6 +1110,7 @@ pub fn build_project_adapters_with_cache(
                     backend.timeout_seconds,
                     shared.1,
                     shared.2,
+                    shared.3,
                 )?,
             );
             adapters.push((key.clone(), adapter));

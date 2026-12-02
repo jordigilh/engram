@@ -135,9 +135,10 @@ impl AuditLog {
         if let Some(parent) = path.parent() {
             if let Err(error) = std::fs::create_dir_all(parent) {
                 eprintln!(
-                    "engram-mcp: failed to create Serena audit dir {}: {error}; {line}",
+                    "engram-mcp: failed to create Serena audit dir {}: {error}",
                     parent.display()
                 );
+                let _ = std::io::stderr().write_all(&record);
                 return;
             }
         }
@@ -158,9 +159,10 @@ impl AuditLog {
         });
         if let Err(error) = write {
             eprintln!(
-                "engram-mcp: failed to write Serena audit event to {}: {error}; {line}",
+                "engram-mcp: failed to write Serena audit event to {}: {error}",
                 path.display()
             );
+            let _ = std::io::stderr().write_all(&record);
         }
     }
 }

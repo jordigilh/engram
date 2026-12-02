@@ -2609,8 +2609,9 @@ mod tests {
     async fn authorizer_accepts_exact_roots_and_rejects_unrelated_paths() {
         let root = temp_dir("root");
         let other = temp_dir("other");
-        let authorizer =
-            SerenaWorkspaceAuthorizer::new(&[root.to_string_lossy().into_owned()]).unwrap();
+        let authorizer = SerenaWorkspaceAuthorizer::new(&[root.to_string_lossy().into_owned()])
+            .unwrap()
+            .with_timeout(Duration::from_secs(10));
 
         let authorized = authorizer.authorize(&root.to_string_lossy()).await.unwrap();
         assert_eq!(
@@ -2633,8 +2634,9 @@ mod tests {
     #[tokio::test]
     async fn authorizer_rejects_blank_and_relative_paths_with_the_python_message() {
         let root = temp_dir("blank");
-        let authorizer =
-            SerenaWorkspaceAuthorizer::new(&[root.to_string_lossy().into_owned()]).unwrap();
+        let authorizer = SerenaWorkspaceAuthorizer::new(&[root.to_string_lossy().into_owned()])
+            .unwrap()
+            .with_timeout(Duration::from_secs(10));
         for raw in ["", "   ", "relative/path"] {
             let error = authorizer.authorize(raw).await.unwrap_err();
             assert_eq!(
@@ -2672,8 +2674,9 @@ mod tests {
             ],
         );
 
-        let authorizer =
-            SerenaWorkspaceAuthorizer::new(&[root.to_string_lossy().into_owned()]).unwrap();
+        let authorizer = SerenaWorkspaceAuthorizer::new(&[root.to_string_lossy().into_owned()])
+            .unwrap()
+            .with_timeout(Duration::from_secs(10));
         assert_eq!(
             authorizer
                 .authorize(linked.to_str().unwrap())

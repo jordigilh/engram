@@ -631,6 +631,7 @@ dependencies = [
  "clap",
  "futures",
  "getrandom 0.2.17",
+ "libc",
  "reqwest",
  "rmcp",
  "serde",

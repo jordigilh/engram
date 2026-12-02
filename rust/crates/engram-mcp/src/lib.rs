@@ -12,6 +12,7 @@ pub mod freshness;
 pub mod metrics;
 pub mod protocol;
 pub mod registry;
+pub mod serena;
 pub mod server;
 pub mod session;
 pub mod shaping;
@@ -27,7 +28,11 @@ pub use error::{ErrorKind, TypedError};
 pub use freshness::{FreshnessEnvelope, FRESHNESS_SCHEMA_VERSION};
 pub use metrics::{estimate_tokens, extract_result_text, MetricsLog};
 pub use protocol::{initialize_result, tools_list_result};
-pub use registry::{BackendKind, BackendSpec, ProjectSpec, Registry};
+pub use registry::{BackendKind, BackendSpec, ProjectSpec, Registry, SerenaSupervisorSpec};
+pub use serena::{
+    SerenaSupervisor, SerenaWorkspaceAdapter, SerenaWorkspaceAuthorizer, WorkspaceAuthError,
+    WorkspaceAuthorizer,
+};
 pub use server::{
     router, router_with_options, router_with_policy, BackendSet, OriginPolicy, Project,
     SessionPolicy,

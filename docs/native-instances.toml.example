@@ -38,13 +38,35 @@ timeout_seconds = 300
 # shared_key = "my-project-code"
 
 [instances."my-project".backends.serena]
-kind = "stdio"
+kind = "http"
+# Rust-owned per-workspace supervisor (issue #286). engram-mcp spawns one
+# Serena process per authorized workspace and routes the 17 tools without the
+# Python multiplex. `{port}` is required; `{workspace}` is substituted in every
+# argument. Allowed roots authorize exact checkouts and their registered linked
+# Git worktrees. The roots gate every ?workspace request on this route, so
+# include each checkout the route serves (not only the Serena project).
+workspace_routing = true
 command = "/path/to/serena"
-args = ["start-mcp-server", "--project", "/path/to/my-project"]
-# This Serena process is pinned to one checkout. Use an HTTP
-# serena-multiplex endpoint instead when the OpenCode plugin sends workspace
-# context for linked worktrees.
-workspace_routing = false
+args = ["start-mcp-server", "--transport", "streamable-http", "--port", "{port}", "--project", "{workspace}"]
+allowed_roots = ["/path/to/my-project", "/path/to/another-checkout"]
+port_base = 19000            # first port considered (Python default 19000)
+idle_ttl_s = 1800            # idle eviction (seconds)
+max_processes = 3            # LRU cap; omit your own value to use 3
+# Optional tuning: port_span = 200, ready_timeout_s = 30,
+# liveness_timeout_s = 15, liveness_cache_s = 30, env = { SERENA_HOME = "..." }
+
+# Rollback path: relay to the Python multiplex on :8893 instead of spawning.
+# Remove `command`, `args`, and `allowed_roots`, then set `url`:
+# url = "http://127.0.0.1:8893/mcp/my-project"
+
+# Fixed-checkout alternative: a pinned stdio Serena process (no workspace
+# routing). Uncomment and remove the HTTP table above.
+#
+# [instances."my-project".backends.serena]
+# kind = "stdio"
+# command = "/path/to/serena"
+# args = ["start-mcp-server", "--project", "/path/to/my-project"]
+# workspace_routing = false
 
 # A shadow backend is optional. Its source_roots are deployment-local because
 # they authorize which local workspaces may be used for comparisons. A

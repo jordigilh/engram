@@ -79,6 +79,18 @@ pub trait BackendAdapter: Send + Sync {
     fn supports_workspace(&self) -> bool {
         false
     }
+
+    /// Exposes the workspace allowlist check when this adapter owns
+    /// per-workspace routing. The HTTP boundary asks it before binding a
+    /// downstream session so denials and auth timeouts keep the Python shape.
+    fn workspace_authorizer(&self) -> Option<Arc<dyn crate::serena::WorkspaceAuthorizer>> {
+        None
+    }
+
+    /// Evict this adapter's idle upstreams. Most adapters have none.
+    async fn evict_idle(&self) -> usize {
+        0
+    }
 }
 
 pub const MAX_FORWARD_TIMEOUT_S: f64 = 600.0;
@@ -900,6 +912,11 @@ pub fn manual_mental_model_tool() -> Value {
 #[derive(Default)]
 pub struct AdapterCache {
     shared_stdio: HashMap<String, SharedStdio>,
+    serena_routers: HashMap<String, SharedSerena>,
+}
+
+struct SharedSerena {
+    adapter: Arc<dyn BackendAdapter>,
 }
 
 struct SharedStdio {
@@ -960,6 +977,30 @@ pub fn build_project_adapters_with_cache(
                     },
                 );
             }
+            adapters.push((key.clone(), adapter));
+            continue;
+        }
+        if let Some(supervisor) = &backend.supervisor {
+            // The supervisor is process-wide state: two project routes that
+            // describe the same Serena deployment must share one instance or
+            // they would spawn duplicate processes for the same workspace.
+            let fingerprint = format!("{supervisor:?}\u{0}{}", backend.timeout_seconds);
+            let adapter = if let Some(existing) = cache.serena_routers.get(&fingerprint) {
+                Arc::clone(&existing.adapter)
+            } else {
+                let adapter: Arc<dyn BackendAdapter> =
+                    Arc::new(crate::serena::SerenaWorkspaceAdapter::from_spec(
+                        supervisor,
+                        backend.timeout_seconds,
+                    )?);
+                cache.serena_routers.insert(
+                    fingerprint.clone(),
+                    SharedSerena {
+                        adapter: Arc::clone(&adapter),
+                    },
+                );
+                adapter
+            };
             adapters.push((key.clone(), adapter));
             continue;
         }
@@ -1236,6 +1277,7 @@ mod tests {
                         args: vec![],
                         env: BTreeMap::new(),
                         shared_key: None,
+                        supervisor: None,
                     },
                 ),
                 (
@@ -1254,6 +1296,7 @@ mod tests {
                         args: vec![],
                         env: BTreeMap::new(),
                         shared_key: None,
+                        supervisor: None,
                     },
                 ),
             ],
@@ -1295,6 +1338,7 @@ mod tests {
                     args: vec![],
                     env: BTreeMap::new(),
                     shared_key: None,
+                    supervisor: None,
                 },
             )],
         };
@@ -1323,6 +1367,7 @@ mod tests {
                     args: vec!["--stdio".into()],
                     env: BTreeMap::new(),
                     shared_key: shared_key.map(str::to_string),
+                    supervisor: None,
                 },
             )],
         }
@@ -1396,5 +1441,65 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.contains("already bound"), "{error}");
+    }
+    fn serena_spec_fixture(command: &str) -> ProjectSpec {
+        ProjectSpec {
+            backends: vec![(
+                "serena".into(),
+                crate::registry::BackendSpec {
+                    kind: BackendKind::Http,
+                    url: None,
+                    headers: BTreeMap::new(),
+                    timeout_seconds: 60.0,
+                    workspace_routing: true,
+                    allow_insecure_http: false,
+                    scope_tags: vec![],
+                    allow_unscoped: false,
+                    mental_model_ids: vec![],
+                    command: None,
+                    args: vec![],
+                    env: BTreeMap::new(),
+                    shared_key: None,
+                    supervisor: Some(crate::registry::SerenaSupervisorSpec {
+                        command: vec![command.into(), "--port".into(), "{port}".into()],
+                        env: BTreeMap::new(),
+                        allowed_roots: vec!["/checkout".into()],
+                        port_base: 19_000,
+                        port_span: 200,
+                        idle_ttl_s: 1_800.0,
+                        max_processes: Some(3),
+                        ready_timeout_s: 30.0,
+                        liveness_timeout_s: 15.0,
+                        liveness_cache_s: 30.0,
+                    }),
+                },
+            )],
+        }
+    }
+
+    #[test]
+    fn serena_supervisors_are_shared_across_projects_with_the_same_config() {
+        let mut cache = AdapterCache::default();
+        let alpha = build_project_adapters_with_cache(
+            "alpha",
+            &serena_spec_fixture("/opt/serena"),
+            &mut cache,
+        )
+        .unwrap();
+        let beta = build_project_adapters_with_cache(
+            "beta",
+            &serena_spec_fixture("/opt/serena"),
+            &mut cache,
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&alpha[0].1, &beta[0].1));
+
+        let gamma = build_project_adapters_with_cache(
+            "gamma",
+            &serena_spec_fixture("/opt/other-serena"),
+            &mut cache,
+        )
+        .unwrap();
+        assert!(!Arc::ptr_eq(&alpha[0].1, &gamma[0].1));
     }
 }

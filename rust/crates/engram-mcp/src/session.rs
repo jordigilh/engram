@@ -27,8 +27,19 @@ pub enum SessionError {
 #[derive(Debug)]
 pub struct Session {
     pub project: String,
+    /// Canonical workspace bound at initialize or the first workspace-scoped
+    /// call. A session may not move between workspaces.
+    pub workspace: Option<String>,
     pub cancelled: HashSet<String>,
     last_seen: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindWorkspace {
+    Bound,
+    Unchanged,
+    Conflict,
+    Unknown,
 }
 
 #[derive(Debug)]
@@ -64,6 +75,14 @@ impl SessionStore {
     /// idle session is evicted, so one project's reconnect churn cannot deny
     /// `initialize` to another project.
     pub fn create(&mut self, project: &str) -> Result<String, SessionError> {
+        self.create_for_workspace(project, None)
+    }
+
+    pub fn create_for_workspace(
+        &mut self,
+        project: &str,
+        workspace: Option<&str>,
+    ) -> Result<String, SessionError> {
         self.sweep();
         self.make_room(project);
         let id = random_session_id()?;
@@ -71,11 +90,47 @@ impl SessionStore {
             id.clone(),
             Session {
                 project: project.to_string(),
+                workspace: workspace.map(str::to_string),
                 cancelled: HashSet::new(),
                 last_seen: Instant::now(),
             },
         );
         Ok(id)
+    }
+
+    /// Bind a session to a canonical workspace. The first binding wins; a
+    /// later request for a different workspace is a conflict (HTTP 409).
+    pub fn bind_workspace(
+        &mut self,
+        session_id: &str,
+        project: &str,
+        workspace: &str,
+    ) -> BindWorkspace {
+        let Some(session) = self.sessions.get_mut(session_id) else {
+            return BindWorkspace::Unknown;
+        };
+        if session.project != project {
+            return BindWorkspace::Unknown;
+        }
+        match &session.workspace {
+            Some(bound) if bound == workspace => {
+                session.last_seen = Instant::now();
+                BindWorkspace::Unchanged
+            }
+            Some(_) => BindWorkspace::Conflict,
+            None => {
+                session.workspace = Some(workspace.to_string());
+                session.last_seen = Instant::now();
+                BindWorkspace::Bound
+            }
+        }
+    }
+
+    pub fn workspace(&self, session_id: &str, project: &str) -> Option<String> {
+        self.sessions
+            .get(session_id)
+            .filter(|session| session.project == project)
+            .and_then(|session| session.workspace.clone())
     }
 
     fn make_room(&mut self, project: &str) {

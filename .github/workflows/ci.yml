@@ -261,6 +261,41 @@ jobs:
       - name: Per-module coverage gate (E2)
         run: python3 scripts/check_module_coverage.py target/coverage.json
 
+      - name: Serena workspace-routing coverage gate (#286)
+        run: |
+          cargo llvm-cov -p engram-mcp --all-targets --json --output-path target/engram-mcp-coverage.json
+          python3 - <<'PY'
+          import json
+          import sys
+
+          with open("target/engram-mcp-coverage.json") as handle:
+              report = json.load(handle)
+          files = {
+              item["filename"]: item["summary"]["lines"]
+              for item in report["data"][0]["files"]
+          }
+          targets = [
+              "engram-mcp/src/serena.rs",
+              "engram-mcp/src/server.rs",
+              "engram-mcp/src/session.rs",
+              "engram-mcp/src/registry.rs",
+          ]
+          failed = False
+          for suffix in targets:
+              summary = next(
+                  (value for name, value in files.items() if name.endswith(suffix)),
+                  None,
+              )
+              if summary is None:
+                  sys.exit(f"{suffix} was not measured")
+              percent = summary["percent"]
+              print(f"{suffix} line coverage: {percent:.1f}%")
+              if percent < 90.0:
+                  failed = True
+          if failed:
+              sys.exit("Serena routing slice coverage is below 90%")
+          PY
+
   integration-tests:
     runs-on: ubuntu-latest
     services:

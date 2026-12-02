@@ -478,9 +478,14 @@ The client-facing gateway is the native `engram-mcp` service on
 image) from the pre-cutover topology. It is not the default for native installs, and pointing a
 client at it is only correct while that container is running. Because a failed
 MCP connection removes the namespace rather than reporting an error, a stopped
-front door looks like "Engram is broken" with no tool to ask. Before changing
-either port in a client config, confirm a listener exists
-(`lsof -nP -iTCP:8898 -sTCP:LISTEN`).
+front door looks like "Engram is broken" with no tool to ask. Before changing a
+port in a client config, confirm a listener exists on the port that config
+actually uses:
+
+```sh
+lsof -nP -iTCP:8898 -sTCP:LISTEN   # native gateway
+lsof -nP -iTCP:8896 -sTCP:LISTEN   # container front door, when in use
+```
 
 The loopback/no-OAuth configuration is a single-user host boundary, not an
 authorization mechanism for a shared workstation or remotely reachable

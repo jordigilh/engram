@@ -80,7 +80,10 @@ Implemented:
   `[instances.*.backends.serena]`: `invalidation_spool_dir`, `barrier_dir`
   (defaults to `<spool>/.barrier`), `settle_s`, `activation_deadline_s`,
   `queue_timeout_s`, `barrier_timeout_s`, `readiness_symbol`, and
-  `readiness_file`. A planned supervisor recycle maps to a runtime-generation
+  `readiness_file`. Freshness admission/probing is enabled only when
+  `invalidation_spool_dir` is configured (matching the Python multiplex), and
+  enabling it requires `readiness_symbol` or `readiness_file`; startup fails
+  closed otherwise. A planned supervisor recycle maps to a runtime-generation
   bump so a lost upstream is never served as ready.
 - Typed `-32002` envelopes: upstream `workspace_unbound` (409) and
   `workspace_flushing` (503 + `Retry-After`) are relayed unchanged;

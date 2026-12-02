@@ -316,9 +316,11 @@ Landed:
   generation fencing, and durable spool-event drain/tombstones. The adapter
   drains the spool at startup for authorized roots and on every admission,
   recycles a workspace through the supervisor before a readiness proof, and
-  returns the Python `-32002` payloads/status codes unchanged. Differential
-  tests run the Python state machine and the Rust state machine over the same
-  admission/settle/abort matrix.
+  returns the Python `-32002` payloads/status codes unchanged. Like Python,
+  freshness admission is enabled only when `invalidation_spool_dir` is
+  configured, and enabling it requires `readiness_symbol` or `readiness_file`.
+  Differential tests run the Python state machine and the Rust state machine
+  over the same admission/settle/abort matrix.
 - `src/engram/pipeline/serena_workspaces.py`: per-workspace epoch state, FIFO
   admission gate, worktree probe (deadline + process-group cleanup), typed
   busy exceptions, read-only allowlist, spool drain, shared/exclusive write

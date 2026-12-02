@@ -1010,7 +1010,10 @@ impl SerenaSupervisor {
         Err(SupervisorError::Starting)
     }
 
-    pub async fn recycle(&self, workspace: &str) -> bool {
+    /// Recycle a workspace process. `Ok(false)` means there was nothing to
+    /// recycle; `Err(Starting)` means a live lease still owns the endpoint and
+    /// the caller must retry rather than reuse an unproven process.
+    pub async fn recycle_checked(&self, workspace: &str) -> Result<bool, SupervisorError> {
         let key = normalize_path(Path::new(workspace))
             .to_string_lossy()
             .into_owned();
@@ -1024,7 +1027,7 @@ impl SerenaSupervisor {
                 .map(|entry| entry.in_flight)
                 .unwrap_or(0);
             if in_flight > 0 {
-                return false;
+                return Err(SupervisorError::Starting);
             }
             state.processes.remove(&key).inspect(|entry| {
                 state.reserved_ports.insert(entry.port);
@@ -1033,10 +1036,14 @@ impl SerenaSupervisor {
         match entry {
             Some(entry) => {
                 let _ = spawn_retire(Arc::clone(&self.state), entry).await;
-                true
+                Ok(true)
             }
-            None => false,
+            None => Ok(false),
         }
+    }
+
+    pub async fn recycle(&self, workspace: &str) -> bool {
+        matches!(self.recycle_checked(workspace).await, Ok(true))
     }
 
     pub async fn endpoint(&self, workspace: &str) -> Option<Url> {
@@ -1234,6 +1241,7 @@ pub struct SerenaWorkspaceAdapter {
     tools: Mutex<Option<Vec<Value>>>,
     activation_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
     freshness: WorkspaceRuntimeConfig,
+    freshness_enabled: bool,
     freshness_probe: Arc<dyn WorktreeProbe>,
     readiness_symbol: Option<String>,
     readiness_file: Option<String>,
@@ -1261,6 +1269,13 @@ impl SerenaWorkspaceAdapter {
             .timeout(Duration::from_secs_f64(timeout_seconds))
             .build()
             .map_err(|error| format!("cannot build Serena HTTP client: {error}"))?;
+        let freshness_enabled = spec.freshness.spool_dir.is_some();
+        if freshness_enabled
+            && spec.freshness.readiness_symbol.is_none()
+            && spec.freshness.readiness_file.is_none()
+        {
+            return Err("Serena invalidation requires readiness_symbol or readiness_file".into());
+        }
         let freshness = WorkspaceRuntimeConfig {
             settle_s: spec.freshness.settle_s,
             activation_deadline_s: spec.freshness.activation_deadline_s,
@@ -1279,6 +1294,7 @@ impl SerenaWorkspaceAdapter {
             tools: Mutex::new(None),
             activation_locks: StdMutex::new(HashMap::new()),
             freshness,
+            freshness_enabled,
             freshness_probe: Arc::new(GitWorktreeProbe),
             readiness_symbol: spec.freshness.readiness_symbol.clone(),
             readiness_file: spec.freshness.readiness_file.clone(),
@@ -1303,8 +1319,9 @@ impl SerenaWorkspaceAdapter {
         }))
     }
 
-    /// Test/deployment seam for the worktree probe. The default is the real
-    /// bounded git probe.
+    /// Test seam for the worktree probe. The default is the real bounded git
+    /// probe.
+    #[cfg(test)]
     pub fn with_worktree_probe(mut self, probe: Arc<dyn WorktreeProbe>) -> Self {
         self.freshness_probe = probe;
         self.runtimes
@@ -1393,7 +1410,11 @@ impl SerenaWorkspaceAdapter {
         runtime: &WorkspaceRuntime,
         workspace: &str,
     ) -> Result<(), String> {
-        let recycled = self.supervisor.recycle(workspace).await;
+        let recycled = self
+            .supervisor
+            .recycle_checked(workspace)
+            .await
+            .map_err(|error| error.message())?;
         if recycled {
             runtime.runtime_lost();
         }
@@ -1712,9 +1733,17 @@ impl SerenaWorkspaceAdapter {
             return Ok(intercept_activate_project(workspace));
         }
         let read_only = is_serena_read_only_tool(name);
+        if !self.freshness_enabled {
+            // Python only probes/epoch-fences when invalidation is configured.
+            // Unconfigured #286 deployments keep their historical behavior.
+            return self
+                .forward_scoped(None, workspace, name, arguments, read_only)
+                .await;
+        }
         let runtime = self.runtime_for(workspace);
         self.reconcile_generation(&runtime, workspace).await?;
-        runtime.drain_spool();
+        let drain_runtime = Arc::clone(&runtime);
+        let _ = tokio::task::spawn_blocking(move || drain_runtime.drain_spool()).await;
 
         let mut admission = runtime.admit().await.map_err(busy_to_backend)?;
         if runtime.needs_refresh(&admission) {
@@ -1743,7 +1772,7 @@ impl SerenaWorkspaceAdapter {
             )
         };
         let outcome = self
-            .forward_scoped(&runtime, workspace, name, arguments, read_only)
+            .forward_scoped(Some(&runtime), workspace, name, arguments, read_only)
             .await;
         drop(barrier);
 
@@ -1763,7 +1792,7 @@ impl SerenaWorkspaceAdapter {
 
     async fn forward_scoped(
         &self,
-        runtime: &WorkspaceRuntime,
+        runtime: Option<&WorkspaceRuntime>,
         workspace: &str,
         name: &str,
         arguments: Value,
@@ -1786,7 +1815,9 @@ impl SerenaWorkspaceAdapter {
                 ))
                 .typed(TypedError::flushing().in_workspace(workspace.to_string()))
             })?;
-            self.observe_generation(runtime, workspace, lease.generation());
+            if let Some(runtime) = runtime {
+                self.observe_generation(runtime, workspace, lease.generation());
+            }
             let outcome = if self.activation_required && !project_agnostic {
                 let lock = self.activation_lock(workspace);
                 let _guard = lock.lock().await;
@@ -2583,6 +2614,73 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(gone, "process {pid} survived process-group termination");
+    }
+
+    #[tokio::test]
+    async fn recycle_checked_reports_busy_when_a_lease_is_live() {
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let supervisor = Arc::new(supervised(
+            &spec(&["serena", "--port", "{port}"]),
+            launcher,
+            probe,
+            FakeClock::new(),
+        ));
+        let (_url, lease) = supervisor.lease("/workspace/alpha").await.unwrap();
+        assert!(matches!(
+            supervisor.recycle_checked("/workspace/alpha").await,
+            Err(SupervisorError::Starting)
+        ));
+        drop(lease);
+        assert_eq!(
+            supervisor.recycle_checked("/workspace/alpha").await,
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn a_respawn_observed_after_dispatch_clears_runtime_readiness() {
+        let runtime = Arc::new(crate::serena_freshness::WorkspaceRuntime::new(
+            "/workspace/alpha",
+            Arc::new(crate::serena_freshness::ScriptedProbe::new(Vec::new())),
+            crate::serena_freshness::WorkspaceRuntimeConfig::default(),
+        ));
+        let adapter = {
+            let mut settings = spec(&["serena", "--port", "{port}"]);
+            settings.allowed_roots = vec!["/workspace/alpha".into()];
+            let launcher = FakeLauncher::new();
+            let probe = Arc::new(FakeProbe::default());
+            probe.alive.store(true, Ordering::SeqCst);
+            let supervisor = Arc::new(supervised(&settings, launcher, probe, FakeClock::new()));
+            SerenaWorkspaceAdapter::with_supervisor(&settings, supervisor, 5.0)
+                .unwrap()
+                .with_worktree_probe(Arc::new(crate::serena_freshness::ScriptedProbe::new(
+                    Vec::new(),
+                )))
+        };
+        adapter
+            .generations
+            .lock()
+            .unwrap()
+            .insert("/workspace/alpha".into(), 1);
+        adapter.observe_generation(&runtime, "/workspace/alpha", 2);
+        assert_eq!(runtime.runtime_generation(), 1);
+        assert_eq!(
+            runtime.phase(),
+            crate::serena_freshness::WorkspacePhase::Flushing
+        );
+    }
+
+    #[test]
+    fn adapter_rejects_invalidation_without_a_readiness_probe() {
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.freshness.spool_dir = Some("/tmp/engram-spool".into());
+        let error = match SerenaWorkspaceAdapter::from_spec(&settings, 5.0) {
+            Ok(_) => panic!("invalidation without readiness must fail closed"),
+            Err(error) => error,
+        };
+        assert!(error.contains("requires readiness_symbol or readiness_file"));
     }
 
     #[test]

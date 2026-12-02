@@ -975,7 +975,9 @@ fn plain_temp_dir(label: &str) -> std::path::PathBuf {
 async fn a_commit_in_one_worktree_refreshes_only_that_workspace() {
     let alpha = temp_dir("fresh-alpha");
     let beta = temp_dir("fresh-beta");
-    let spec = specification(&[alpha.clone(), beta.clone()], next_test_port());
+    let mut spec = specification(&[alpha.clone(), beta.clone()], next_test_port());
+    spec.freshness.spool_dir = Some(plain_temp_dir("fresh-spool").to_string_lossy().into_owned());
+    spec.freshness.readiness_symbol = Some("Ready".into());
     let launcher = MockLauncher::new(&[], &[], &[]);
     let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
     let session_alpha = initialize(&app, "family", &alpha).await;
@@ -1056,8 +1058,14 @@ async fn a_write_during_a_git_hook_barrier_returns_typed_flushing() {
     let alpha = temp_dir("barrier-alpha");
     let barrier_dir = plain_temp_dir("barrier");
     let mut spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    spec.freshness.spool_dir = Some(
+        plain_temp_dir("barrier-spool")
+            .to_string_lossy()
+            .into_owned(),
+    );
     spec.freshness.barrier_dir = Some(barrier_dir.to_string_lossy().into_owned());
     spec.freshness.barrier_timeout_s = 0.1;
+    spec.freshness.readiness_symbol = Some("Ready".into());
     let launcher = MockLauncher::new(&[], &[], &[]);
     let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
     let session = initialize(&app, "family", &alpha).await;
@@ -1134,6 +1142,7 @@ async fn a_lost_hook_spool_event_is_reconciled_on_the_next_admission() {
     let spool = plain_temp_dir("spool");
     let mut spec = specification(std::slice::from_ref(&alpha), next_test_port());
     spec.freshness.spool_dir = Some(spool.to_string_lossy().into_owned());
+    spec.freshness.readiness_symbol = Some("Ready".into());
     let launcher = MockLauncher::new(&[], &[], &[]);
     let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
     let session = initialize(&app, "family", &alpha).await;
@@ -1199,7 +1208,13 @@ async fn a_lost_hook_spool_event_is_reconciled_on_the_next_admission() {
 #[tokio::test]
 async fn consecutive_reads_without_a_mutation_do_not_recycle_the_upstream() {
     let alpha = temp_dir("steady-alpha");
-    let spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    let mut spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    spec.freshness.spool_dir = Some(
+        plain_temp_dir("steady-spool")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    spec.freshness.readiness_symbol = Some("Ready".into());
     let launcher = MockLauncher::new(&[], &[], &[]);
     let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
     let session = initialize(&app, "family", &alpha).await;
@@ -1236,5 +1251,28 @@ async fn consecutive_reads_without_a_mutation_do_not_recycle_the_upstream() {
         generation,
         "an unchanged worktree must reuse the proven process"
     );
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn an_unconfigured_workspace_is_not_probed_or_fenced() {
+    let alpha = plain_temp_dir("non-git");
+    let spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    assert!(spec.freshness.spool_dir.is_none());
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
+    let session = initialize(&app, "family", &alpha).await;
+    let (status, _, payload) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(payload["result"]["isError"], false);
     supervisor.stop().await;
 }

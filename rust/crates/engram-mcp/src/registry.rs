@@ -568,6 +568,11 @@ fn parse_freshness(
     let readiness_symbol =
         optional_non_empty_string(project, backend, settings, "readiness_symbol")?;
     let readiness_file = optional_non_empty_string(project, backend, settings, "readiness_file")?;
+    if spool_dir.is_some() && readiness_symbol.is_none() && readiness_file.is_none() {
+        return Err(format!(
+            "Backend {project:?}/{backend:?} invalidation requires a revision-correlated readiness probe (readiness_symbol or readiness_file)"
+        ));
+    }
     Ok(SerenaFreshnessSpec {
         settle_s,
         activation_deadline_s,
@@ -1059,6 +1064,15 @@ readiness_symbol = "StableSymbol"
         assert_eq!(freshness.queue_timeout_s, 25.0);
         assert_eq!(freshness.barrier_timeout_s, 4.0);
         assert_eq!(freshness.readiness_symbol.as_deref(), Some("StableSymbol"));
+
+        let error = parse(
+            "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/checkout\"]\ninvalidation_spool_dir=\"/spool\"\n",
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("requires a revision-correlated readiness probe"),
+            "{error}"
+        );
 
         for (setting, expected) in [
             ("settle_s = -1", "settle_s must be a non-negative number"),

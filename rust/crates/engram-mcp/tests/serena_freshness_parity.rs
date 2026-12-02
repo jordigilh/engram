@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use engram_mcp::serena_freshness::{
-    ProbeResult, ScriptedProbe, WorkspaceBusy, WorkspaceRuntime, WorkspaceRuntimeConfig,
+    ProbeResult, WorkspaceBusy, WorkspaceRuntime, WorkspaceRuntimeConfig, WorktreeProbe,
 };
 use serde_json::{json, Value};
 
@@ -27,6 +27,14 @@ fn probe(head: &str, lock: bool) -> ProbeResult {
     }
 }
 
+struct ScriptedProbe;
+
+impl WorktreeProbe for ScriptedProbe {
+    fn probe(&self, _workspace: &std::path::Path, _timeout: std::time::Duration) -> ProbeResult {
+        probe("a", false)
+    }
+}
+
 fn runtime() -> WorkspaceRuntime {
     runtime_with_config(WorkspaceRuntimeConfig {
         queue_timeout_s: 0.1,
@@ -36,7 +44,7 @@ fn runtime() -> WorkspaceRuntime {
 }
 
 fn runtime_with_config(config: WorkspaceRuntimeConfig) -> WorkspaceRuntime {
-    WorkspaceRuntime::new(WORKSPACE, Arc::new(ScriptedProbe::new(Vec::new())), config)
+    WorkspaceRuntime::new(WORKSPACE, Arc::new(ScriptedProbe), config)
 }
 
 async fn serve_once(runtime: &WorkspaceRuntime, refreshes: &AtomicUsize) {
@@ -126,9 +134,19 @@ async fn scenarios() -> HashMap<String, Value> {
         json!({"kind": busy.kind.as_str(), "state": failing.phase().as_str()}),
     );
 
+    struct LockedProbe;
+    impl WorktreeProbe for LockedProbe {
+        fn probe(
+            &self,
+            _workspace: &std::path::Path,
+            _timeout: std::time::Duration,
+        ) -> ProbeResult {
+            probe("a", true)
+        }
+    }
     let locked = WorkspaceRuntime::new(
         WORKSPACE,
-        Arc::new(ScriptedProbe::new(vec![probe("a", true)])),
+        Arc::new(LockedProbe),
         WorkspaceRuntimeConfig {
             queue_timeout_s: 0.1,
             ..Default::default()
@@ -164,7 +182,7 @@ async fn scenarios() -> HashMap<String, Value> {
     std::fs::create_dir_all(&barrier_dir).unwrap();
     let barrier = WorkspaceRuntime::new(
         WORKSPACE,
-        Arc::new(ScriptedProbe::new(Vec::new())),
+        Arc::new(ScriptedProbe),
         WorkspaceRuntimeConfig {
             queue_timeout_s: 0.1,
             barrier_timeout_s: 0.1,

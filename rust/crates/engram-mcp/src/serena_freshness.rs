@@ -24,6 +24,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -1005,6 +1006,7 @@ pub fn drain_spool_for_authorized(
 }
 
 /// Test seam: a probe that returns a scripted sequence and records calls.
+#[cfg(test)]
 #[derive(Default)]
 pub struct ScriptedProbe {
     results: StdMutex<VecDeque<ProbeResult>>,
@@ -1012,6 +1014,7 @@ pub struct ScriptedProbe {
     calls: AtomicBool,
 }
 
+#[cfg(test)]
 impl ScriptedProbe {
     pub fn new(results: Vec<ProbeResult>) -> Self {
         Self {
@@ -1034,6 +1037,7 @@ impl ScriptedProbe {
     }
 }
 
+#[cfg(test)]
 impl WorktreeProbe for ScriptedProbe {
     fn probe(&self, _workspace: &Path, _timeout: Duration) -> ProbeResult {
         self.calls.store(true, Ordering::SeqCst);

@@ -91,6 +91,11 @@ pub trait BackendAdapter: Send + Sync {
     async fn evict_idle(&self) -> usize {
         0
     }
+
+    /// The shared Serena process owner, when this adapter supervises one.
+    fn serena_supervisor(&self) -> Option<Arc<crate::serena::SerenaSupervisor>> {
+        None
+    }
 }
 
 pub const MAX_FORWARD_TIMEOUT_S: f64 = 600.0;
@@ -916,7 +921,7 @@ pub struct AdapterCache {
 }
 
 struct SharedSerena {
-    adapter: Arc<dyn BackendAdapter>,
+    supervisor: Arc<crate::serena::SerenaSupervisor>,
 }
 
 struct SharedStdio {
@@ -939,6 +944,7 @@ pub fn build_project_adapters_with_cache(
     cache: &mut AdapterCache,
 ) -> Result<AdapterList, String> {
     let mut adapters: AdapterList = Vec::new();
+    let mut workspace_backends = 0_usize;
     for (key, backend) in &spec.backends {
         if backend.kind == BackendKind::ShadowHttp {
             return Err(format!(
@@ -981,26 +987,39 @@ pub fn build_project_adapters_with_cache(
             continue;
         }
         if let Some(supervisor) = &backend.supervisor {
+            workspace_backends += 1;
+            if workspace_backends > 1 {
+                return Err(format!(
+                    "Instance {project:?} defines more than one Serena workspace backend; one workspace authorizer per instance is supported"
+                ));
+            }
             // The supervisor is process-wide state: two project routes that
             // describe the same Serena deployment must share one instance or
             // they would spawn duplicate processes for the same workspace.
-            let fingerprint = format!("{supervisor:?}\u{0}{}", backend.timeout_seconds);
-            let adapter = if let Some(existing) = cache.serena_routers.get(&fingerprint) {
-                Arc::clone(&existing.adapter)
+            // Share the process owner by Serena deployment config only; the
+            // per-backend HTTP timeout may differ without spawning duplicate
+            // processes for the same workspace.
+            let fingerprint = format!("{supervisor:?}");
+            let shared = if let Some(existing) = cache.serena_routers.get(&fingerprint) {
+                Arc::clone(&existing.supervisor)
             } else {
-                let adapter: Arc<dyn BackendAdapter> =
-                    Arc::new(crate::serena::SerenaWorkspaceAdapter::from_spec(
-                        supervisor,
-                        backend.timeout_seconds,
-                    )?);
+                let created = Arc::new(crate::serena::SerenaSupervisor::with_default_runtime(
+                    supervisor,
+                )?);
                 cache.serena_routers.insert(
                     fingerprint.clone(),
                     SharedSerena {
-                        adapter: Arc::clone(&adapter),
+                        supervisor: Arc::clone(&created),
                     },
                 );
-                adapter
+                created
             };
+            let adapter: Arc<dyn BackendAdapter> =
+                Arc::new(crate::serena::SerenaWorkspaceAdapter::with_supervisor(
+                    supervisor,
+                    shared,
+                    backend.timeout_seconds,
+                )?);
             adapters.push((key.clone(), adapter));
             continue;
         }
@@ -1492,7 +1511,10 @@ mod tests {
             &mut cache,
         )
         .unwrap();
-        assert!(Arc::ptr_eq(&alpha[0].1, &beta[0].1));
+        assert!(Arc::ptr_eq(
+            &alpha[0].1.serena_supervisor().expect("alpha supervisor"),
+            &beta[0].1.serena_supervisor().expect("beta supervisor")
+        ));
 
         let gamma = build_project_adapters_with_cache(
             "gamma",
@@ -1500,6 +1522,41 @@ mod tests {
             &mut cache,
         )
         .unwrap();
-        assert!(!Arc::ptr_eq(&alpha[0].1, &gamma[0].1));
+        assert!(!Arc::ptr_eq(
+            &alpha[0].1.serena_supervisor().expect("alpha supervisor"),
+            &gamma[0].1.serena_supervisor().expect("gamma supervisor")
+        ));
+    }
+    #[test]
+    fn a_project_rejects_two_serena_workspace_backends() {
+        let mut spec = serena_spec_fixture("/opt/serena");
+        let (_, second) = spec.backends.pop().unwrap();
+        spec.backends.push(("serena".into(), second.clone()));
+        spec.backends.insert(0, ("serena_second".into(), second));
+        let error = match build_project_adapters("demo", &spec) {
+            Ok(_) => panic!("two workspace authorizers must be rejected"),
+            Err(error) => error,
+        };
+        assert!(
+            error.contains("more than one Serena workspace backend"),
+            "{error}"
+        );
+    }
+    #[test]
+    fn serena_supervisors_share_when_only_the_timeout_differs() {
+        let mut cache = AdapterCache::default();
+        let alpha = build_project_adapters_with_cache(
+            "alpha",
+            &serena_spec_fixture("/opt/serena"),
+            &mut cache,
+        )
+        .unwrap();
+        let mut slower = serena_spec_fixture("/opt/serena");
+        slower.backends[0].1.timeout_seconds = 120.0;
+        let beta = build_project_adapters_with_cache("beta", &slower, &mut cache).unwrap();
+        assert!(Arc::ptr_eq(
+            &alpha[0].1.serena_supervisor().unwrap(),
+            &beta[0].1.serena_supervisor().unwrap()
+        ));
     }
 }

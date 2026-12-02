@@ -566,6 +566,14 @@ impl Drop for SerenaLease {
             return;
         }
         self.released = true;
+        if let Ok(mut state) = self.state.try_lock() {
+            if let Some(entry) = state.processes.get_mut(&self.key) {
+                if entry.generation == self.generation {
+                    entry.in_flight = entry.in_flight.saturating_sub(1);
+                }
+            }
+            return;
+        }
         let state = Arc::clone(&self.state);
         let key = self.key.clone();
         let generation = self.generation;
@@ -622,6 +630,13 @@ impl Drop for SpawnReservation {
             return;
         }
         self.active = false;
+        if let Ok(mut state) = self.state.try_lock() {
+            state.starting = state.starting.saturating_sub(1);
+            state.reserved_ports.remove(&self.port);
+            // Dropping the child closes its process group (TokioProcess).
+            self.process.take();
+            return;
+        }
         let state = Arc::clone(&self.state);
         let port = self.port;
         let process = self.process.take();
@@ -742,6 +757,11 @@ impl SerenaSupervisor {
                 }
                 if let Some(entry) = state.processes.get_mut(&key) {
                     if entry.process.has_exited() {
+                        if entry.in_flight > 0 {
+                            // A caller still owns this endpoint; never recycle
+                            // its port underneath the in-flight request.
+                            return Err(SupervisorError::Starting);
+                        }
                         let entry = state.processes.remove(&key).expect("checked entry");
                         state.reserved_ports.insert(entry.port);
                         retire = Some(entry);
@@ -871,14 +891,14 @@ impl SerenaSupervisor {
         let process = reservation.process.take().expect("launched process");
         let now = self.clock.now();
         let mut state = self.state.lock().await;
-        state.starting = state.starting.saturating_sub(1);
-        state.reserved_ports.remove(&port);
         if state.stopped {
             drop(state);
             reservation.process = Some(process);
             reservation.rollback().await;
             return Err(SupervisorError::Stopped);
         }
+        state.starting = state.starting.saturating_sub(1);
+        state.reserved_ports.remove(&port);
         state.next_generation += 1;
         let generation = state.next_generation;
         state.processes.insert(
@@ -905,10 +925,14 @@ impl SerenaSupervisor {
             .to_string_lossy()
             .into_owned();
         for _ in 0..2 {
-            let url = self.ensure(workspace).await?;
+            // The ensure call only guarantees a live process exists. Read the
+            // URL from the exact entry we increment so an evict/respawn
+            // between the two locks cannot return a stale endpoint.
+            let _ = self.ensure(workspace).await?;
             let mut state = self.state.lock().await;
             if let Some(entry) = state.processes.get_mut(&key) {
                 entry.in_flight += 1;
+                let url = entry.url.clone();
                 let lease = SerenaLease {
                     state: Arc::clone(&self.state),
                     key: key.clone(),
@@ -1047,7 +1071,7 @@ impl UpstreamFailure {
 
 enum UpstreamResponse {
     Ok(Value),
-    NoActiveProject,
+    NoActiveProject(Value),
     SessionLost(String),
     /// Transport/server failure; the request may have reached Serena.
     Failed(String),
@@ -1317,11 +1341,13 @@ impl SerenaWorkspaceAdapter {
                         status.as_u16()
                     )));
                 }
-                let message = format!("Serena returned HTTP {}", status.as_u16());
-                return Ok(if status.is_client_error() {
-                    UpstreamResponse::FailedDefinitive(message)
-                } else {
+                let code = status.as_u16();
+                let retryable_status = matches!(code, 408 | 425 | 429) || status.is_server_error();
+                let message = format!("Serena returned HTTP {code}");
+                return Ok(if retryable_status {
                     UpstreamResponse::Failed(message)
+                } else {
+                    UpstreamResponse::FailedDefinitive(message)
                 });
             }
             let payload: Value = match parse_body(&body) {
@@ -1337,7 +1363,7 @@ impl SerenaWorkspaceAdapter {
             if result.get("isError").and_then(Value::as_bool) == Some(true)
                 && result_message(&result).contains("No active project")
             {
-                return Ok(UpstreamResponse::NoActiveProject);
+                return Ok(UpstreamResponse::NoActiveProject(result));
             }
             Ok(UpstreamResponse::Ok(result))
         }
@@ -1359,17 +1385,20 @@ impl SerenaWorkspaceAdapter {
         // never need the process's active project (Python forwards them
         // untouched).
         let project_agnostic = matches!(name, "query_project" | "list_queryable_projects");
-        let (url, _lease) = self.supervisor.lease(workspace).await.map_err(|error| {
-            BackendError::transient(format!(
-                "could not start Serena for {workspace}: {}",
-                error.message()
-            ))
-            .typed(TypedError::flushing().in_workspace(workspace.to_string()))
-        })?;
         let read_only = is_serena_read_only_tool(name);
         let mut attempts = 0;
         loop {
             attempts += 1;
+            // Re-lease for every attempt: a retry must resolve the current
+            // endpoint for this workspace, never reuse a URL whose process
+            // exited and whose port may now belong to another workspace.
+            let (url, _lease) = self.supervisor.lease(workspace).await.map_err(|error| {
+                BackendError::transient(format!(
+                    "could not start Serena for {workspace}: {}",
+                    error.message()
+                ))
+                .typed(TypedError::flushing().in_workspace(workspace.to_string()))
+            })?;
             let outcome = if self.activation_required && !project_agnostic {
                 let lock = self.activation_lock(workspace);
                 let _guard = lock.lock().await;
@@ -1382,17 +1411,14 @@ impl SerenaWorkspaceAdapter {
 
             let failure = match outcome {
                 Ok(UpstreamResponse::Ok(result)) => return Ok(result),
-                Ok(UpstreamResponse::NoActiveProject) if attempts < 2 && read_only => {
+                // "No active project" is a definite non-execution: retry any
+                // tool once (the next attempt reopens and re-activates when
+                // the process is not pinned), then relay Serena's tool error.
+                Ok(UpstreamResponse::NoActiveProject(_result)) if attempts < 2 => {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     continue;
                 }
-                Ok(UpstreamResponse::NoActiveProject) => {
-                    return Err(uncertain_or_transient(
-                        read_only,
-                        workspace,
-                        "Serena lost its active project",
-                    ))
-                }
+                Ok(UpstreamResponse::NoActiveProject(result)) => return Ok(result),
                 Ok(UpstreamResponse::SessionLost(_message)) if attempts < 2 && read_only => {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     continue;
@@ -1563,6 +1589,10 @@ impl BackendAdapter for SerenaWorkspaceAdapter {
 
     async fn evict_idle(&self) -> usize {
         self.supervisor.evict_idle().await.len()
+    }
+
+    fn serena_supervisor(&self) -> Option<Arc<SerenaSupervisor>> {
+        Some(Arc::clone(&self.supervisor))
     }
 }
 
@@ -2644,12 +2674,14 @@ mod tests {
     struct PendingOnceLauncher {
         blocked: AtomicBool,
         next_pid: AtomicU32,
+        entered: Arc<tokio::sync::Notify>,
     }
 
     #[async_trait]
     impl ProcessLauncher for PendingOnceLauncher {
         async fn launch(&self, _spec: LaunchSpec) -> Result<Box<dyn ManagedProcess>, String> {
             if !self.blocked.swap(true, Ordering::SeqCst) {
+                self.entered.notify_one();
                 std::future::pending::<()>().await;
             }
             Ok(Box::new(FakeProcess {
@@ -2665,6 +2697,7 @@ mod tests {
         let launcher = Arc::new(PendingOnceLauncher {
             blocked: AtomicBool::new(false),
             next_pid: AtomicU32::new(800),
+            entered: Arc::new(tokio::sync::Notify::new()),
         });
         let probe = Arc::new(FakeProbe::default());
         probe.alive.store(true, Ordering::SeqCst);
@@ -2676,8 +2709,8 @@ mod tests {
 
         let pending = Arc::clone(&supervisor);
         let handle = tokio::spawn(async move { pending.ensure("/workspace/alpha").await });
-        // Let the task reach the never-resolving launcher call.
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Wait until the task reaches the never-resolving launcher call.
+        launcher.entered.notified().await;
         handle.abort();
         let _ = handle.await;
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2730,6 +2763,7 @@ mod tests {
 
     struct BlockingProbe {
         gate: Arc<tokio::sync::Semaphore>,
+        entered: Arc<tokio::sync::Notify>,
         calls: AtomicUsize,
     }
 
@@ -2738,6 +2772,7 @@ mod tests {
         async fn alive(&self, _url: &Url, _timeout: Duration, _require_success: bool) -> bool {
             let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
             if call == 3 {
+                self.entered.notify_one();
                 let _permit = self.gate.acquire().await.unwrap();
             }
             true
@@ -2749,6 +2784,7 @@ mod tests {
         let launcher = FakeLauncher::new();
         let probe = Arc::new(BlockingProbe {
             gate: Arc::new(tokio::sync::Semaphore::new(0)),
+            entered: Arc::new(tokio::sync::Notify::new()),
             calls: AtomicUsize::new(0),
         });
         let clock = FakeClock::new();
@@ -2767,7 +2803,7 @@ mod tests {
 
         let hung = Arc::clone(&supervisor);
         let pending = tokio::spawn(async move { hung.ensure("/workspace/alpha").await });
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        probe.entered.notified().await;
         // Probe call 3 (alpha's warm probe) is now blocked. A new workspace
         // must still spawn because the state lock is not held across the probe.
         let gamma = tokio::time::timeout(
@@ -2781,5 +2817,98 @@ mod tests {
 
         probe.gate.add_permits(1);
         pending.await.unwrap().unwrap();
+    }
+    #[tokio::test]
+    async fn an_exited_leased_process_is_not_replaced_until_the_call_releases_it() {
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let clock = FakeClock::new();
+        let supervisor = supervised(
+            &spec(&["serena", "--port", "{port}"]),
+            launcher.clone(),
+            probe,
+            clock,
+        );
+        let (_url, lease) = supervisor.lease("/workspace/alpha").await.unwrap();
+        launcher.alive.lock().unwrap()[0].store(false, Ordering::SeqCst);
+        assert_eq!(
+            supervisor.ensure("/workspace/alpha").await,
+            Err(SupervisorError::Starting)
+        );
+        drop(lease);
+        for _ in 0..50 {
+            if supervisor.ensure("/workspace/alpha").await.is_ok() {
+                assert_eq!(launcher.launches().len(), 2);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("an exited process was not replaced after its lease released");
+    }
+
+    struct ReadyGateProbe {
+        gate: Arc<tokio::sync::Semaphore>,
+        entered: Arc<tokio::sync::Notify>,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LivenessProbe for ReadyGateProbe {
+        async fn alive(&self, _url: &Url, _timeout: Duration, _require_success: bool) -> bool {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.entered.notify_one();
+                let _permit = self.gate.acquire().await.unwrap();
+            }
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_during_spawn_rolls_back_the_slot_exactly_once() {
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(ReadyGateProbe {
+            gate: Arc::new(tokio::sync::Semaphore::new(0)),
+            entered: Arc::new(tokio::sync::Notify::new()),
+            calls: AtomicUsize::new(0),
+        });
+        let clock = FakeClock::new();
+        let supervisor = Arc::new(supervised(
+            &spec(&["serena", "--port", "{port}"]),
+            launcher,
+            Arc::clone(&probe),
+            clock,
+        ));
+        let pending = Arc::clone(&supervisor);
+        let handle = tokio::spawn(async move { pending.ensure("/workspace/alpha").await });
+        probe.entered.notified().await;
+        supervisor.stop().await;
+        probe.gate.add_permits(1);
+        assert_eq!(handle.await.unwrap(), Err(SupervisorError::Stopped));
+        let state = supervisor.state.lock().await;
+        assert_eq!(state.starting, 0);
+        assert!(state.reserved_ports.is_empty());
+        assert!(state.processes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_lease_dropped_outside_the_runtime_still_releases_the_entry() {
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let clock = FakeClock::new();
+        let supervisor = Arc::new(supervised(
+            &spec(&["serena", "--port", "{port}"]),
+            launcher,
+            probe,
+            clock,
+        ));
+        let (_url, lease) = supervisor.lease("/workspace/alpha").await.unwrap();
+        std::thread::spawn(move || drop(lease)).join().unwrap();
+        let state = supervisor.state.lock().await;
+        assert_eq!(
+            state.processes.get("/workspace/alpha").unwrap().in_flight,
+            0
+        );
     }
 }

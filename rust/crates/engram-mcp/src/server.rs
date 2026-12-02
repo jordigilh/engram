@@ -419,6 +419,9 @@ async fn delete_endpoint(
             }
         }
     }
+    if let Some(backends) = &configured.backends {
+        backends.evict_idle().await;
+    }
     let session_id = match session_header(&headers) {
         Ok(Some(session_id)) => session_id,
         Ok(None) | Err(()) => return StatusCode::BAD_REQUEST.into_response(),
@@ -460,9 +463,6 @@ async fn post_endpoint(
         .backends
         .as_ref()
         .and_then(|backends| backends.workspace_authorizer());
-    if let Some(backends) = &configured.backends {
-        backends.evict_idle().await;
-    }
     let requested_workspace: Option<String> = match (raw_workspace.as_deref(), authorizer) {
         (Some(raw), Some(authorizer)) => match authorizer.authorize(raw).await {
             Ok(workspace) => Some(workspace),
@@ -474,6 +474,9 @@ async fn post_endpoint(
         _ => raw_workspace,
     };
 
+    if let Some(backends) = &configured.backends {
+        backends.evict_idle().await;
+    }
     let mut session_id = match session_header(&headers) {
         Ok(session_id) => session_id,
         Err(()) if state.policy == SessionPolicy::Required => {
@@ -1237,6 +1240,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rebound.status(), StatusCode::CONFLICT);
+
+        let outside = workspace_temp_dir("delete-outside");
+        let denied_delete = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri(format!(
+                        "/mcp/alpha?workspace={}",
+                        urlencoding(&outside.to_string_lossy())
+                    ))
+                    .header(SESSION_HEADER, &session)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied_delete.status(), StatusCode::FORBIDDEN);
 
         // Without a workspace query, the bound workspace is reused.
         let bound = app

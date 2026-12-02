@@ -270,6 +270,12 @@ fn temp_dir(label: &str) -> std::path::PathBuf {
     std::fs::canonicalize(path).unwrap()
 }
 
+fn next_test_port() -> u16 {
+    static NEXT: std::sync::OnceLock<std::sync::atomic::AtomicU32> = std::sync::OnceLock::new();
+    NEXT.get_or_init(|| std::sync::atomic::AtomicU32::new(20_000 + (std::process::id() % 500) * 40))
+        .fetch_add(40, Ordering::SeqCst) as u16
+}
+
 fn specification(roots: &[std::path::PathBuf], port_base: u16) -> SerenaSupervisorSpec {
     SerenaSupervisorSpec {
         command: vec![
@@ -716,8 +722,7 @@ async fn a_real_spawned_process_serves_each_workspace_and_is_reaped() {
     let beta = temp_dir("spawn-beta");
     let fixture =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mock_serena_http.py");
-    let port_base = 26_000 + (std::process::id() % 500) as u16 * 10;
-    let mut spec = specification(&[alpha.clone(), beta.clone()], port_base);
+    let mut spec = specification(&[alpha.clone(), beta.clone()], next_test_port());
     spec.command = vec![
         "python3".into(),
         fixture.to_string_lossy().into_owned(),
@@ -772,9 +777,13 @@ async fn a_real_spawned_process_serves_each_workspace_and_is_reaped() {
     supervisor.stop().await;
     assert_eq!(supervisor.process_count().await, 0);
     tokio::time::sleep(Duration::from_millis(150)).await;
-    let marker = alpha.file_name().unwrap().to_string_lossy().into_owned();
+    let alpha_marker = alpha.file_name().unwrap().to_string_lossy().into_owned();
+    let beta_marker = beta.file_name().unwrap().to_string_lossy().into_owned();
     let leftovers = std::process::Command::new("pgrep")
-        .args(["-fl", &format!("mock_serena_http.py.*{marker}")])
+        .args([
+            "-fl",
+            &format!("mock_serena_http.py.*({alpha_marker}|{beta_marker})"),
+        ])
         .output()
         .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
         .unwrap_or_default();

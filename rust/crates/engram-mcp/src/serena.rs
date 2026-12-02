@@ -1342,9 +1342,14 @@ impl SerenaWorkspaceAdapter {
                     )));
                 }
                 let code = status.as_u16();
-                let retryable_status = matches!(code, 408 | 425 | 429) || status.is_server_error();
                 let message = format!("Serena returned HTTP {code}");
-                return Ok(if retryable_status {
+                if matches!(code, 408 | 425 | 429) {
+                    // These statuses reject before executing the tool, so a
+                    // retry is safe for writes and must not be reported as an
+                    // unknown outcome.
+                    return Err(UpstreamFailure::before_dispatch(message));
+                }
+                return Ok(if status.is_server_error() {
                     UpstreamResponse::Failed(message)
                 } else {
                     UpstreamResponse::FailedDefinitive(message)
@@ -2910,5 +2915,41 @@ mod tests {
             state.processes.get("/workspace/alpha").unwrap().in_flight,
             0
         );
+    }
+    #[tokio::test]
+    async fn a_throttled_write_is_retried_without_outcome_unknown() {
+        let (adapter, _) = scripted_adapter(vec![
+            ok(1, json!({})),
+            raw(202, ""),
+            ok(
+                2,
+                json!({"content": [{"type": "text", "text": "Your Serena session id is 'x'"}]}),
+            ),
+            ok(
+                3,
+                json!({"content": [{"type": "text", "text": "activated"}]}),
+            ),
+            raw(429, "slow down"),
+            ok(1, json!({})),
+            raw(202, ""),
+            ok(
+                2,
+                json!({"content": [{"type": "text", "text": "Your Serena session id is 'x'"}]}),
+            ),
+            ok(
+                3,
+                json!({"content": [{"type": "text", "text": "activated"}]}),
+            ),
+            ok(
+                4,
+                json!({"content": [{"type": "text", "text": "renamed"}], "isError": false}),
+            ),
+        ])
+        .await;
+        let result = adapter
+            .call_tool_with_workspace("rename_symbol", json!({}), "/workspace/alpha")
+            .await
+            .expect("a 429 before execution must be retried");
+        assert_eq!(result["isError"], false);
     }
 }

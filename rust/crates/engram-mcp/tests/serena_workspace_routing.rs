@@ -49,7 +49,7 @@ struct MockState {
     activations: Arc<Mutex<Vec<String>>>,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
     sessions: Arc<AtomicU64>,
-    no_active_once: Arc<AtomicBool>,
+    no_active_remaining: Arc<AtomicUsize>,
     session_loss_once: Arc<AtomicBool>,
     initialize_requests: Arc<AtomicUsize>,
 }
@@ -131,14 +131,17 @@ async fn mock_post(
                         "result": {"content": [{"type": "text", "text": "activated"}], "isError": false}
                     }))
                 }
-                _ if state.no_active_once.swap(false, Ordering::SeqCst) => sse(json!({
-                    "jsonrpc": "2.0",
-                    "id": message.get("id").cloned().unwrap_or(Value::Null),
-                    "result": {
-                        "content": [{"type": "text", "text": "No active project. Use activate_project."}],
-                        "isError": true
-                    }
-                })),
+                _ if state.no_active_remaining.load(Ordering::SeqCst) > 0 => {
+                    state.no_active_remaining.fetch_sub(1, Ordering::SeqCst);
+                    sse(json!({
+                        "jsonrpc": "2.0",
+                        "id": message.get("id").cloned().unwrap_or(Value::Null),
+                        "result": {
+                            "content": [{"type": "text", "text": "No active project. Use activate_project."}],
+                            "isError": true
+                        }
+                    }))
+                }
                 _ if state.session_loss_once.swap(false, Ordering::SeqCst) => {
                     (StatusCode::NOT_FOUND, "missing session id").into_response()
                 }
@@ -198,16 +201,21 @@ struct MockLauncher {
     launches: Mutex<Vec<LaunchSpec>>,
     states: Mutex<HashMap<String, MockState>>,
     no_active: Vec<String>,
+    no_active_twice: Vec<String>,
     session_loss: Vec<String>,
 }
 
 impl MockLauncher {
-    fn new(no_active: &[&str], session_loss: &[&str]) -> Arc<Self> {
+    fn new(no_active: &[&str], session_loss: &[&str], no_active_twice: &[&str]) -> Arc<Self> {
         Arc::new(Self {
             next_pid: AtomicU64::new(500),
             launches: Mutex::new(Vec::new()),
             states: Mutex::new(HashMap::new()),
             no_active: no_active.iter().map(|value| value.to_string()).collect(),
+            no_active_twice: no_active_twice
+                .iter()
+                .map(|value| value.to_string())
+                .collect(),
             session_loss: session_loss.iter().map(|value| value.to_string()).collect(),
         })
     }
@@ -229,8 +237,18 @@ impl ProcessLauncher for MockLauncher {
             .map_err(|error| format!("mock listen failed: {error}"))?;
         let state = MockState {
             workspace: spec.workspace.clone(),
-            no_active_once: Arc::new(AtomicBool::new(
-                self.no_active.iter().any(|value| value == &spec.workspace),
+            no_active_remaining: Arc::new(AtomicUsize::new(
+                if self
+                    .no_active_twice
+                    .iter()
+                    .any(|value| value == &spec.workspace)
+                {
+                    2
+                } else if self.no_active.iter().any(|value| value == &spec.workspace) {
+                    1
+                } else {
+                    0
+                },
             )),
             session_loss_once: Arc::new(AtomicBool::new(
                 self.session_loss
@@ -272,7 +290,7 @@ fn temp_dir(label: &str) -> std::path::PathBuf {
 
 fn next_test_port() -> u16 {
     static NEXT: std::sync::OnceLock<std::sync::atomic::AtomicU32> = std::sync::OnceLock::new();
-    NEXT.get_or_init(|| std::sync::atomic::AtomicU32::new(20_000 + (std::process::id() % 500) * 40))
+    NEXT.get_or_init(|| std::sync::atomic::AtomicU32::new(19_000 + (std::process::id() % 200) * 40))
         .fetch_add(40, Ordering::SeqCst) as u16
 }
 
@@ -415,7 +433,7 @@ async fn two_worktrees_get_distinct_upstreams_and_do_not_move_each_other() {
     let alpha = temp_dir("alpha");
     let beta = temp_dir("beta");
     let spec = specification(&[alpha.clone(), beta.clone()], 26_000);
-    let launcher = MockLauncher::new(&[], &[]);
+    let launcher = MockLauncher::new(&[], &[], &[]);
     let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
 
     let session_alpha = initialize(&app, "family", &alpha).await;
@@ -489,7 +507,7 @@ async fn two_worktrees_get_distinct_upstreams_and_do_not_move_each_other() {
 async fn the_seventeen_serena_tools_are_exposed_through_the_rust_gateway() {
     let alpha = temp_dir("catalog");
     let spec = specification(std::slice::from_ref(&alpha), 26_100);
-    let launcher = MockLauncher::new(&[], &[]);
+    let launcher = MockLauncher::new(&[], &[], &[]);
     let (app, _) = gateway(&spec, launcher).await;
     let session = initialize(&app, "family", &alpha).await;
     let response = app
@@ -533,7 +551,7 @@ async fn a_read_retries_once_on_no_active_project_and_session_loss() {
     let alpha = temp_dir("retry-alpha");
     let beta = temp_dir("retry-beta");
     let spec = specification(&[alpha.clone(), beta.clone()], 26_200);
-    let launcher = MockLauncher::new(&[beta.to_str().unwrap()], &[alpha.to_str().unwrap()]);
+    let launcher = MockLauncher::new(&[beta.to_str().unwrap()], &[alpha.to_str().unwrap()], &[]);
     let (app, _) = gateway(&spec, Arc::clone(&launcher)).await;
     let session_alpha = initialize(&app, "family", &alpha).await;
     let session_beta = initialize(&app, "family", &beta).await;
@@ -587,7 +605,7 @@ async fn a_read_retries_once_on_no_active_project_and_session_loss() {
 async fn a_write_after_session_loss_is_never_replayed() {
     let alpha = temp_dir("write-alpha");
     let spec = specification(std::slice::from_ref(&alpha), 26_300);
-    let launcher = MockLauncher::new(&[], &[alpha.to_str().unwrap()]);
+    let launcher = MockLauncher::new(&[], &[alpha.to_str().unwrap()], &[]);
     let (app, _) = gateway(&spec, Arc::clone(&launcher)).await;
     let session = initialize(&app, "family", &alpha).await;
     let (status, headers, payload) = call_tool(
@@ -622,7 +640,7 @@ async fn a_write_after_session_loss_is_never_replayed() {
 async fn activate_project_is_intercepted_and_project_discovery_is_forwarded() {
     let alpha = temp_dir("intercept");
     let spec = specification(std::slice::from_ref(&alpha), 26_400);
-    let launcher = MockLauncher::new(&[], &[]);
+    let launcher = MockLauncher::new(&[], &[], &[]);
     let (app, _) = gateway(&spec, Arc::clone(&launcher)).await;
     let session = initialize(&app, "family", &alpha).await;
 
@@ -682,7 +700,7 @@ async fn the_supervisor_works_after_the_catalog_refresh_and_evicts_idle_processe
     let gamma = temp_dir("idle-gamma");
     let mut spec = specification(&[alpha.clone(), beta.clone(), gamma.clone()], 26_500);
     spec.idle_ttl_s = 0.05;
-    let launcher = MockLauncher::new(&[], &[]);
+    let launcher = MockLauncher::new(&[], &[], &[]);
     let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
     let session = initialize(&app, "family", &alpha).await;
     let (status, _, _) = call_tool(
@@ -831,7 +849,7 @@ async fn a_registered_linked_worktree_routes_to_its_own_upstream() {
     // Only the main checkout is an exact allowed root; the linked worktree
     // must be authorized through the Git worktree identity check.
     let spec = specification(std::slice::from_ref(&repo), 26_600);
-    let launcher = MockLauncher::new(&[], &[]);
+    let launcher = MockLauncher::new(&[], &[], &[]);
     let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
 
     let session_repo = initialize(&app, "family", &repo).await;
@@ -869,4 +887,38 @@ async fn a_registered_linked_worktree_routes_to_its_own_upstream() {
     );
     supervisor.stop().await;
     let _ = std::fs::remove_dir_all(&linked);
+}
+
+#[tokio::test]
+async fn a_write_that_reports_no_active_project_twice_is_not_outcome_unknown() {
+    let alpha = temp_dir("write-no-active");
+    let spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    let launcher = MockLauncher::new(&[], &[], &[alpha.to_str().unwrap()]);
+    let (app, _) = gateway(&spec, Arc::clone(&launcher)).await;
+    let session = initialize(&app, "family", &alpha).await;
+    let (status, headers, payload) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        2,
+        "rename_symbol",
+        json!({"name_path": "Foo", "new_name": "Bar"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["result"]["isError"], true);
+    assert!(!headers.contains_key("x-engram-error"));
+    assert_eq!(
+        launcher
+            .state(alpha.to_str().unwrap())
+            .unwrap()
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name == "rename_symbol")
+            .count(),
+        2
+    );
 }

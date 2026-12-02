@@ -853,6 +853,14 @@ async fn a_real_spawned_process_serves_each_workspace_and_is_reaped() {
         eprintln!("python3 unavailable; skipping real spawn test");
         return;
     }
+    if std::process::Command::new("pgrep")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("pgrep unavailable; skipping real spawn test");
+        return;
+    }
     let alpha = temp_dir("spawn-alpha");
     let beta = temp_dir("spawn-beta");
     let fixture =

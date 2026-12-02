@@ -12,6 +12,8 @@ use url::Url;
 
 pub const DEFAULT_FORWARD_TIMEOUT_S: f64 = 60.0;
 pub const MAX_FORWARD_TIMEOUT_S: f64 = 600.0;
+/// Readiness/liveness deadlines must fit comfortably in a monotonic clock.
+pub const MAX_SUPERVISOR_TIMEOUT_S: f64 = 86_400.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
@@ -710,19 +712,31 @@ fn optional_positive_f64(
     default: f64,
 ) -> Result<f64, String> {
     match settings.get(key) {
-        Some(value) => value
-            .as_float()
-            .or_else(|| value.as_integer().map(|value| value as f64))
-            .filter(|value| {
-                value.is_finite()
-                    && *value > 0.0
-                    && std::time::Duration::try_from_secs_f64(*value).is_ok()
-            })
-            .ok_or_else(|| {
-                format!(
-                    "Backend {project:?}/{backend:?} {key} must be a positive number representable as a duration"
-                )
-            }),
+        Some(value) => {
+            let value = value
+                .as_float()
+                .or_else(|| value.as_integer().map(|value| value as f64))
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .ok_or_else(|| {
+                    format!("Backend {project:?}/{backend:?} {key} must be a positive number")
+                })?;
+            let duration = std::time::Duration::try_from_secs_f64(value).map_err(|_| {
+                format!("Backend {project:?}/{backend:?} {key} must be a usable duration")
+            })?;
+            if matches!(key, "ready_timeout_s" | "liveness_timeout_s") {
+                if duration.is_zero() {
+                    return Err(format!(
+                        "Backend {project:?}/{backend:?} {key} must be greater than zero"
+                    ));
+                }
+                if value > MAX_SUPERVISOR_TIMEOUT_S {
+                    return Err(format!(
+                        "Backend {project:?}/{backend:?} {key} must be at most {MAX_SUPERVISOR_TIMEOUT_S}s"
+                    ));
+                }
+            }
+            Ok(value)
+        }
         None => Ok(default),
     }
 }
@@ -1215,6 +1229,22 @@ readiness_symbol = "StableSymbol"
             (
                 "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/c\"]\nmax_processes=0\n",
                 "max_processes",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/c\"]\nready_timeout_s=1e30\n",
+                "ready_timeout_s must be a usable duration",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/c\"]\nliveness_timeout_s=1e30\n",
+                "liveness_timeout_s must be a usable duration",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/c\"]\nready_timeout_s=1e19\n",
+                "ready_timeout_s must be at most",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/c\"]\nready_timeout_s=1e-20\n",
+                "ready_timeout_s must be greater than zero",
             ),
             (
                 "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\",\"--project\",\"/fixed/checkout\"]\nallowed_roots=[\"/c\"]\n",

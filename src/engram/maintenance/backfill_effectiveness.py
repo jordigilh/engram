@@ -113,6 +113,19 @@ def backfill_one(project: str, json_path: Path, dry_run: bool) -> bool:
     return True
 
 
+def terminated_line_count(path: Path) -> int:
+    """Count complete JSONL lines; a torn final fragment is not one.
+
+    ``append_jsonl`` repairs a torn tail by truncating it, so counting the
+    physical lines (including the fragment) would shift the dedupe split and
+    drop the first fresh record.
+    """
+    try:
+        return path.read_bytes().count(b"\n")
+    except OSError:
+        return 0
+
+
 def dedupe_effectiveness_log(
     since: date,
     until: date,
@@ -183,8 +196,7 @@ def main():
     pre_inode: int | None = None
     if nl.EFFECTIVENESS_LOG.exists():
         pre_inode = nl.EFFECTIVENESS_LOG.stat().st_ino
-        with open(nl.EFFECTIVENESS_LOG) as f:
-            pre_backfill_line_count = sum(1 for _ in f)
+        pre_backfill_line_count = terminated_line_count(nl.EFFECTIVENESS_LOG)
 
     # A backfill is a maintenance exception: keep history for the duration of
     # the run so an in-place retention compaction cannot invalidate the

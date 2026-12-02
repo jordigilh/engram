@@ -26,6 +26,25 @@ def test_dedupe_drops_stale_pre_backfill_entries_and_keeps_fresh(tmp_path, monke
     assert entries == [untouched, fresh]
 
 
+def test_torn_tail_does_not_shift_the_dedupe_split(tmp_path, monkeypatch):
+    path = tmp_path / "effectiveness-report.jsonl"
+    path.write_bytes(
+        (json.dumps({"date": "2026-11-20", "n": "stale"}) + "\n").encode()
+        + b'{"date": "2026-11-20", "n": "torn'
+    )
+    monkeypatch.setattr(be.nl, "EFFECTIVENESS_LOG", path)
+    assert be.terminated_line_count(path) == 1
+
+    be.nl.write_effectiveness_report({"date": "2026-11-20", "n": "fresh"})
+    be.dedupe_effectiveness_log(
+        date(2026, 11, 19), date(2026, 11, 21), 1, path.stat().st_ino
+    )
+
+    entries = [json.loads(line) for line in path.read_text().splitlines() if line]
+    assert [entry["n"] for entry in entries] == ["fresh"]
+    assert entries[0]["schema_version"] == "effectiveness-report.v1"
+
+
 def test_dedupe_skips_when_the_file_was_replaced_mid_run(tmp_path, monkeypatch):
     path = tmp_path / "effectiveness-report.jsonl"
     path.write_text(json.dumps({"date": "2026-06-28", "n": "stale"}) + "\n")

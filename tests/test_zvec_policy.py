@@ -75,6 +75,11 @@ def test_query_secrets_cover_underscore_keys_basic_auth_and_uri_userinfo():
         "myPwd=hunter22": "hunter22",
         "newPwd=hunter2": "hunter2",
         "dbPasswd=hunter2": "hunter2",
+        "dbPWD=hunter2": "hunter2",
+        "dbPASSWORD=hunter2": "hunter2",
+        "dbTOKEN=hunter2": "hunter2",
+        "dbSECRET=hunter2": "hunter2",
+        "dbAPIKEY=hunter2": "hunter2",
         "HTTPS://user:pass@host/x": "user:pass",
         "Postgres://user:pass@host/db": "user:pass",
     }

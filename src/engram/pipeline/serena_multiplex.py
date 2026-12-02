@@ -741,19 +741,26 @@ def build_app(
     tracker = ActiveProjectTracker()
     sessions = DownstreamSessionRegistry()
     activate = _make_activate(upstream_url, upstream_host_header)
-    if (
-        workspace_serena_command
-        or workspace_upstreams
-    ):
-        # Each workspace owns a pinned Serena process/endpoint. Activating the
-        # shared upstream would target the wrong process (and fails closed when
-        # no shared daemon exists), so scoped forwarding is already pinned.
-        async def _already_pinned(_project: str) -> None:
-            return None
 
-        forward_activate = _already_pinned
-    else:
-        forward_activate = activate
+    async def _already_pinned(_project: str) -> None:
+        return None
+
+    def activation_for(workspace: str | None):
+        """Pin only when the target endpoint owns this workspace already.
+
+        A supervisor spawns a process per workspace (and startup requires the
+        command to pass ``--project {workspace}``). A workspace_upstreams map
+        may cover only some roots; an unmapped root still falls back to the
+        shared upstream, so it must use the real activation call.
+        """
+        if supervisor is not None:
+            return _already_pinned
+        if workspace is not None:
+            key = WorkspaceRegistry.canonicalize(workspace)
+            if key in workspace_upstreams:
+                return _already_pinned
+        return activate
+
     registry = WorkspaceRegistry()
     invalidation_enabled = bool(invalidation_token or invalidation_spool_dir)
     if require_workspace not in {"off", "warn", "enforce"}:
@@ -1265,7 +1272,7 @@ def build_app(
                     response = await _forward_scoped(
                         entry.workspace or project,
                         tracker,
-                        forward_activate,
+                        activation_for(entry.workspace or requested_workspace),
                         forward_raw,
                     )
                 else:
@@ -1279,7 +1286,7 @@ def build_app(
                     return await _forward_scoped(
                         entry.workspace or project,
                         tracker,
-                        forward_activate,
+                        activation_for(entry.workspace or requested_workspace),
                         forward_raw,
                     )
                 return await forward_raw()
@@ -1580,6 +1587,20 @@ def main() -> None:
         workspace_serena_command = shlex.split(args.workspace_serena_command)
         if not any("{port}" in arg for arg in workspace_serena_command):
             parser.error("--workspace-serena-command must contain {port}")
+        pinned = any(
+            arg == "--project={workspace}"
+            or (
+                arg == "--project"
+                and index + 1 < len(workspace_serena_command)
+                and workspace_serena_command[index + 1] == "{workspace}"
+            )
+            for index, arg in enumerate(workspace_serena_command)
+        )
+        if not pinned:
+            parser.error(
+                "--workspace-serena-command must pass --project {workspace} "
+                "so scoped calls need no shared activation"
+            )
 
     log.info(
         "starting on %s:%d, upstream=%s, projects=%s, allowed_roots=%s, "

@@ -39,14 +39,13 @@ multiplex artifact. The complete procedure is in
 Parity gate before cutover (from the repository root):
 
 ```bash
-cargo build --manifest-path rust/Cargo.toml -p engram-mcp --locked
-PYTHONPATH=src python -m engram.deploy.serena_parity \
-  --rust-binary rust/target/debug/engram-mcp
+cargo test --manifest-path rust/Cargo.toml -p engram-mcp \
+  --test serena_parity --locked -- --ignored --nocapture
 ```
 
-The harness starts the Python multiplex and the Rust gateway on free ports,
-replays the frozen `tests/fixtures/serena_parity/calls.json` fixture, and fails
-on any unexplained diff or a read-tool normalized identity below 95%.
+The test starts the Python multiplex and the `engram-mcp` binary on free
+ports, replays all 17 tools plus the overflow and `tools/list` cases, and fails
+on any unexplained diff or a read-tool normalized identity below 95% (current fixture: 10/10, 100%).
 
 ## Scope
 

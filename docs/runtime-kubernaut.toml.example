@@ -18,7 +18,10 @@ headers = { Host = "localhost:7999" }
 
 [instances.kubernaut.backends.serena]
 kind = "http"
-url = "http://host.containers.internal:8893/mcp/kubernaut"
+# Host Rust gateway; it owns the per-workspace Serena supervisor (#289). Loopback
+# only: a container needs host networking or a loopback bridge; see
+# docs/RUNTIME_IMAGE.md. The Python multiplex is rollback-only after the cutover.
+url = "http://host.containers.internal:18898/mcp/kubernaut"
 workspace_routing = true
 
 [instances.kubernaut.backends.rca]

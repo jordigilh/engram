@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "tool": "activate_project",
+      "paths": [
+        "payload.result.content[0].text",
+        "payload.result.structuredContent.result"
+      ],
+      "reason": "Both multiplexes intercept activate_project as a successful no-op. Python names the pinned project while Rust names the bound workspace; neither text is a Serena wire contract and the JSONRPC result shape (content + structuredContent.result + isError=false) is identical."
+    }
+  ]
+}

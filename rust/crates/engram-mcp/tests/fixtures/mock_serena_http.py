@@ -129,6 +129,7 @@ class Handler(BaseHTTPRequestHandler):
                     "structuredContent": {
                         "workspace": self.state.workspace,
                         "tool": name,
+                        "arguments": arguments,
                         "activations": list(self.state.activations),
                     },
                     "isError": False,
@@ -147,6 +148,10 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--workspace", required=True)
+    # A pinned per-workspace launch may pass --project; the fixture keeps the
+    # same deterministic response either way so the #289 parity harness can
+    # compare Python and Rust supervisors with one upstream script.
+    parser.add_argument("--project")
     args = parser.parse_args()
     Handler.state = State(args.workspace)
     ThreadingHTTPServer(("127.0.0.1", args.port), Handler).serve_forever()

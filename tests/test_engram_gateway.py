@@ -1945,8 +1945,12 @@ class TestLoadInstanceRegistry:
         assert registry["my-project"]["hindsight"]["scope_tags"] == ["my-project"]
         assert registry["my-project"]["hindsight"]["allow_insecure_http"] is True
 
-    def test_native_runtime_example_is_valid_for_the_registry_loader(self, engram_gateway):
-        example = pathlib.Path(__file__).parents[1] / "docs" / "native-instances.toml.example"
+    def test_python_rollback_example_is_valid_for_the_registry_loader(self, engram_gateway):
+        example = (
+            pathlib.Path(__file__).parents[1]
+            / "docs"
+            / "native-instances.python-rollback.toml.example"
+        )
 
         registry = engram_gateway.load_instance_registry(example)
 
@@ -1955,10 +1959,18 @@ class TestLoadInstanceRegistry:
         assert registry["my-project"]["code"]["kind"] == "http"
         assert registry["my-project"]["code"]["url"].endswith(":7999/mcp")
         assert registry["my-project"]["code"]["timeout_seconds"] == 300
-        assert registry["my-project"]["serena"]["args"][-1] == "/path/to/my-project"
-        assert registry["my-project"]["serena"]["workspace_routing"] is False
+        assert registry["my-project"]["serena"]["workspace_routing"] is True
+        assert registry["my-project"]["serena"]["url"].endswith(":8893/mcp/my-project")
         assert registry["my-project"]["hindsight"]["url"].endswith("/mcp/shared-memory/")
         assert registry["my-project"]["hindsight"]["mental_model_ids"] == ["my-project-methodology"]
+
+    def test_native_supervisor_example_is_intentionally_rejected_by_python(
+        self, engram_gateway
+    ):
+        example = pathlib.Path(__file__).parents[1] / "docs" / "native-instances.toml.example"
+
+        with pytest.raises(ValueError, match="requires a non-empty url"):
+            engram_gateway.load_instance_registry(example)
 
     def test_rejects_workspace_routed_stdio_serena(self, engram_gateway, tmp_path):
         config = tmp_path / "instances.toml"

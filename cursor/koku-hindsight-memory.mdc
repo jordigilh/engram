@@ -138,15 +138,16 @@ The `koku-docs` and `koku-issues` banks are continuously updated
 via CocoIndex incremental sync. Recalled doc/issue content is live — trust it
 without re-reading source files unless the task requires verifying current state.
 
-## Serena: one shared daemon serves both koku (Python) and koku-service-operator (Go)
+## Serena: per-workspace Rust supervisor serves koku (Python) and koku-service-operator (Go)
 
-Both repos' `.cursor/mcp.json` point their `"serena"` entry at a fixed HTTP
-mount (`http://127.0.0.1:8895/mcp/koku` or `.../mcp/koku-service-operator`)
-on a single shared serena daemon (`io.vectorize.serena.koku-family`, port
-8894, fronted by `io.vectorize.serena-multiplex.koku-family`, port 8895) --
-not a per-window `uvx ... --project ${workspaceFolder}` stdio subprocess.
-This exists because of a real 2026-08-17 incident (see
-docs/findings/2026-08.md, 2026-08-17 entry, in the engram repo):
+Both repos' Serena route points at the Engram gateway
+(`http://127.0.0.1:8898/mcp/koku` or `.../mcp/koku-service-operator`). The
+Rust gateway owns one Serena process per authorized workspace from the
+`[instances.*.backends.serena]` supervisor block (see
+`docs/SERENA_MULTIPLEX_CUTOVER.md` in the engram repo) -- not a per-window
+`uvx ... --project ${workspaceFolder}` stdio subprocess, and no Python
+multiplex on a fresh install. This exists because of a real 2026-08-17
+incident (see docs/findings/2026-08.md, 2026-08-17 entry, in the engram repo):
 koku-service-operator's previous per-window stdio setup was apparently served
 by an already-running `koku`-scoped serena process instead of spawning its
 own, most likely a Cursor stdio-MCP-client process-pooling quirk keyed on the
@@ -154,16 +155,17 @@ unsubstituted server config (both repos define an identically-named
 `"serena"` server with an identical command template, differing only in the
 runtime-substituted `${workspaceFolder}`). Each project's own
 `.serena/project.yml` `language_servers:` setting (`python` for koku, `go`
-for koku-service-operator) determines which LSP the daemon spawns for that
-project -- both coexist fine on the one daemon since language servers are
-per-project, not fixed at daemon startup.
+for koku-service-operator) determines which LSP the supervisor's process
+spawns for that workspace.
 
 **If a `koku_code_search`/tool result or an agent session ever reports
 Serena resolving to the wrong repo** (no `go.mod` when you expected Go, or
-vice versa), that's the daemon/multiplex misbehaving, not something fixable
+vice versa), that's the supervisor or route misbehaving, not something fixable
 from within this repo -- flag it rather than working around it, and check
-`launchctl list | grep koku-family` / the logs under
-`~/.engram/logs/serena*koku-family*.log` for a stuck or crashed daemon.
+`launchctl print gui/$(id -u)/io.vectorize.engram-mcp` and the logs under
+`~/.engram/logs/engram-mcp*.log` plus `~/.engram/logs/serena*.log` for a stuck
+or crashed workspace process. During the #289 soak window only, the Python
+multiplex may still be running as the documented rollback path.
 
 Historical footnote: `insights-onprem/koku` (an unrelated downstream fork,
 not part of this koku-family daemon) used to collide on the same Serena

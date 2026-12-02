@@ -167,14 +167,21 @@ OpenCode connects to the single frontend gateway entry:
 ```json
 {
   "mcp": {
-    "engram": {
-      "type": "remote",
-      "url": "http://127.0.0.1:8896/mcp/kubernaut",
-      "enabled": true
+    "servers": {
+      "engram": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8898/mcp/kubernaut",
+        "oauth": false,
+        "disabled": false
+      }
     }
   }
 }
 ```
+
+Use the native gateway port `8898`. `8896` is the legacy container front door
+from the pre-cutover topology; a client pointed at a port with no listener drops
+the entire `engram` namespace instead of reporting a connection error.
 
 The gateway aggregates the normal Kubernaut tools and the RCA backend behind
 this one connection. RCA is not added as a separate OpenCode MCP connection;

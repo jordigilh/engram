@@ -143,7 +143,7 @@ unchanged on either platform.
 graph TB
     subgraph client["OpenCode / OpenChamber"]
         plugin["Engram OpenCode plugin"]
-        gateway["Engram Gateway :8896"]
+        gateway["Engram Gateway :8898"]
         serena["Serena MCP"]
         plugin --> gateway
     end

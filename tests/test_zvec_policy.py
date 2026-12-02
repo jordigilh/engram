@@ -92,6 +92,15 @@ def test_query_secrets_cover_underscore_keys_basic_auth_and_uri_userinfo():
         assert "[redacted-secret]" in scrubbed
 
 
+def test_short_quoted_secret_does_not_swallow_the_next_credential():
+    scrubbed = zvec_policy.redact_shadow_value(
+        'password="a" api_key="SUPERSECRET1234567890"', "query"
+    )
+
+    assert "SUPERSECRET1234567890" not in scrubbed
+    assert scrubbed.count("[redacted-secret]") == 2
+
+
 def test_unterminated_quoted_secret_stays_linear():
     """A user-controlled query must not trigger catastrophic backtracking."""
     query = 'password="' + "\\" * 2000

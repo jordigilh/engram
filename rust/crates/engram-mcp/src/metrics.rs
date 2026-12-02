@@ -4,8 +4,6 @@
 //! `gateway-calls.jsonl`. The log is observational: a missing or unwritable
 //! path degrades to a stderr warning and must never fail the call it observes.
 
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -13,13 +11,17 @@ use chrono::Utc;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::log_rotation::{append_jsonl, timestamp, RetentionPolicy};
 use crate::shaping::json_truthy;
 
 /// Environment override for the metrics file path.
 pub const METRICS_LOG_ENV: &str = "ENGRAM_METRICS_LOG";
+/// Stable schema version for `gateway-calls.jsonl`.
+pub const GATEWAY_CALLS_SCHEMA_VERSION: &str = "gateway-calls.v1";
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 struct GatewayCall {
+    schema_version: &'static str,
     ts: String,
     project: String,
     backend: String,
@@ -33,24 +35,37 @@ struct GatewayCall {
 #[derive(Debug, Clone)]
 pub struct MetricsLog {
     path: PathBuf,
+    policy: RetentionPolicy,
 }
 
 impl MetricsLog {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            policy: RetentionPolicy::default(),
+        }
+    }
+
+    pub fn with_policy(path: impl Into<PathBuf>, policy: RetentionPolicy) -> Self {
+        Self {
+            path: path.into(),
+            policy,
+        }
     }
 
     /// `$ENGRAM_METRICS_LOG`, else `$HOME/.engram/logs/gateway-calls.jsonl`.
     pub fn from_environment() -> Option<Self> {
+        let policy = RetentionPolicy::from_environment();
         if let Some(path) = std::env::var_os(METRICS_LOG_ENV) {
             let path = PathBuf::from(path);
             if !path.as_os_str().is_empty() {
-                return Some(Self::new(path));
+                return Some(Self::with_policy(path, policy));
             }
         }
         let home = std::env::var_os("HOME")?;
-        Some(Self::new(
+        Some(Self::with_policy(
             PathBuf::from(home).join(".engram/logs/gateway-calls.jsonl"),
+            policy,
         ))
     }
 
@@ -63,7 +78,8 @@ impl MetricsLog {
     pub fn record_result(&self, project: &str, backend: &str, tool: &str, result: &Value) {
         let text = extract_result_text(result);
         let entry = GatewayCall {
-            ts: timestamp(),
+            schema_version: GATEWAY_CALLS_SCHEMA_VERSION,
+            ts: timestamp(Utc::now()),
             project: project.to_string(),
             backend: backend.to_string(),
             tool: tool.to_string(),
@@ -78,7 +94,8 @@ impl MetricsLog {
     /// never existed, so there is nothing to count.
     pub fn record_error(&self, project: &str, backend: &str, tool: &str) {
         let entry = GatewayCall {
-            ts: timestamp(),
+            schema_version: GATEWAY_CALLS_SCHEMA_VERSION,
+            ts: timestamp(Utc::now()),
             project: project.to_string(),
             backend: backend.to_string(),
             tool: tool.to_string(),
@@ -90,38 +107,13 @@ impl MetricsLog {
     }
 
     fn append(&self, entry: &GatewayCall) {
-        let line = match serde_json::to_string(entry) {
-            Ok(line) => line,
-            Err(error) => {
-                eprintln!("engram-mcp: cannot serialize gateway call metric: {error}");
-                return;
-            }
-        };
-        if let Some(parent) = self.path.parent() {
-            if let Err(error) = std::fs::create_dir_all(parent) {
-                eprintln!(
-                    "engram-mcp: failed to create gateway metrics dir {}: {error}",
-                    parent.display()
-                );
-                return;
-            }
-        }
-        let write = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .and_then(|mut file| writeln!(file, "{line}"));
-        if let Err(error) = write {
+        if let Err(error) = append_jsonl(&self.path, entry, &self.policy, Utc::now()) {
             eprintln!(
                 "engram-mcp: failed to write gateway call metrics to {}: {error}",
                 self.path.display()
             );
         }
     }
-}
-
-fn timestamp() -> String {
-    Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string()
 }
 
 /// Concatenate every `type: "text"` content item, matching Python's
@@ -216,6 +208,8 @@ mod tests {
         );
         let line = std::fs::read_to_string(log.path()).expect("log");
         let entry: serde_json::Value = serde_json::from_str(line.trim()).expect("json");
+        assert_eq!(entry["schema_version"], GATEWAY_CALLS_SCHEMA_VERSION);
+        assert!(entry["ts"].as_str().unwrap().ends_with('Z'));
         assert_eq!(entry["result_chars"], 5);
         assert_eq!(entry["project"], "demo");
         assert_eq!(entry["backend"], "docs");
@@ -244,6 +238,38 @@ mod tests {
             "demo_recall",
             &json!({"content": [{"type": "text", "text": "ok"}]}),
         );
+    }
+
+    #[test]
+    fn metrics_log_reads_environment_path_and_policy() {
+        let previous_path = std::env::var_os(METRICS_LOG_ENV);
+        let previous_max = std::env::var_os("ENGRAM_LOG_MAX_BYTES");
+        std::env::set_var(METRICS_LOG_ENV, temp_path("environment"));
+        std::env::set_var("ENGRAM_LOG_MAX_BYTES", "2048");
+        let log = MetricsLog::from_environment().expect("environment metrics");
+        assert_eq!(log.path(), temp_path("environment"));
+        assert_eq!(log.policy.max_family_bytes, 2048);
+        match previous_path {
+            Some(value) => std::env::set_var(METRICS_LOG_ENV, value),
+            None => std::env::remove_var(METRICS_LOG_ENV),
+        }
+        match previous_max {
+            Some(value) => std::env::set_var("ENGRAM_LOG_MAX_BYTES", value),
+            None => std::env::remove_var("ENGRAM_LOG_MAX_BYTES"),
+        }
+    }
+
+    #[test]
+    fn with_policy_keeps_the_custom_bound() {
+        let log = MetricsLog::with_policy(
+            temp_path("policy"),
+            RetentionPolicy {
+                max_family_bytes: 123,
+                retention_days: 1,
+            },
+        );
+        assert_eq!(log.policy.max_family_bytes, 123);
+        assert_eq!(log.policy.retention_days, 1);
     }
 
     #[test]

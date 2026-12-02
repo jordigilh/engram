@@ -92,7 +92,8 @@ un-redacted response for every backend it proxies:
 Each line contains:
 ```json
 {
-  "ts": "2026-08-30T15:30:00",
+  "schema_version": "gateway-calls.v1",
+  "ts": "2026-08-30T15:30:00Z",
   "project": "praxis-grid",
   "backend": "docs",
   "tool": "docs_recall",
@@ -101,6 +102,9 @@ Each line contains:
   "est_tokens": 287
 }
 ```
+
+The Rust gateway covers this format at 300 MiB / 30 days per family; see
+[LOG_RETENTION.md](LOG_RETENTION.md).
 
 `est_tokens` is a **tiktoken (cl100k_base) estimate**, not an exact billed
 count: Anthropic doesn't publish an open tokenizer, so this is the closest

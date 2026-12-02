@@ -552,10 +552,11 @@ async fn tools_call_appends_a_gateway_metric_line() {
     assert_eq!(entry["project"], "alpha");
     assert_eq!(entry["backend"], "docs");
     assert_eq!(entry["tool"], "docs_recall");
+    assert_eq!(entry["schema_version"], "gateway-calls.v1");
     assert_eq!(entry["is_error"], false);
     assert_eq!(entry["result_chars"], 5);
     assert!(entry["est_tokens"].as_u64().unwrap() > 0);
-    assert_eq!(entry["ts"].as_str().unwrap().len(), 19);
+    assert!(entry["ts"].as_str().unwrap().ends_with('Z'));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

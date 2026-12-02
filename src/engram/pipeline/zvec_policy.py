@@ -47,7 +47,7 @@ ZVEC_WORKSPACE_READ_TOOLS = frozenset(
 _SHADOW_REDACTED_KEYS = frozenset(
     {"content", "data", "response", "source", "snippet", "text", "vector"}
 )
-_SHADOW_QUERY_KEYS = frozenset({"query", "queries"})
+_SHADOW_QUERY_KEYS = frozenset({"query", "queries", "fts"})
 SHADOW_SCHEMA_VERSION = "zvec-cocoindex-shadow.v2"
 SHADOW_REDACTION_POLICY = "query-clear-response-redacted-v2"
 _SECRET_REDACTION = "[redacted-secret]"
@@ -55,8 +55,10 @@ _SECRET_REDACTION = "[redacted-secret]"
 # in "token budget" remains query text, while an assigned value does not.
 _CREDENTIAL_KEY = (
     r"(?:[A-Za-z0-9]+[_-])*(?:api[_-]?key|access[_-]?token|"
-    r"secret(?:[_-][A-Za-z0-9]+)*|password|passwd)"
-    r"|[a-z0-9]+(?:Password|Secret|ApiKey|AccessToken)"
+    r"secret(?:[_-][A-Za-z0-9]+)*|password|passwd|pwd)"
+    # Camel-case keys are matched case-sensitively so a benign word such as
+    # "monkey" cannot be mistaken for a credential key.
+    r"|[a-z0-9]+(?:(?-i:Password|Secret|Token|Key|ApiKey|AccessToken))"
 )
 _QUOTED_ASSIGNMENT = (
     r"(?i)(?<![A-Za-z0-9])("

@@ -22,6 +22,7 @@ def test_redaction_keeps_query_text_and_redacts_content_and_response():
     """AU-12 / ASVS 16.1.1: query mix is auditable without source bodies."""
     assert zvec_policy.redact_shadow_value("resource normalization", "query") == "resource normalization"
     assert zvec_policy.redact_shadow_value(["a", "b"], "queries") == ["a", "b"]
+    assert zvec_policy.redact_shadow_value("clientSecret=abcd1234", "fts") == "clientSecret=[redacted-secret]"
     assert zvec_policy.redact_shadow_value(["a", "b"], "content") == {"redacted": True, "items": 2}
     assert zvec_policy.redact_shadow_value(("a",), "response") == {"redacted": True, "items": 1}
     assert zvec_policy.redact_shadow_value(("a",)) == ["a"]
@@ -64,6 +65,13 @@ def test_query_secrets_cover_underscore_keys_basic_auth_and_uri_userinfo():
         "dbPassword=hunter2": "hunter2",
         "clientSecret=abcd1234": "abcd1234",
         "myApiKey=abcd1234": "abcd1234",
+        "apiToken=abcd1234": "abcd1234",
+        "authToken=abcd1234": "abcd1234",
+        "refreshToken=abcd1234": "abcd1234",
+        "sessionToken=abcd1234": "abcd1234",
+        "secretKey=abcd1234": "abcd1234",
+        "privateKey=abcd1234": "abcd1234",
+        "pwd=abcd1234": "abcd1234",
         "HTTPS://user:pass@host/x": "user:pass",
         "Postgres://user:pass@host/db": "user:pass",
     }

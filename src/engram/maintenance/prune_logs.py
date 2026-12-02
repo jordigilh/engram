@@ -358,7 +358,9 @@ def main(argv: list[str] | None = None) -> int:
         SERVICE_INCLUDE_GLOBS if args.include_service_logs else ()
     )
     includes = tuple(args.include) if args.include else base_includes
-    excludes = tuple(args.exclude) if args.exclude else DEFAULT_EXCLUDE_GLOBS
+    # Hard exclusions are additive: an operator-supplied exclude narrows
+    # scope but can never re-enable deletion of functional state files.
+    excludes = DEFAULT_EXCLUDE_GLOBS + tuple(args.exclude or ())
     actions = build_plan(
         pathlib.Path(args.log_dir), policy=policy, includes=includes, excludes=excludes
     )

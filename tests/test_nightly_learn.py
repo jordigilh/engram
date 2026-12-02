@@ -1447,3 +1447,27 @@ def test_effectiveness_report_is_versioned_and_rotated(nightly_learn, tmp_path, 
     records = [json.loads(line) for item in files for line in item.read_text().splitlines() if line]
     assert records
     assert all(record["schema_version"] == "effectiveness-report.v1" for record in records)
+
+
+def test_backfilled_historical_date_is_retained_by_creation_time(nightly_learn, tmp_path, monkeypatch):
+    """A backfilled report keeps its historical `date` for aggregation but is
+    aged by `ts` (when written), so the next append cannot erase it."""
+    from engram.pipeline.log_rotation import RetentionPolicy, family_files
+
+    path = tmp_path / "effectiveness-report.jsonl"
+    monkeypatch.setattr(nightly_learn, "EFFECTIVENESS_LOG", path)
+    monkeypatch.setattr(
+        nightly_learn, "EFFECTIVENESS_LOG_POLICY", RetentionPolicy(retention_days=30)
+    )
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+
+    nightly_learn.write_effectiveness_report({"date": "2026-06-28", "n": "backfill"}, now=now)
+    nightly_learn.write_effectiveness_report({"date": "2026-12-01", "n": "fresh"}, now=now)
+
+    records = [
+        json.loads(line)
+        for item in family_files(path)
+        for line in item.read_text().splitlines()
+        if line
+    ]
+    assert [record["n"] for record in records] == ["backfill", "fresh"]

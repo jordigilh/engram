@@ -138,6 +138,22 @@ def test_idle_active_file_is_dropped_when_older_than_retention(tmp_path):
     assert records == [{"n": 1}]
 
 
+def test_old_mtime_with_fresh_records_is_not_deleted(tmp_path):
+    """A restored/copied file can have an old mtime but fresh records."""
+    path = tmp_path / "calls.jsonl"
+    now = datetime(2026, 3, 1, tzinfo=timezone.utc)
+    path.write_text(json.dumps({"ts": now.isoformat(), "n": 1}) + "\n")
+    stale = (now - timedelta(days=45)).timestamp()
+    os.utime(path, (stale, stale))
+
+    log_rotation.append_jsonl(path, {"ts": now.isoformat(), "n": 2}, now=now)
+
+    assert _read_records(path) == [
+        {"ts": now.isoformat(), "n": 1},
+        {"ts": now.isoformat(), "n": 2},
+    ]
+
+
 def test_sparse_active_file_drops_expired_records_by_record_time(tmp_path):
     """AU-11: a sub-cap active file cannot stretch retention just because it
     still receives occasional writes."""

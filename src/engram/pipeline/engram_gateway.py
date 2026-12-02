@@ -549,6 +549,31 @@ def _log_gateway_call(
     except OSError:
         log.warning("failed to write gateway call metrics for %r/%r", backend, tool, exc_info=True)
 
+
+async def _log_gateway_call_async(
+    *,
+    project: str | None,
+    backend: str,
+    tool: str,
+    is_error: bool,
+    result_chars: int,
+    est_tokens: int,
+) -> None:
+    """Keep rotation/compaction off the MCP event loop.
+
+    Rotation may rewrite a bounded file under a cross-process lock; that must
+    never stall concurrent tool calls (issue #279 review).
+    """
+    await asyncio.to_thread(
+        _log_gateway_call,
+        project=project,
+        backend=backend,
+        tool=tool,
+        is_error=is_error,
+        result_chars=result_chars,
+        est_tokens=est_tokens,
+    )
+
 # Backend keys whose tool names collide across families (both are the same
 # hindsight-api backend type, just pointed at a different bank) and
 # therefore need disambiguating. Anything not in this set (code, serena)
@@ -1041,7 +1066,7 @@ async def handle_tools_call(
         except Exception as exc:  # noqa: BLE001 - clean tool error
             detail = _format_exception(exc)
             log.warning("search_for_pattern failed: %s", detail)
-            _log_gateway_call(
+            await _log_gateway_call_async(
                 project=project, backend=backend_key, tool=tool_name,
                 is_error=True, result_chars=0, est_tokens=0,
             )
@@ -1052,7 +1077,7 @@ async def handle_tools_call(
             result, int(arguments.get("max_answer_chars") or -1)
         )
         result_text = _extract_result_text(result)
-        _log_gateway_call(
+        await _log_gateway_call_async(
             project=project, backend=backend_key, tool=tool_name,
             is_error=bool(result.get("isError")),
             result_chars=len(result_text),
@@ -1072,7 +1097,7 @@ async def handle_tools_call(
     except Exception as exc:  # noqa: BLE001 - degrade to a clean tool error, don't crash the gateway
         detail = _format_exception(exc)
         log.warning("backend %r failed on tools/call(%r): %s", backend_key, raw_name, detail)
-        _log_gateway_call(
+        await _log_gateway_call_async(
             project=project, backend=backend_key, tool=tool_name,
             is_error=True, result_chars=0, est_tokens=0,
         )

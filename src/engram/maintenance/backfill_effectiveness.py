@@ -112,7 +112,12 @@ def backfill_one(project: str, json_path: Path, dry_run: bool) -> bool:
     return True
 
 
-def dedupe_effectiveness_log(since: date, until: date, pre_backfill_line_count: int) -> None:
+def dedupe_effectiveness_log(
+    since: date,
+    until: date,
+    pre_backfill_line_count: int,
+    pre_inode: int | None = None,
+) -> None:
     """Drop stale pre-backfill entries for the backfilled date range.
 
     analyze_mcp_effectiveness() appends a fresh, correctly-dated entry to
@@ -121,10 +126,21 @@ def dedupe_effectiveness_log(since: date, until: date, pre_backfill_line_count: 
     that mark for a date in [since, until] is a stale duplicate superseded by
     a fresh one and can be dropped, so the log converges back to one entry
     per project per date instead of accumulating both old and new versions.
+
+    Rotation/compaction can replace the file mid-run; line indexes then no
+    longer describe the same file. Skip the rewrite in that case rather than
+    dropping fresh lines or resurrecting archived ones.
     """
     log_path = nl.EFFECTIVENESS_LOG
     if not log_path.exists():
         return
+    if pre_inode is not None:
+        try:
+            if log_path.stat().st_ino != pre_inode:
+                print(f"\nSkipped dedupe for {log_path.name}: file rotated during backfill.")
+                return
+        except OSError:
+            return
     with open(log_path) as f:
         lines = f.readlines()
 
@@ -163,7 +179,9 @@ def main():
     until = date.fromisoformat(args.until) if args.until else date.today() - timedelta(days=1)
 
     pre_backfill_line_count = 0
+    pre_inode: int | None = None
     if nl.EFFECTIVENESS_LOG.exists():
+        pre_inode = nl.EFFECTIVENESS_LOG.stat().st_ino
         with open(nl.EFFECTIVENESS_LOG) as f:
             pre_backfill_line_count = sum(1 for _ in f)
 
@@ -177,7 +195,7 @@ def main():
             d += timedelta(days=1)
 
     if not args.dry_run:
-        dedupe_effectiveness_log(since, until, pre_backfill_line_count)
+        dedupe_effectiveness_log(since, until, pre_backfill_line_count, pre_inode)
 
 
 if __name__ == "__main__":

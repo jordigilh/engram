@@ -261,40 +261,48 @@ def _repair_torn_tail(path: pathlib.Path) -> None:
         return
     if size == 0:
         return
-    with path.open("rb+") as stream:
-        stream.seek(size - 1)
-        if stream.read(1) == b"\n":
-            return
-        position = size
-        new_size = 0
-        while position > 0:
-            start = max(0, position - 8192)
-            stream.seek(start)
-            chunk = stream.read(position - start)
-            newline = chunk.rfind(b"\n")
-            if newline >= 0:
-                new_size = start + newline + 1
-                break
-            position = start
-        stream.truncate(new_size)
+    try:
+        with path.open("rb+") as stream:
+            stream.seek(size - 1)
+            if stream.read(1) == b"\n":
+                return
+            position = size
+            new_size = 0
+            while position > 0:
+                start = max(0, position - 8192)
+                stream.seek(start)
+                chunk = stream.read(position - start)
+                newline = chunk.rfind(b"\n")
+                if newline >= 0:
+                    new_size = start + newline + 1
+                    break
+                position = start
+            stream.truncate(new_size)
+    except FileNotFoundError:
+        # A concurrent cleanup removed the active file between stat and open.
+        return
 
 
 def _prune_expired(path: pathlib.Path, policy: RetentionPolicy, now: datetime) -> None:
     cutoff = now - policy.retention
     if path.exists():
         try:
-            if datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc) < cutoff:
-                # A file not written to for the whole retention window contains
-                # only records older than the window; dropping it is the age
-                # bound doing its job, not an interrupted rotation.
-                path.unlink()
-            else:
-                oldest = _first_record_time(path)
-                if oldest is not None and oldest < cutoff:
+            mtime_expired = (
+                datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc) < cutoff
+            )
+            oldest = _first_record_time(path)
+            if oldest is not None:
+                if oldest < cutoff:
                     # Sparse traffic can leave sub-cap records in the active
                     # file for longer than the window; enforce the bound per
                     # record, not just per archive.
                     _drop_expired_records(path, cutoff)
+                # Fresh records win over an old mtime (for example a
+                # restored/copied file), so do not delete on mtime alone.
+            elif mtime_expired:
+                # No timestamp field: an idle file older than the whole
+                # window contains only records older than the window.
+                path.unlink()
         except OSError:
             pass
     for archive in _archive_files(path):

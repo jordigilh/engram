@@ -141,6 +141,20 @@ def test_symlinks_are_ignored(tmp_path):
     assert target.exists()
 
 
+def test_custom_exclude_cannot_disable_hard_state_exclusions(tmp_path):
+    queue = tmp_path / "fallback-retained.jsonl"
+    queue.write_text("{}\n")
+    managed = tmp_path / "gateway-calls.jsonl"
+    managed.write_text("{}\n")
+    now = datetime(2026, 2, 1, tzinfo=timezone.utc)
+    for path in (queue, managed):
+        _set_mtime(path, now - timedelta(days=31))
+
+    actions = prune_logs.build_plan(tmp_path, now=now, excludes=("*.bak*",))
+
+    assert [pathlib.Path(action.path).name for action in actions] == [managed.name]
+
+
 def test_service_logs_require_explicit_opt_in(tmp_path):
     service = tmp_path / "hindsight-stdout-blue.log"
     service.write_text("noise\n")

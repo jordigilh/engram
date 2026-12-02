@@ -1362,12 +1362,22 @@ EFFECTIVENESS_LOG_POLICY = DEFAULT_RETENTION_POLICY
 
 
 def write_effectiveness_report(report: dict, *, now: datetime | None = None) -> None:
-    """Append one bounded effectiveness record (AU-11 retention)."""
+    """Append one bounded effectiveness record (AU-11 retention).
+
+    ``ts`` is the record creation time. Backfilled reports keep their
+    historical ``date`` for aggregation but are retained from when they were
+    actually written, so a backfill cannot be erased by the next append.
+    """
+    moment = now or _utcnow()
     _append_jsonl(
         EFFECTIVENESS_LOG,
-        {**report, "schema_version": EFFECTIVENESS_SCHEMA_VERSION},
+        {
+            **report,
+            "schema_version": EFFECTIVENESS_SCHEMA_VERSION,
+            "ts": moment.isoformat(),
+        },
         policy=EFFECTIVENESS_LOG_POLICY,
-        now=now or _utcnow(),
+        now=moment,
     )
 
 

@@ -287,7 +287,9 @@ backout before dropping anything.
   `git-sync` app **before** enabling native pulls on the same roots so both
   processes never pull one checkout.
 - Rollback to the last Python artifact is documented and tested, or the window
-  is explicitly closed.
+  is explicitly closed. The G6 record is
+  `docs/audits/2026-12-01-274-rollback-rehearsal.md`; the window stays open
+  until a live multi-source switch-back passes before #232.
 
 ## Open risks
 

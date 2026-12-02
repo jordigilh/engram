@@ -214,29 +214,29 @@ Assistant: Good, the filesystem is still accessible even though the IDE workspac
 - **New statement**: Assistant: You're right — I apologize for the confusion. This session's workspace is:
 
 ```
-/Users/jgil/go/src/github.com/jordigilh/kubernaut-v1.5  [main]
+$HOME/src/kubernaut-v1.5  [main]
 ```
 
 But I've been running all commands in:
 
 ```
-/Users/jgil/go/src/github.com/jordigilh/kubernaut  [feat/1196-af-e2e-coverage]
+$HOME/src/kubernaut  [feat/1196-af-e2e-coverage]
 ```
 
 That's a completely diff
 
 Assistant: This worktree is on `main` and is significantly behind. The `feat/1189-fp-af-integration` branch with all the prior v1.0 work lives in the other repo (`kubernaut`).
 
-Should I move this agent to the correct worktree (`/Users/jgil/go/src/github.com/jordigilh/kubernaut`) where the 1189 branch and all t
+Should I move this agent to the correct worktree (`$HOME/src/kubernaut`) where the 1189 branch and all t
 
 [CORRECTION] User: then why did you run the commands against the wrong directory?
 
-Assistant: That was my mistake. The workspace path in the session metadata clearly says `/Users/jgil/go/src/github.com/jordigilh/kubernaut-v1.5`, and I ignored it. I carried over paths from the conversation summary (`kubernaut`) without verifying they matched the actual workspace root.
+Assistant: That was my mistake. The workspace path in the session metadata clearly says `$HOME/src/kubernaut-v1.5`, and I ignored it. I carried over paths from the conversation summary (`kubernaut`) without verifying they matched the actual workspace root.
 
 I should have checked t
 
 User: yes
-- **Conflicts with**: Assistant ran commands in wrong directory (/Users/jgil/go/src/github.com/jordigilh/kubernaut) instead of session workspace (/Users/jgil/go/src/github.com/jordigilh/kubernaut-v1.5). | When: Friday, July 31, 2026 | Involving: Assistant, user (jgil) | Assistant ignored workspace path in session metadata and carried over paths from conversation summary without verification.
+- **Conflicts with**: Assistant ran commands in wrong directory ($HOME/src/kubernaut) instead of session workspace ($HOME/src/kubernaut-v1.5). | When: Friday, July 31, 2026 | Involving: Assistant, user (jgil) | Assistant ignored workspace path in session metadata and carried over paths from conversation summary without verification.
 - **Conflicting memory_id**: `742c4658-ecaa-4a9e-b515-a69a0522ade3`
 - **Conflicting document_id**: `transcript-19d0d20a-59ac-4b46-a8f0-b074ba64100d-wb97e57eba0c68358`
 - **Explanation**: Memory [2] says the assistant ran commands in the wrong directory (kubernaut instead of kubernaut-v1.5), but the new statement says the session workspace is kubernaut-v1.5 and commands were run in kubernaut — which is consistent with memory [2], not contradictory. However, memory [0] says work should be on ../kubernaut (fix/eliminate-e2e-skip-calls branch), which directly contradicts the new statement implying kubernaut-v1.5 is the correct session workspace.

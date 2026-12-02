@@ -358,7 +358,7 @@ layout, when Serena is intentionally run outside the gateway:
 
 ```json
 "serena": {
-  "command": "/Users/jgil/.local/bin/uvx",
+  "command": "uvx",
   "args": [
     "--from", "git+https://github.com/oraios/serena@1bbe53546124c00e4238972f1599a91fbf8c6539",
     "serena", "start-mcp-server",

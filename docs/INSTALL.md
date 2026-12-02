@@ -312,8 +312,7 @@ The native zvec-grep daemon (`io.vectorize.zvec-grep-native`) is the third
 always-on service. It runs on zg's default home (`$HOME/.zvec-grep`) and
 deliberately does not set `ZVEC_GREP_HOME`, so every CLI caller reaches the same
 daemon. Install and verify it with `engram-zvec-grep-native install` /
-`engram-zvec-grep-native verify`; the contract, cutover from a private home, and
-rollback are in [Native zvec-grep: the default-home contract](NATIVE_ZVEC_GREP_HOME.md).
+`engram-zvec-grep-native verify`; it is an error to export a private `ZVEC_GREP_HOME` in any wrapper, because CLI callers and the service then resolve different state.
 
 ## 11. Ingest project documentation (Knowledge RAG)
 
@@ -617,8 +616,7 @@ store it with `docs_manual_mental_model` or `issues_manual_mental_model`.
 
 Check that the CLI and the daemon use the same home. The native job resolves
 state from `$HOME/.zvec-grep` with no `ZVEC_GREP_HOME`; a shell or wrapper that
-exports a private home is looking at a different instance. See
-[Native zvec-grep: the default-home contract](NATIVE_ZVEC_GREP_HOME.md).
+exports a private home is looking at a different instance. The service and every CLI caller must resolve the same home.
 
 If the job cannot start because a lock keeps a dead pid, stop the job and run
 `engram-zvec-grep-native lock-repair --confirm-dead-lock`. The legacy path is

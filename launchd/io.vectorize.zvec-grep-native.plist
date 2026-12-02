@@ -8,8 +8,7 @@
          (__HOME__/.zvec-grep) and deliberately does NOT set ZVEC_GREP_HOME,
          so every CLI caller resolves the same daemon state without any env
          propagation. A deliberately isolated second daemon must set
-         ZVEC_GREP_HOME explicitly AND a distinct listen port; see
-         docs/NATIVE_ZVEC_GREP_HOME.md. Install with engram-zvec-grep-native
+         ZVEC_GREP_HOME explicitly AND a distinct listen port; install with engram-zvec-grep-native
          install; never hand-edit the deployed copy. -->
     <key>ProgramArguments</key>
     <array>

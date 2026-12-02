@@ -2903,12 +2903,21 @@ mod tests {
         assert!(Arc::ptr_eq(&adapter.supervisor(), &adapter.supervisor()));
     }
 
-    #[test]
-    fn dropping_an_uncommitted_readiness_fence_clears_readiness() {
+    #[tokio::test]
+    async fn dropping_an_uncommitted_readiness_fence_clears_readiness() {
         let runtime = crate::serena_freshness::WorkspaceRuntime::new(
             "/workspace/alpha",
             Arc::new(crate::serena_freshness::ScriptedProbe::new(Vec::new())),
             crate::serena_freshness::WorkspaceRuntimeConfig::default(),
+        );
+        let mut admission = runtime.admit().await.unwrap();
+        runtime
+            .ensure_ready(&mut admission, async { Ok(()) })
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime.phase(),
+            crate::serena_freshness::WorkspacePhase::Ready
         );
         {
             let _fence = ReadinessFence {
@@ -3301,27 +3310,31 @@ mod tests {
         use std::io::{Read, Seek, SeekFrom, Write};
         use std::os::unix::io::AsRawFd;
         let path = std::env::temp_dir().join("engram-mcp-test-port-counter");
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .unwrap();
-        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
-        let mut text = String::new();
-        file.read_to_string(&mut text).unwrap();
-        let mut base = text.trim().parse::<u32>().unwrap_or(20_000);
-        if !(20_000..60_000).contains(&base) {
-            base = 20_000;
+        loop {
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .unwrap();
+            assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
+            let mut text = String::new();
+            file.read_to_string(&mut text).unwrap();
+            let mut base = text.trim().parse::<u32>().unwrap_or(20_000);
+            if !(20_000..49_000).contains(&base) {
+                base = 20_000;
+            }
+            file.set_len(0).unwrap();
+            file.seek(SeekFrom::Start(0)).unwrap();
+            write!(file, "{}", base + 40).unwrap();
+            unsafe {
+                libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+            }
+            if std::net::TcpListener::bind(("127.0.0.1", base as u16)).is_ok() {
+                return base as u16;
+            }
         }
-        file.set_len(0).unwrap();
-        file.seek(SeekFrom::Start(0)).unwrap();
-        write!(file, "{}", base + 40).unwrap();
-        unsafe {
-            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
-        }
-        base as u16
     }
 
     async fn scripted_adapter(

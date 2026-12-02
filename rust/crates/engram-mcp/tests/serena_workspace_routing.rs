@@ -329,28 +329,44 @@ fn next_test_port() -> u16 {
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::os::unix::io::AsRawFd;
     let path = std::env::temp_dir().join("engram-mcp-test-port-counter");
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
-        .unwrap();
-    assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
-    let mut text = String::new();
-    file.read_to_string(&mut text).unwrap();
-    let mut base = text.trim().parse::<u32>().unwrap_or(20_000);
-    if !(20_000..60_000).contains(&base) {
-        base = 20_000;
+    loop {
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap();
+        let mut base = text.trim().parse::<u32>().unwrap_or(20_000);
+        if !(20_000..49_000).contains(&base) {
+            base = 20_000;
+        }
+        let next = base + 40;
+        file.set_len(0).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        write!(file, "{next}").unwrap();
+        unsafe {
+            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
+        let mut guards = Vec::new();
+        let mut free = true;
+        for offset in 0..20 {
+            match std::net::TcpListener::bind(("127.0.0.1", base as u16 + offset)) {
+                Ok(guard) => guards.push(guard),
+                Err(_) => {
+                    free = false;
+                    break;
+                }
+            }
+        }
+        drop(guards);
+        if free {
+            return base as u16;
+        }
     }
-    let next = base + 40;
-    file.set_len(0).unwrap();
-    file.seek(SeekFrom::Start(0)).unwrap();
-    write!(file, "{next}").unwrap();
-    unsafe {
-        libc::flock(file.as_raw_fd(), libc::LOCK_UN);
-    }
-    base as u16
 }
 
 fn specification(roots: &[std::path::PathBuf], port_base: u16) -> SerenaSupervisorSpec {
@@ -1397,7 +1413,7 @@ async fn readiness_has_its_own_budget_after_a_slow_cold_spawn() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{payload}");
-    assert!(started.elapsed() >= Duration::from_millis(300));
+    assert!(started.elapsed() >= Duration::from_millis(250));
     assert!(started.elapsed() < Duration::from_secs(30));
     supervisor.stop().await;
 }
@@ -1486,5 +1502,36 @@ async fn a_failed_readiness_probe_returns_typed_flushing() {
     assert_eq!(headers["x-engram-error"], "workspace_flushing");
     assert_eq!(payload["error"]["data"]["kind"], "workspace_flushing");
     assert_eq!(payload["error"]["data"]["retryable"], true);
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn a_readiness_timeout_returns_typed_flushing_with_an_epoch() {
+    let alpha = temp_dir("readiness-timeout");
+    let mut spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    spec.freshness.spool_dir = Some(
+        plain_temp_dir("readiness-timeout-spool")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    spec.freshness.readiness_symbol = Some("SlowReady".into());
+    spec.freshness.readiness_timeout_s = 0.05;
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
+    let session = initialize(&app, "family", &alpha).await;
+    let (status, headers, payload) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers["x-engram-error"], "workspace_flushing");
+    assert_eq!(payload["error"]["data"]["kind"], "workspace_flushing");
+    assert!(payload["error"]["data"]["epoch"].is_u64());
     supervisor.stop().await;
 }

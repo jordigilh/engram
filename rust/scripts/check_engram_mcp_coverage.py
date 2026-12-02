@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Coverage gate for the engram-mcp Serena routing/freshness slices.
 
-The aggregate and `serena.rs` percentages use llvm-cov's own line summary.
-`serena_freshness.rs` also gets a production-only gate: llvm-cov includes
+Both Serena modules use a production-only gate: llvm-cov includes
 `#[cfg(test)]` modules, which can hide a production regression when the test
 code itself is large. The production slice ends at the first `#[cfg(test)]`
-item (test support and test modules follow the production functions).
+item (test support and test modules follow the production functions). The gate
+also rejects a test-only `fn` placed before the test module, because that would
+silently truncate the production slice.
 
 Usage: check_engram_mcp_coverage.py <llvm-cov.json>
 """
@@ -24,6 +25,15 @@ def production_coverage(file: dict) -> tuple[int, int, float]:
     for index, line in enumerate(source):
         if line.strip() == "#[cfg(test)]":
             cutoff = index + 1
+            following = next(
+                (candidate.strip() for candidate in source[index + 1 :] if candidate.strip()),
+                "",
+            )
+            if following.startswith(("fn ", "pub fn ")):
+                raise SystemExit(
+                    f"{path}: test-only function at line {index + 2} sits before "
+                    "the test module and would truncate production coverage"
+                )
             break
     line_counts: dict[int, int] = {}
     for segment in file["segments"]:

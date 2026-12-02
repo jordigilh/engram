@@ -76,12 +76,13 @@ Do not run a second hand-started gateway on either port.
 
 Restarting either gateway process invalidates the existing MCP client
 connection/session. OpenCode or OpenChamber clients must reconnect the Engram
-entry from `/mcps` (or reload the client session) after `8896` is healthy.
-Until then, code-navigation calls may report `MCP server "engram" is not
-connected` or `ConnectionRefused` even though the restarted gateway is
-working. That client-side stale/disconnected state is distinct from a gateway
-tool result such as `backend 'host' failed:`; verify the route with a POST
-`tools/list` before diagnosing backend or zvec failures.
+entry from `/mcps` (or reload the client session) after the gateway they use is
+healthy: `8898` for a native install, `8896` only when fronting through this
+container. Until then, code-navigation calls may report
+`MCP server "engram" is not connected` or `ConnectionRefused` even though the
+restarted gateway is working. That client-side stale/disconnected state is
+distinct from a gateway tool result such as `backend 'host' failed:`; verify the
+route with a POST `tools/list` before diagnosing backend or zvec failures.
 
 The runtime image remains stateless. The TOML file contains deployment-specific
 routing only; keep it under `~/.engram/runtime/` alongside the host config,

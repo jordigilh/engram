@@ -7,6 +7,10 @@ Target: replace the Python `engram-gateway` on `127.0.0.1:8898` with
 > `io.vectorize.engram-mcp`; all 22 routes were re-verified after the switch.
 > The Python plist remains installed for rollback. This did **not** remove the
 > rest of the Python runtime; see #232.
+>
+> **Serena hop (#289):** the same `engram-mcp` now owns per-workspace Serena
+> processes. See [`SERENA_MULTIPLEX_CUTOVER.md`](SERENA_MULTIPLEX_CUTOVER.md)
+> for the multiplex removal, parity gate, soak, and documented rollback.
 
 ## Preconditions
 

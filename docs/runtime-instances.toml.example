@@ -41,7 +41,12 @@ timeout_seconds = 180
 
 [instances."my-project".backends.serena]
 kind = "http"
-url = "http://host.containers.internal:8893/mcp/my-project"
+# The host Rust gateway (:8898) owns the per-workspace Serena supervisor after
+# #289. It binds loopback only; expose it to the container through the host
+# bridge in docs/RUNTIME_IMAGE.md (socat on 18898), or use host networking.
+# The Python multiplex (:8893) is rollback-only and must not be installed for a
+# fresh topology.
+url = "http://host.containers.internal:18898/mcp/my-project"
 workspace_routing = true
 
 # Optional HTTP headers for backends that require them. Keep actual secrets in

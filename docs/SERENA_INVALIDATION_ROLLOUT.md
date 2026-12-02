@@ -4,6 +4,13 @@ Companion to `docs/SERENA_PER_WORKSPACE_INVALIDATION.md` (issue #204).
 Deployment-specific paths, tokens, plists, and service labels stay outside this
 repository; this is the ordered procedure and the pass/fail checks.
 
+> **Status after #289:** the Rust supervisor is the canonical topology. This
+> document remains the hook-relink and typed-error verification procedure; the
+> Python multiplex commands in sections 2, 5, and 6 are **rollback-only** after
+> `docs/SERENA_MULTIPLEX_CUTOVER.md` executes. A fresh install configures
+> `[instances.*.backends.serena]` with the supervisor form and does not start
+> the Python multiplex or a standalone liveness watchdog.
+
 ## 1. Preconditions
 
 - Target a Serena main / 2.2.0 build, not 2.1.0: the SIGTERM symbol-cache
@@ -14,10 +21,11 @@ repository; this is the ordered procedure and the pass/fail checks.
   Serena in-process (Apache-2.0 process boundary).
 - The deployed Serena build exposes `restart_language_server` in the context
   used by the multiplex. Startup fails closed if it does not.
-- A process-level liveness watchdog runs against the shared daemon, with a
-  recovery command that **SIGKILLs** the hung process before launchd/systemd
-  restarts it. The 2026-11-22 stack sample is a process-wide GIL/asyncio-dealloc
-  stall; `restart_language_server` and SIGTERM do not recover it.
+- Request-level liveness is owned by the Rust supervisor (#288) in the final
+  topology: every spawn/reuse runs a bounded MCP `initialize`, and a
+  hung-but-listening child is killed and replaced. A standalone
+  `serena_liveness` watchdog is rollback-only and must not be installed on a
+  fresh host.
 - A dedicated invalidation token file exists with `0600` permissions.
 - The spool directory and `<spool>/.state` are writable by both the git hooks
   and the multiplex user.
@@ -49,9 +57,13 @@ AC1 is not met by this topology under concurrent use.
 
 The epoch fence and typed contracts are independent of this topology choice.
 
-## 2. Deploy the multiplex (shadow)
+## 2. Rollback-only: deploy the Python multiplex (shadow)
 
-Start the new multiplex with per-workspace endpoints and a readiness probe:
+> **Do not run this for the final Rust topology.** This procedure restores the
+> Python multiplex during the documented rollback window. A fresh install uses
+> the Rust supervisor in `docs/SERENA_MULTIPLEX_CUTOVER.md` instead.
+
+Start the legacy multiplex with per-workspace endpoints and a readiness probe:
 
 ```text
 --allowed-root <canonical-root>            # repeat per family root
@@ -105,17 +117,19 @@ Also check:
 - A hung-but-listening Serena is recycled after the liveness probe timeout.
 - `/admin/recover` with a held git lock is refused unless `force` is set.
 
-## 5. Enforce
+## 5. Rollback-only: enforce
+
+> **Rollback path only.** The Rust supervisor does not use this flag.
 
 Flip `--require-workspace enforce`. Verify criteria 1–4 again. Then remove the
 legacy restart scripts from the deployment after one release.
 
-## 6. Rollback
+## 6. Rollback (Python multiplex window only)
 
 - Relink the previously generated restart-variant hooks.
-- Restart the multiplex with `--upstream-mode=shared` and
-  `--allow-shared-invalidation` only if emergency migration is required (this
-  mode does not claim criterion 1).
+- Restart the multiplex with
+  `--upstream-url http://127.0.0.1:8892/mcp --allow-shared-invalidation` only
+  if emergency migration is required (this mode does not claim criterion 1).
 - Drain or archive the spool and reset workspace state/epochs so stale
   `git_active` state does not leak into the legacy path.
 

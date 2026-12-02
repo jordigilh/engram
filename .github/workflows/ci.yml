@@ -39,6 +39,10 @@ jobs:
           # The native zvec-grep deployment path (#249) is deterministic
           # business logic: rendering, fail-closed preflight, verify, uninstall.
           coverage report --include='*/src/engram/deploy/zvec_grep_native.py' --fail-under=90
+          # Serena cutover tooling (#289): parity allowlisting and the
+          # rollback artifact are business-critical deployment contracts.
+          coverage report --include='*/src/engram/deploy/serena_parity.py' --fail-under=90
+          coverage report --include='*/src/engram/deploy/serena_cutover_artifact.py' --fail-under=90
 
   opencode-plugin-tests:
     runs-on: ubuntu-latest
@@ -61,6 +65,48 @@ jobs:
       - name: Build distributable plugin
         run: bun run build
         working-directory: opencode-plugin
+
+  serena-parity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Install the parity harness runtime
+        run: |
+          pip install -e . --no-deps
+          pip install "starlette==1.10.0" "uvicorn==0.54.0" "httpx==0.29.0"
+
+      - name: Build the Rust gateway
+        working-directory: rust
+        run: cargo build -p engram-mcp --locked
+
+      - name: Python/Rust Serena parity gate (#289)
+        run: |
+          mkdir -p artifacts
+          python -m engram.deploy.serena_parity \
+            --rust-binary rust/target/debug/engram-mcp \
+            --report artifacts/serena-parity.md
+
+      - name: Upload the parity report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: serena-parity-report
+          path: artifacts/serena-parity.md
+          if-no-files-found: warn
 
   rust-mcp:
     runs-on: ubuntu-latest

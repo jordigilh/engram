@@ -208,52 +208,63 @@ journalctl --user -u engram-cocoindex.service -f
 > the direct equivalent of launchd's LaunchAgents starting at login without
 > needing an active terminal session.
 
-## 9. (Optional, Repo Families Only) Shared Serena Daemons + Serena Multiplex
+## 9. (Optional, Repo Families Only) Serena for Shared Families
 
 If you're onboarding a **family of repos under one org that should share one
-code-intelligence backend**, use the shared-daemon guidance in
-[`NEW_PROJECT_SETUP.md`](NEW_PROJECT_SETUP.md#optional-integrations) and
-[`OPENCODE.md`](OPENCODE.md). This section is only the Linux
-(`systemd --user`) command sequence.
+code-intelligence backend**, configure the Rust Serena supervisor from
+[`NEW_PROJECT_SETUP.md`](NEW_PROJECT_SETUP.md#8-configure-workspace-level-mcp)
+and [`OPENCODE.md`](OPENCODE.md). The gateway owns one Serena process per
+authorized workspace; no shared-daemon or multiplex unit is required.
 
 > **Code search is zvec-grep.** The old `cocoindex-code` daemon and its unit
 > template were retired in #214; no `pg_dsn` or CocoIndex database is needed
-> for code search. The remaining units are Serena-only.
+> for code search.
 
-```bash
-cp systemd/engram-serena-kubernaut-family.service ~/.config/systemd/user/
-cp systemd/engram-serena-project-server.service ~/.config/systemd/user/
-cp systemd/engram-serena-multiplex-kubernaut-family.service ~/.config/systemd/user/
-systemctl --user daemon-reload
+> **No Python multiplex on a fresh install (#289).** Do not install
+> `engram-serena-multiplex-kubernaut-family.service` or a
+> `io.vectorize.serena-liveness.*` job. The Python multiplex is rollback-only
+> during the documented soak window; see
+> [`SERENA_MULTIPLEX_CUTOVER.md`](SERENA_MULTIPLEX_CUTOVER.md).
 
-systemctl --user enable --now engram-serena-kubernaut-family.service
-systemctl --user enable --now engram-serena-project-server.service
-systemctl --user enable --now engram-serena-multiplex-kubernaut-family.service
+Add the supervisor block to each route in
+`~/.engram/runtime/native-instances.toml`:
+
+```toml
+[instances."my-repo".backends.serena]
+kind = "http"
+workspace_routing = true
+command = "/path/to/serena"
+args = ["start-mcp-server", "--transport", "streamable-http", "--port", "{port}", "--project", "{workspace}"]
+allowed_roots = ["/absolute/path/to/my-repo"]
+port_base = 19000
+idle_ttl_s = 1800
+max_processes = 3
 ```
 
-The 3 unit files are named/scoped for this project's own repo family
-(`kubernaut`, `kubernaut-operator`, `kubernaut-console`,
-`kubernaut-demo-scenarios`, `kubernaut-v1.6`) — for a
-different family, copy and rename them, and edit each unit's `--project`/
-`ExecStart` args plus the OpenCode plugin's project/branch routes to match. See each
-unit file's own header comments (and the direct-analog `launchd/*.plist`
-they mirror) for the full per-flag rationale.
+The supervisor authorizes an exact `allowed_roots` entry (or a registered
+linked Git worktree) for every `?workspace` request. The plugin sends the
+active checkout as the URL's encoded `workspace` context; unrelated or
+arbitrary descendant paths fail closed.
 
-Register each family repo's multiplex mount through the OpenCode plugin's
-project route and optional `branchRoutes`, as described in
-`docs/OPENCODE.md`. Keep client routing in the shared OpenCode configuration.
-
-Before enabling the systemd unit, edit its `ExecStart` to include one
-`--allowed-root <absolute canonical checkout>` for every family root. The
-plugin sends the active checkout as the URL's encoded `workspace` context;
-registered linked worktrees of those roots are accepted automatically, while
-unrelated or arbitrary descendant paths fail closed.
-
-Verify the daemons are up and correctly isolating per project:
+Verify the catalog and one symbol read through the Rust gateway:
 
 ```bash
-systemctl --user status engram-serena-multiplex-kubernaut-family.service
-journalctl --user -u engram-serena-multiplex-kubernaut-family.service -f
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8898/mcp/<project>
+# The Linux runtime path is scripts/run-engram-runtime.sh (public :8896), or
+# the deployment's own systemd unit for engram-mcp. There is no tracked
+# engram-mcp.service.
+```
+
+**Legacy/rollback only:** the shared Serena and project-server units remain
+shipped for the documented rollback window. Do not install them for a fresh
+Rust topology:
+
+```bash
+# rollback-only, not a fresh install
+# cp systemd/engram-serena-kubernaut-family.service ~/.config/systemd/user/
+# cp systemd/engram-serena-project-server.service ~/.config/systemd/user/
+# systemctl --user enable --now engram-serena-kubernaut-family.service
+# systemctl --user enable --now engram-serena-project-server.service
 ```
 
 For self-healing checkout hooks, use the generic or family templates in

@@ -1,0 +1,40 @@
+# Python rollback registry for the Serena multiplex (issue #289).
+#
+# Use this file only during the documented rollback window in
+# docs/SERENA_MULTIPLEX_CUTOVER.md. The canonical native registry
+# (docs/native-instances.toml.example) is owned by the Rust gateway, which
+# spawns one Serena process per workspace and does not need the Python hop.
+#
+# This form is intentionally the legacy HTTP URL relay so a restored Python
+# multiplex can still be reached by the gateway during rollback. Replace every
+# path/URL with the deployment values. Copy it over
+# ~/.engram/runtime/native-instances.toml after taking a backup (the host
+# gateway plist reads that path); do not keep it as a second live registry.
+
+[instances."my-project".backends.docs]
+kind = "http"
+url = "http://127.0.0.1:8888/mcp/my-project-docs/"
+
+[instances."my-project".backends.issues]
+kind = "http"
+url = "http://127.0.0.1:8888/mcp/my-project-issues/"
+
+[instances."my-project".backends.hindsight]
+kind = "http"
+url = "http://127.0.0.1:8888/mcp/shared-memory/"
+scope_tags = ["my-project"]
+mental_model_ids = ["my-project-methodology"]
+
+[instances."my-project".backends.code]
+kind = "http"
+url = "http://127.0.0.1:7999/mcp"
+headers = { Host = "localhost:7999" }
+timeout_seconds = 300
+
+# Rollback relay: the restored Python multiplex must be listening on this URL
+# before the gateway starts. workspace_routing stays true so the OpenCode
+# plugin's ?workspace context is still authorized and bound.
+[instances."my-project".backends.serena]
+kind = "http"
+url = "http://127.0.0.1:8893/mcp/my-project"
+workspace_routing = true

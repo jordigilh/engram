@@ -13,8 +13,8 @@
 #   - engram-serena-project-server.service (below) must also be running for
 #     query_project to work at all.
 #   - Known limitation: only ONE project can be "active" (full read+write) at
-#     a time -- see engram-serena-multiplex-kubernaut-family.service for the
-#     fix giving every repo full read+write simultaneously.
+#     a time. The Rust per-workspace Serena supervisor (#289) fixes this for
+#     fresh installs; see docs/SERENA_MULTIPLEX_CUTOVER.md.
 #
 # `uvx` here comes from the same `uv` install as INSTALL-linux.md's
 # prerequisites (`curl -LsSf https://astral.sh/uv/install.sh | sh`), which

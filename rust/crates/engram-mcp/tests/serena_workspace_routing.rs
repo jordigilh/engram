@@ -800,18 +800,20 @@ async fn a_real_spawned_process_serves_each_workspace_and_is_reaped() {
     tokio::time::sleep(Duration::from_millis(150)).await;
     let alpha_marker = alpha.file_name().unwrap().to_string_lossy().into_owned();
     let beta_marker = beta.file_name().unwrap().to_string_lossy().into_owned();
-    let leftovers = std::process::Command::new("pgrep")
+    let inspection = std::process::Command::new("pgrep")
         .args([
             "-fl",
             &format!("mock_serena_http.py.*({alpha_marker}|{beta_marker})"),
         ])
         .output()
-        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-        .unwrap_or_default();
-    assert!(
-        leftovers.trim().is_empty(),
-        "orphaned Serena fixtures: {leftovers}"
-    );
+        .expect("pgrep must be available for the orphan check");
+    let leftovers = String::from_utf8_lossy(&inspection.stdout).into_owned();
+    match inspection.status.code() {
+        Some(1) if leftovers.trim().is_empty() => {}
+        Some(0) => panic!("orphaned Serena fixtures: {leftovers}"),
+        Some(code) => panic!("pgrep failed with status {code}: {leftovers}"),
+        None => panic!("pgrep was terminated: {leftovers}"),
+    }
 }
 
 fn git(path: &std::path::Path, args: &[&str]) {

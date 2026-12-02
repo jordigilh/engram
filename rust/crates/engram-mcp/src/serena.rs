@@ -133,18 +133,30 @@ impl WorkspaceAuthorizer for SerenaWorkspaceAuthorizer {
                 "workspace must be an absolute authorized checkout path".into(),
             ));
         }
-        let requested = match std::fs::canonicalize(expand_home(trimmed)) {
-            Ok(path) => path,
-            Err(_) => {
+        let started = std::time::Instant::now();
+        let requested_path = expand_home(trimmed);
+        let canonical = tokio::time::timeout(
+            self.timeout,
+            tokio::task::spawn_blocking(move || std::fs::canonicalize(requested_path).ok()),
+        )
+        .await;
+        let requested = match canonical {
+            Ok(Ok(Some(path))) => path,
+            Ok(Ok(None)) => {
                 return Err(WorkspaceAuthError::Denied(
                     "workspace is outside the configured Serena root allowlist".into(),
                 ))
             }
+            Ok(Err(_)) | Err(_) => return Err(WorkspaceAuthError::Timeout),
         };
         if self.roots.iter().any(|root| root == &requested) {
             return Ok(requested.to_string_lossy().into_owned());
         }
-        match linked_worktree_of(&requested, &self.roots, self.timeout).await {
+        let remaining = self
+            .timeout
+            .saturating_sub(started.elapsed())
+            .max(Duration::from_nanos(1));
+        match linked_worktree_of(&requested, &self.roots, remaining).await {
             Ok(true) => Ok(requested.to_string_lossy().into_owned()),
             Ok(false) => Err(WorkspaceAuthError::Denied(
                 "workspace is outside the configured Serena root allowlist".into(),
@@ -327,17 +339,18 @@ pub struct TokioProcessLauncher;
 
 struct TokioProcess {
     child: tokio::process::Child,
+    pgid: i32,
     exited: bool,
 }
 
 impl TokioProcess {
     fn kill_group(&self, signal: i32) {
-        let pid = self.child.id().unwrap_or(0);
-        if pid > 0 {
+        if self.pgid > 0 {
             // The child is its own process-group leader (`process_group(0)`),
-            // so a negative pid reaps the whole Serena process tree.
+            // so a negative pgid reaps the whole Serena process tree, including
+            // workers that outlived the leader.
             unsafe {
-                libc::kill(-(pid as i32), signal);
+                libc::kill(-self.pgid, signal);
             }
         }
     }
@@ -373,20 +386,22 @@ impl ManagedProcess for TokioProcess {
     }
 
     async fn terminate(&mut self) {
-        if self.has_exited() {
-            return;
-        }
+        // Signal the group even when the leader already exited: a worker may
+        // still own the endpoint after its leader's death.
         self.kill_group(libc::SIGTERM);
-        if tokio::time::timeout(TERMINATE_GRACE, self.child.wait())
-            .await
-            .is_ok()
+        let leader_exited = self.has_exited();
+        if !leader_exited
+            && tokio::time::timeout(TERMINATE_GRACE, self.child.wait())
+                .await
+                .is_err()
         {
-            self.exited = true;
-            return;
+            self.kill_group(libc::SIGKILL);
+            let _ = self.child.start_kill();
+            let _ = self.child.wait().await;
         }
+        // Retain group ownership until the group is gone so a leader-first
+        // exit cannot leave workers behind.
         self.kill_group(libc::SIGKILL);
-        let _ = self.child.start_kill();
-        let _ = self.child.wait().await;
         self.exited = true;
     }
 }
@@ -410,8 +425,10 @@ impl ProcessLauncher for TokioProcessLauncher {
         let child = command
             .spawn()
             .map_err(|error| format!("could not spawn Serena for {}: {error}", spec.workspace))?;
+        let pgid = child.id().unwrap_or(0) as i32;
         Ok(Box::new(TokioProcess {
             child,
+            pgid,
             exited: false,
         }))
     }
@@ -663,14 +680,18 @@ impl SerenaSupervisor {
         if spec.command.is_empty() {
             return Err("Serena supervisor command must not be empty".into());
         }
+        let ready_timeout_s = Duration::try_from_secs_f64(spec.ready_timeout_s)
+            .map_err(|_| "ready_timeout_s must be a usable duration".to_string())?;
+        let liveness_timeout_s = Duration::try_from_secs_f64(spec.liveness_timeout_s)
+            .map_err(|_| "liveness_timeout_s must be a usable duration".to_string())?;
         Ok(Self {
             command: spec.command.clone(),
             env: spec.env.clone(),
             port_base: spec.port_base,
             port_span: spec.port_span,
             idle_ttl_s: spec.idle_ttl_s,
-            ready_timeout_s: Duration::from_secs_f64(spec.ready_timeout_s),
-            liveness_timeout_s: Duration::from_secs_f64(spec.liveness_timeout_s),
+            ready_timeout_s,
+            liveness_timeout_s,
             liveness_cache_s: spec.liveness_cache_s,
             max_processes: spec.max_processes,
             launcher,
@@ -703,13 +724,11 @@ impl SerenaSupervisor {
     }
 
     fn render(&self, workspace: &str, port: u16) -> Vec<String> {
+        // Substitute both placeholders in one pass over the original template
+        // so a path containing a literal placeholder is never rescanned.
         self.command
             .iter()
-            .map(|argument| {
-                argument
-                    .replace("{workspace}", workspace)
-                    .replace("{port}", &port.to_string())
-            })
+            .map(|argument| render_argument(argument, workspace, port))
             .collect()
     }
 
@@ -725,13 +744,27 @@ impl SerenaSupervisor {
             .find(|port| !used.contains(port))
     }
 
-    async fn wait_ready(&self, url: &Url) -> bool {
+    async fn wait_ready(&self, url: &Url, process: &mut dyn ManagedProcess) -> bool {
         let deadline = tokio::time::Instant::now() + self.ready_timeout_s;
         while tokio::time::Instant::now() < deadline {
-            if self.probe.alive(url, Duration::from_secs(1), true).await {
+            if process.has_exited() {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let probe_timeout = remaining.min(Duration::from_secs(1));
+            if self.probe.alive(url, probe_timeout, true).await
+                && tokio::time::Instant::now() <= deadline
+            {
                 return true;
             }
-            tokio::time::sleep(DEFAULT_READY_POLL).await;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            tokio::time::sleep(DEFAULT_READY_POLL.min(remaining)).await;
         }
         false
     }
@@ -800,15 +833,19 @@ impl SerenaSupervisor {
                     entry.last_used = self.clock.now();
                     return Ok(entry.url.clone());
                 }
+                if entry.in_flight > 0 {
+                    // Another caller leased this endpoint while the probe was
+                    // running. Never terminate a process under a live lease.
+                    entry.last_used = self.clock.now();
+                    return Ok(entry.url.clone());
+                }
                 let entry = state.processes.remove(&key).expect("matched entry");
                 state.reserved_ports.insert(entry.port);
                 retire = Some(entry);
             }
 
-            if let Some(mut entry) = retire {
-                let port = entry.port;
-                Self::retire(&mut entry).await;
-                self.state.lock().await.reserved_ports.remove(&port);
+            if let Some(entry) = retire {
+                let _ = spawn_retire(Arc::clone(&self.state), entry).await;
                 continue;
             }
             break;
@@ -844,23 +881,34 @@ impl SerenaSupervisor {
         state.starting += 1;
         drop(state);
 
-        if let Some((victim_key, mut victim)) = victim {
-            let port = victim.port;
-            Self::retire(&mut victim).await;
-            self.state.lock().await.reserved_ports.remove(&port);
+        if let Some((victim_key, victim)) = victim {
+            let _ = spawn_retire(Arc::clone(&self.state), victim).await;
             eprintln!("engram-mcp: evicted LRU Serena for {victim_key}");
         }
 
-        let mut state = self.state.lock().await;
-        let port = match Self::next_port(&state, self.port_base, self.port_span) {
-            Some(port) => port,
-            None => {
-                state.starting = state.starting.saturating_sub(1);
-                return Err(SupervisorError::NoPortAvailable);
+        let port = {
+            let mut state = self.state.lock().await;
+            loop {
+                let Some(candidate) = Self::next_port(&state, self.port_base, self.port_span)
+                else {
+                    state.starting = state.starting.saturating_sub(1);
+                    return Err(SupervisorError::NoPortAvailable);
+                };
+                // Prove the port is free before spawning; otherwise an
+                // unrelated listener could answer our readiness probe and be
+                // mistaken for the process we just launched.
+                match std::net::TcpListener::bind(("127.0.0.1", candidate)) {
+                    Ok(listener) => {
+                        drop(listener);
+                        state.reserved_ports.insert(candidate);
+                        break candidate;
+                    }
+                    Err(_) => {
+                        state.reserved_ports.insert(candidate);
+                    }
+                }
             }
         };
-        state.reserved_ports.insert(port);
-        drop(state);
 
         let mut reservation = SpawnReservation::new(Arc::clone(&self.state), port);
         let command = self.render(&key, port);
@@ -883,7 +931,16 @@ impl SerenaSupervisor {
 
         let url = Url::parse(&format!("http://127.0.0.1:{port}/mcp"))
             .map_err(|error| SupervisorError::Spawn(error.to_string()))?;
-        if !self.wait_ready(&url).await {
+        if !self
+            .wait_ready(
+                &url,
+                reservation
+                    .process
+                    .as_deref_mut()
+                    .expect("launched process"),
+            )
+            .await
+        {
             reservation.rollback().await;
             return Err(SupervisorError::NotReady);
         }
@@ -966,10 +1023,8 @@ impl SerenaSupervisor {
             })
         };
         match entry {
-            Some(mut entry) => {
-                let port = entry.port;
-                Self::retire(&mut entry).await;
-                self.state.lock().await.reserved_ports.remove(&port);
+            Some(entry) => {
+                let _ = spawn_retire(Arc::clone(&self.state), entry).await;
                 true
             }
             None => false,
@@ -1011,10 +1066,8 @@ impl SerenaSupervisor {
                 .collect()
         };
         let keys = stale.iter().map(|(key, _)| key.clone()).collect();
-        for (key, mut entry) in stale {
-            let port = entry.port;
-            Self::retire(&mut entry).await;
-            self.state.lock().await.reserved_ports.remove(&port);
+        for (key, entry) in stale {
+            let _ = spawn_retire(Arc::clone(&self.state), entry).await;
             eprintln!("engram-mcp: evicted idle Serena for {key}");
         }
         keys
@@ -1036,6 +1089,45 @@ impl SerenaSupervisor {
     }
 }
 
+fn spawn_retire(
+    state: Arc<Mutex<SupervisorState>>,
+    mut entry: Entry,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let port = entry.port;
+        entry.process.terminate().await;
+        state.lock().await.reserved_ports.remove(&port);
+    })
+}
+
+fn command_is_project_bound(command: &[String]) -> bool {
+    command.iter().enumerate().any(|(index, argument)| {
+        argument == "--project" && command.get(index + 1).map(String::as_str) == Some("{workspace}")
+            || argument == "--project={workspace}"
+    })
+}
+
+fn render_argument(argument: &str, workspace: &str, port: u16) -> String {
+    let mut rendered = String::with_capacity(argument.len());
+    let mut rest = argument;
+    while let Some(index) = rest.find('{') {
+        rendered.push_str(&rest[..index]);
+        let candidate = &rest[index..];
+        if let Some(tail) = candidate.strip_prefix("{workspace}") {
+            rendered.push_str(workspace);
+            rest = tail;
+        } else if let Some(tail) = candidate.strip_prefix("{port}") {
+            rendered.push_str(&port.to_string());
+            rest = tail;
+        } else {
+            rendered.push('{');
+            rest = &candidate[1..];
+        }
+    }
+    rendered.push_str(rest);
+    rendered
+}
+
 static REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(10);
 
 fn next_request_id() -> u64 {
@@ -1045,6 +1137,33 @@ fn next_request_id() -> u64 {
 struct UpstreamSession {
     id: Option<String>,
     protocol_version: String,
+    _cleanup: Option<SessionCleanup>,
+}
+
+/// Owns the upstream DELETE as soon as initialize allocates a session, so a
+/// failed notification or a cancelled caller cannot leak the upstream session.
+struct SessionCleanup {
+    client: reqwest::Client,
+    url: Url,
+    id: String,
+}
+
+impl Drop for SessionCleanup {
+    fn drop(&mut self) {
+        let client = self.client.clone();
+        let url = self.url.clone();
+        let id = self.id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = client
+                    .delete(url)
+                    .header("mcp-session-id", id)
+                    .timeout(Duration::from_secs(2))
+                    .send()
+                    .await;
+            });
+        }
+    }
 }
 
 struct UpstreamFailure {
@@ -1117,10 +1236,7 @@ impl SerenaWorkspaceAdapter {
             supervisor,
             authorizer,
             catalog_workspace,
-            activation_required: !spec
-                .command
-                .iter()
-                .any(|argument| argument == "--project" || argument.contains("{workspace}")),
+            activation_required: !command_is_project_bound(&spec.command),
             client,
             timeout: Duration::from_secs_f64(timeout_seconds),
             tools: Mutex::new(None),
@@ -1178,7 +1294,15 @@ impl SerenaWorkspaceAdapter {
         url: &Url,
         payload: &Value,
         session: Option<&UpstreamSession>,
+        dispatched_on_failure: bool,
     ) -> Result<(reqwest::StatusCode, reqwest::header::HeaderMap, Vec<u8>), UpstreamFailure> {
+        let failure = |message: String| {
+            if dispatched_on_failure {
+                UpstreamFailure::dispatched(message)
+            } else {
+                UpstreamFailure::before_dispatch(message)
+            }
+        };
         let response = self
             .client
             .post(url.clone())
@@ -1188,7 +1312,7 @@ impl SerenaWorkspaceAdapter {
             .send()
             .await
             .map_err(|error| {
-                UpstreamFailure::before_dispatch(format!(
+                failure(format!(
                     "Serena HTTP transport failed: {}",
                     error.without_url()
                 ))
@@ -1198,9 +1322,7 @@ impl SerenaWorkspaceAdapter {
         let body = response
             .bytes()
             .await
-            .map_err(|error| {
-                UpstreamFailure::before_dispatch(format!("Serena response read failed: {error}"))
-            })?
+            .map_err(|error| failure(format!("Serena response read failed: {error}")))?
             .to_vec();
         Ok((status, headers, body))
     }
@@ -1220,6 +1342,7 @@ impl SerenaWorkspaceAdapter {
                     }
                 }),
                 None,
+                false,
             )
             .await?;
         if !response.0.is_success() {
@@ -1229,16 +1352,22 @@ impl SerenaWorkspaceAdapter {
             )));
         }
         let session_id = header_value(&response.1, "mcp-session-id");
+        let cleanup = session_id.as_ref().map(|id| SessionCleanup {
+            client: self.client.clone(),
+            url: url.clone(),
+            id: id.clone(),
+        });
         let mut session = UpstreamSession {
             id: session_id,
             protocol_version: "2024-11-05".into(),
+            _cleanup: cleanup,
         };
         let body = parse_rpc(&response.2, 1, "initialize")?;
         if let Some(version) = body.get("protocolVersion").and_then(Value::as_str) {
             session.protocol_version = version.to_string();
         }
         let notification = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-        let (status, _, _) = self.post(url, &notification, Some(&session)).await?;
+        let (status, _, _) = self.post(url, &notification, Some(&session), false).await?;
         if !status.is_success() {
             return Err(UpstreamFailure::before_dispatch(format!(
                 "Serena initialized notification failed with HTTP {}",
@@ -1248,19 +1377,6 @@ impl SerenaWorkspaceAdapter {
         Ok(session)
     }
 
-    async fn close(&self, url: &Url, session: &UpstreamSession) {
-        let Some(id) = session.id.as_deref() else {
-            return;
-        };
-        let _ = self
-            .client
-            .delete(url.clone())
-            .header("mcp-session-id", id)
-            .timeout(Duration::from_secs(2))
-            .send()
-            .await;
-    }
-
     async fn serena_session_id(&self, url: &Url, session: &UpstreamSession) -> Option<String> {
         let call = json!({
             "jsonrpc": "2.0",
@@ -1268,7 +1384,7 @@ impl SerenaWorkspaceAdapter {
             "method": "tools/call",
             "params": {"name": "initial_instructions", "arguments": {}}
         });
-        let Ok((status, _, body)) = self.post(url, &call, Some(session)).await else {
+        let Ok((status, _, body)) = self.post(url, &call, Some(session), false).await else {
             return None;
         };
         if !status.is_success() {
@@ -1289,20 +1405,21 @@ impl SerenaWorkspaceAdapter {
         if let Some(serena_session_id) = serena_session_id {
             arguments["session"] = json!(serena_session_id);
         }
+        let call_id = next_request_id();
         let call = json!({
             "jsonrpc": "2.0",
-            "id": next_request_id(),
+            "id": call_id,
             "method": "tools/call",
             "params": {"name": "activate_project", "arguments": arguments}
         });
-        let (status, _, body) = self.post(url, &call, Some(session)).await?;
+        let (status, _, body) = self.post(url, &call, Some(session), false).await?;
         if !status.is_success() {
             return Err(UpstreamFailure::before_dispatch(format!(
                 "activate_project failed with HTTP {}",
                 status.as_u16()
             )));
         }
-        let parsed = parse_rpc(&body, 0, "activate_project")?;
+        let parsed = parse_rpc(&body, call_id, "activate_project")?;
         if parsed.get("isError").and_then(Value::as_bool) == Some(true) {
             return Err(UpstreamFailure::before_dispatch(format!(
                 "activate_project failed: {}",
@@ -1327,13 +1444,14 @@ impl SerenaWorkspaceAdapter {
                 self.activate(url, &session, workspace, serena_session_id)
                     .await?;
             }
+            let call_id = next_request_id();
             let call = json!({
                 "jsonrpc": "2.0",
-                "id": next_request_id(),
+                "id": call_id,
                 "method": "tools/call",
                 "params": {"name": name, "arguments": arguments}
             });
-            let (status, _, body) = self.post(url, &call, Some(&session)).await?;
+            let (status, _, body) = self.post(url, &call, Some(&session), true).await?;
             if !status.is_success() {
                 if is_session_loss(status.as_u16(), &body) {
                     return Ok(UpstreamResponse::SessionLost(format!(
@@ -1355,16 +1473,16 @@ impl SerenaWorkspaceAdapter {
                     UpstreamResponse::FailedDefinitive(message)
                 });
             }
-            let payload: Value = match parse_body(&body) {
-                Ok(payload) => payload,
-                Err(message) => return Ok(UpstreamResponse::Failed(message)),
+            let result = match parse_rpc(&body, call_id, name) {
+                Ok(result) => result,
+                Err(failure) => {
+                    return if failure.message.contains("JSON-RPC error") {
+                        Ok(UpstreamResponse::FailedDefinitive(failure.message))
+                    } else {
+                        Ok(UpstreamResponse::Failed(failure.message))
+                    }
+                }
             };
-            if let Some(error) = payload.get("error") {
-                return Ok(UpstreamResponse::FailedDefinitive(format!(
-                    "Serena {name} failed: {error}"
-                )));
-            }
-            let result = payload.get("result").cloned().unwrap_or_else(|| json!({}));
             if result.get("isError").and_then(Value::as_bool) == Some(true)
                 && result_message(&result).contains("No active project")
             {
@@ -1373,7 +1491,6 @@ impl SerenaWorkspaceAdapter {
             Ok(UpstreamResponse::Ok(result))
         }
         .await;
-        self.close(url, &session).await;
         outcome
     }
 
@@ -1468,7 +1585,6 @@ impl SerenaWorkspaceAdapter {
         loop {
             pages += 1;
             if pages > 100 {
-                self.close(url, &session).await;
                 return Err(BackendError::permanent(
                     "Serena tools/list exceeded the pagination limit",
                 ));
@@ -1477,17 +1593,17 @@ impl SerenaWorkspaceAdapter {
                 .as_ref()
                 .map(|cursor| json!({"cursor": cursor}))
                 .unwrap_or_else(|| json!({}));
+            let request_id = next_request_id();
             let request = json!({
                 "jsonrpc": "2.0",
-                "id": next_request_id(),
+                "id": request_id,
                 "method": "tools/list",
                 "params": params
             });
-            let response = self.post(url, &request, Some(&session)).await;
+            let response = self.post(url, &request, Some(&session), false).await;
             let (status, _, body) = match response {
                 Ok(response) => response,
                 Err(failure) => {
-                    self.close(url, &session).await;
                     return Err(BackendError::transient(format!(
                         "Serena tools/list failed: {}",
                         failure.message
@@ -1495,7 +1611,6 @@ impl SerenaWorkspaceAdapter {
                 }
             };
             if !status.is_success() {
-                self.close(url, &session).await;
                 return Err(BackendError::transient(format!(
                     "Serena tools/list returned HTTP {}",
                     status.as_u16()
@@ -1504,7 +1619,6 @@ impl SerenaWorkspaceAdapter {
             let result = match parse_body(&body) {
                 Ok(payload) => payload.get("result").cloned().unwrap_or_else(|| json!({})),
                 Err(message) => {
-                    self.close(url, &session).await;
                     return Err(BackendError::permanent(message));
                 }
             };
@@ -1524,7 +1638,6 @@ impl SerenaWorkspaceAdapter {
                 None => break,
             }
         }
-        self.close(url, &session).await;
         Ok(tools)
     }
 }
@@ -1622,39 +1735,65 @@ fn header_value(headers: &reqwest::header::HeaderMap, name: &str) -> Option<Stri
         .map(str::to_string)
 }
 
-fn parse_body(body: &[u8]) -> Result<Value, String> {
+fn parse_payloads(body: &[u8]) -> Result<Vec<Value>, String> {
     let text = String::from_utf8_lossy(body);
     let text = text.trim();
     if text.is_empty() {
         return Err("Serena returned an empty response".into());
     }
     if text.starts_with('{') || text.starts_with('[') {
-        return serde_json::from_str(text).map_err(|error| format!("invalid Serena JSON: {error}"));
+        return serde_json::from_str(text)
+            .map(|value| vec![value])
+            .map_err(|error| format!("invalid Serena JSON: {error}"));
     }
-    for line in text.lines() {
-        if let Some(data) = line.strip_prefix("data:") {
-            let data = data.trim();
-            if !data.is_empty() {
-                return serde_json::from_str(data)
-                    .map_err(|error| format!("invalid Serena SSE JSON: {error}"));
-            }
+    let mut payloads = Vec::new();
+    for event in text.split("\n\n") {
+        let data = event
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(str::trim_start)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if data.trim().is_empty() {
+            continue;
+        }
+        if let Ok(value) = serde_json::from_str::<Value>(&data) {
+            payloads.push(value);
         }
     }
-    serde_json::from_str(text).map_err(|error| format!("invalid Serena response: {error}"))
+    if payloads.is_empty() {
+        return Err("invalid Serena SSE response".into());
+    }
+    Ok(payloads)
+}
+
+fn parse_body(body: &[u8]) -> Result<Value, String> {
+    parse_payloads(body)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "Serena returned no JSON payload".to_string())
 }
 
 fn parse_rpc(body: &[u8], expected_id: u64, label: &str) -> Result<Value, UpstreamFailure> {
-    let payload = parse_body(body).map_err(UpstreamFailure::before_dispatch)?;
-    if payload.get("id").and_then(Value::as_u64) != Some(expected_id) {
-        // Serena may respond without echoing an id on a control session; accept
-        // a well-formed result but reject an explicit error envelope.
+    let payloads = parse_payloads(body).map_err(UpstreamFailure::before_dispatch)?;
+    for payload in payloads {
+        if payload.get("id").and_then(Value::as_u64) != Some(expected_id) {
+            continue;
+        }
+        if let Some(error) = payload.get("error") {
+            return Err(UpstreamFailure::before_dispatch(format!(
+                "{label} JSON-RPC error: {error}"
+            )));
+        }
+        return payload.get("result").cloned().ok_or_else(|| {
+            UpstreamFailure::before_dispatch(format!(
+                "{label} returned no result for id {expected_id}"
+            ))
+        });
     }
-    if let Some(error) = payload.get("error") {
-        return Err(UpstreamFailure::before_dispatch(format!(
-            "{label} failed: {error}"
-        )));
-    }
-    Ok(payload.get("result").cloned().unwrap_or_else(|| json!({})))
+    Err(UpstreamFailure::before_dispatch(format!(
+        "{label} returned no JSON-RPC response for id {expected_id}"
+    )))
 }
 
 fn result_text(body: &[u8]) -> String {
@@ -1822,12 +1961,18 @@ mod tests {
         }
     }
 
+    fn unit_port_base() -> u16 {
+        static NEXT: std::sync::OnceLock<AtomicU32> = std::sync::OnceLock::new();
+        NEXT.get_or_init(|| AtomicU32::new(10_000 + (std::process::id() % 200) * 40))
+            .fetch_add(40, Ordering::SeqCst) as u16
+    }
+
     fn spec(command: &[&str]) -> SerenaSupervisorSpec {
         SerenaSupervisorSpec {
             command: command.iter().map(|value| value.to_string()).collect(),
             env: Default::default(),
             allowed_roots: vec!["/workspace".into()],
-            port_base: 25_000,
+            port_base: unit_port_base(),
             port_span: 10,
             idle_ttl_s: 30.0,
             max_processes: Some(3),
@@ -2001,12 +2146,8 @@ mod tests {
         let probe = Arc::new(FakeProbe::default());
         probe.alive.store(true, Ordering::SeqCst);
         let clock = FakeClock::new();
-        let supervisor = supervised(
-            &spec(&["serena", "--port", "{port}"]),
-            launcher.clone(),
-            probe,
-            clock,
-        );
+        let settings = spec(&["serena", "--port", "{port}"]);
+        let supervisor = supervised(&settings, launcher.clone(), probe, clock);
 
         let alpha = supervisor.ensure("/workspace/alpha").await.unwrap();
         let beta = supervisor.ensure("/workspace/beta").await.unwrap();
@@ -2017,8 +2158,12 @@ mod tests {
         let launches = launcher.launches();
         assert_eq!(launches.len(), 2);
         assert_eq!(launches[0].workspace, "/workspace/alpha");
-        assert!(launches[0].command.contains(&"25000".to_string()));
-        assert!(launches[1].command.contains(&"25001".to_string()));
+        assert!(launches[0]
+            .command
+            .contains(&settings.port_base.to_string()));
+        assert!(launches[1]
+            .command
+            .contains(&(settings.port_base + 1).to_string()));
     }
 
     #[tokio::test]
@@ -2274,15 +2419,12 @@ mod tests {
 
     async fn scripted_post(
         axum::extract::State(state): axum::extract::State<ScriptState>,
-        axum::Json(_message): axum::Json<Value>,
+        axum::Json(message): axum::Json<Value>,
     ) -> axum::response::Response {
         use axum::response::IntoResponse;
         state.posts.fetch_add(1, Ordering::SeqCst);
-        let ScriptedResponse {
-            status,
-            body,
-            session,
-        } = state
+        let request_id = message.get("id").cloned();
+        let scripted = state
             .responses
             .lock()
             .unwrap()
@@ -2292,6 +2434,15 @@ mod tests {
                 body: String::new(),
                 session: None,
             });
+        let ScriptedResponse {
+            status,
+            body,
+            session,
+        } = scripted;
+        let body = match request_id {
+            Some(id) => rewrite_scripted_id(&body, id),
+            None => body,
+        };
         let mut response =
             (axum::http::StatusCode::from_u16(status).unwrap(), body).into_response();
         if let Some(session) = session {
@@ -2302,6 +2453,20 @@ mod tests {
             }
         }
         response
+    }
+
+    fn rewrite_scripted_id(body: &str, id: Value) -> String {
+        let rewrite = |payload: &str| -> Option<String> {
+            let mut value = serde_json::from_str::<Value>(payload.trim()).ok()?;
+            value["id"] = id.clone();
+            serde_json::to_string(&value).ok()
+        };
+        if let Some((prefix, payload)) = body.split_once("data:") {
+            return rewrite(payload)
+                .map(|payload| format!("{prefix}data: {payload}\n\n"))
+                .unwrap_or_else(|| body.to_string());
+        }
+        rewrite(body).unwrap_or_else(|| body.to_string())
     }
 
     async fn scripted_delete() -> axum::http::StatusCode {
@@ -2592,16 +2757,18 @@ mod tests {
             result_message(&json!({"structuredContent": {"result": "structured"}})),
             "structured"
         );
-        assert!(rpc_result_id_mismatch_is_tolerated());
-    }
-
-    fn rpc_result_id_mismatch_is_tolerated() -> bool {
-        parse_rpc(
+        assert!(parse_rpc(
+            br#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#,
+            1,
+            "label"
+        )
+        .is_ok());
+        assert!(parse_rpc(
             br#"{"jsonrpc":"2.0","id":99,"result":{"ok":true}}"#,
             1,
-            "label",
+            "label"
         )
-        .is_ok()
+        .is_err());
     }
     struct BlockingLauncher {
         next_pid: AtomicU32,
@@ -2660,7 +2827,7 @@ mod tests {
         settings.max_processes = None;
         let supervisor = Arc::new(supervised(&settings, launcher.clone(), probe, clock));
         let alpha = supervisor.ensure("/workspace/alpha").await.unwrap();
-        assert_eq!(alpha.port(), Some(25_000));
+        assert_eq!(alpha.port(), Some(settings.port_base));
 
         let recycling = Arc::clone(&supervisor);
         let handle = tokio::spawn(async move { recycling.recycle("/workspace/alpha").await });
@@ -2669,12 +2836,12 @@ mod tests {
         // While alpha's child is still shutting down its port must not be
         // handed to beta.
         let beta = supervisor.ensure("/workspace/beta").await.unwrap();
-        assert_eq!(beta.port(), Some(25_001));
+        assert_eq!(beta.port(), Some(settings.port_base + 1));
 
         launcher.release.add_permits(1);
         assert!(handle.await.unwrap());
         let gamma = supervisor.ensure("/workspace/gamma").await.unwrap();
-        assert_eq!(gamma.port(), Some(25_000));
+        assert_eq!(gamma.port(), Some(settings.port_base));
     }
     struct PendingOnceLauncher {
         blocked: AtomicBool,
@@ -2731,7 +2898,7 @@ mod tests {
         }
         // The same port must be allocatable again, proving the rollback.
         let url = supervisor.ensure("/workspace/alpha").await.unwrap();
-        assert_eq!(url.port(), Some(25_000));
+        assert_eq!(url.port(), Some(settings.port_base));
     }
     #[tokio::test]
     async fn a_leased_workspace_is_not_lru_evicted_mid_call() {
@@ -2818,7 +2985,7 @@ mod tests {
         .await
         .expect("another workspace must not wait behind a hung probe")
         .unwrap();
-        assert_eq!(gamma.port(), Some(25_002));
+        assert_eq!(gamma.port(), Some(settings.port_base + 2));
 
         probe.gate.add_permits(1);
         pending.await.unwrap().unwrap();
@@ -2951,5 +3118,86 @@ mod tests {
             .await
             .expect("a 429 before execution must be retried");
         assert_eq!(result["isError"], false);
+    }
+    #[tokio::test]
+    async fn terminating_a_dead_leader_still_reaps_its_worker_group() {
+        let dir = temp_dir("leader-exit");
+        let script = dir.join("leader.sh");
+        let pidfile = dir.join("worker.pid");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30 &\necho $! > \"$1\"\nexit 0\n").unwrap();
+        let launcher = TokioProcessLauncher;
+        let mut process = launcher
+            .launch(LaunchSpec {
+                workspace: "/workspace/leader".into(),
+                port: 0,
+                command: vec![
+                    "sh".into(),
+                    script.to_string_lossy().into_owned(),
+                    pidfile.to_string_lossy().into_owned(),
+                ],
+                env: Default::default(),
+            })
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            if pidfile.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let worker: i32 = std::fs::read_to_string(&pidfile)
+            .expect("worker pid file")
+            .trim()
+            .parse()
+            .unwrap();
+        process.terminate().await;
+        let mut gone = false;
+        for _ in 0..50 {
+            if unsafe { libc::kill(worker, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            gone,
+            "worker {worker} survived leader exit and group cleanup"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[tokio::test]
+    async fn an_occupied_port_is_skipped_before_spawning() {
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let clock = FakeClock::new();
+        let settings = spec(&["serena", "--port", "{port}"]);
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", settings.port_base)).unwrap();
+        let supervisor = supervised(&settings, launcher, probe, clock);
+        let url = supervisor.ensure("/workspace/alpha").await.unwrap();
+        assert_eq!(url.port(), Some(settings.port_base + 1));
+        drop(occupied);
+    }
+
+    #[tokio::test]
+    async fn unusable_durations_are_rejected_without_panicking() {
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.ready_timeout_s = f64::NAN;
+        assert!(SerenaSupervisor::new(
+            &settings,
+            FakeLauncher::new(),
+            Arc::new(FakeProbe::default()),
+            FakeClock::new()
+        )
+        .is_err());
+        settings.ready_timeout_s = 1.0;
+        settings.liveness_timeout_s = f64::INFINITY;
+        assert!(SerenaSupervisor::new(
+            &settings,
+            FakeLauncher::new(),
+            Arc::new(FakeProbe::default()),
+            FakeClock::new()
+        )
+        .is_err());
     }
 }

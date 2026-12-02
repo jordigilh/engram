@@ -263,7 +263,9 @@ fn parse_backend(project: &str, backend: &str, settings: &Value) -> Result<Backe
                     ))
                 }
             };
-            if supervisor.is_some() && url.is_some() {
+            if supervisor.is_some() && settings.contains_key("url") {
+                // Reject the key even when its value is empty or invalid: the
+                // operator asked for two ownership modes.
                 return Err(format!(
                     "Backend {project:?}/{backend:?} cannot define both url and a supervisor command"
                 ));

@@ -404,6 +404,7 @@ async fn delete_endpoint(
     let Some(configured) = state.projects.get(&project) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let mut authorized_workspace = None;
     if let (Some(raw), Some(authorizer)) = (
         query.get("workspace"),
         configured
@@ -412,7 +413,7 @@ async fn delete_endpoint(
             .and_then(|backends| backends.workspace_authorizer()),
     ) {
         match authorizer.authorize(raw).await {
-            Ok(_) => {}
+            Ok(workspace) => authorized_workspace = Some(workspace),
             Err(WorkspaceAuthError::Timeout) => return auth_timeout_response(),
             Err(WorkspaceAuthError::Denied(message)) => {
                 return (StatusCode::FORBIDDEN, message).into_response()
@@ -428,7 +429,22 @@ async fn delete_endpoint(
     };
 
     let mut sessions = lock_sessions(&state);
-    if sessions.validate(&session_id, &project) && sessions.remove(&session_id) {
+    if !sessions.validate(&session_id, &project) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(workspace) = authorized_workspace {
+        if sessions
+            .workspace(&session_id, &project)
+            .is_some_and(|bound| bound != workspace)
+        {
+            return (
+                StatusCode::CONFLICT,
+                "MCP session is bound to another workspace",
+            )
+                .into_response();
+        }
+    }
+    if sessions.remove(&session_id) {
         StatusCode::OK.into_response()
     } else {
         StatusCode::NOT_FOUND.into_response()
@@ -463,7 +479,8 @@ async fn post_endpoint(
         .backends
         .as_ref()
         .and_then(|backends| backends.workspace_authorizer());
-    let requested_workspace: Option<String> = match (raw_workspace.as_deref(), authorizer) {
+    let managed_workspace = authorizer.is_some();
+    let requested_workspace: Option<String> = match (raw_workspace.as_deref(), authorizer.clone()) {
         (Some(raw), Some(authorizer)) => match authorizer.authorize(raw).await {
             Ok(workspace) => Some(workspace),
             Err(WorkspaceAuthError::Timeout) => return auth_timeout_response(),
@@ -504,24 +521,29 @@ async fn post_endpoint(
         // Reuse a validated session instead of orphaning it; a reconnect loop
         // with a persisted session id must not grow the store.
         let new_session = if let Some(existing) = &session_id {
-            if let Some(workspace) = &requested_workspace {
-                match lock_sessions(&state).bind_workspace(existing, &project, workspace) {
-                    BindWorkspace::Bound | BindWorkspace::Unchanged => {}
-                    BindWorkspace::Conflict => {
-                        return (
-                            StatusCode::CONFLICT,
-                            "MCP session is bound to another workspace",
-                        )
-                            .into_response()
+            if managed_workspace {
+                if let Some(workspace) = &requested_workspace {
+                    match lock_sessions(&state).bind_workspace(existing, &project, workspace) {
+                        BindWorkspace::Bound | BindWorkspace::Unchanged => {}
+                        BindWorkspace::Conflict => {
+                            return (
+                                StatusCode::CONFLICT,
+                                "MCP session is bound to another workspace",
+                            )
+                                .into_response()
+                        }
+                        BindWorkspace::Unknown => return StatusCode::NOT_FOUND.into_response(),
                     }
-                    BindWorkspace::Unknown => return StatusCode::NOT_FOUND.into_response(),
                 }
             }
             existing.clone()
         } else {
-            match lock_sessions(&state)
-                .create_for_workspace(&project, requested_workspace.as_deref())
-            {
+            let created = if managed_workspace {
+                lock_sessions(&state).create_for_workspace(&project, requested_workspace.as_deref())
+            } else {
+                lock_sessions(&state).create(&project)
+            };
+            match created {
                 Ok(new_session) => new_session,
                 Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
             }
@@ -539,27 +561,6 @@ async fn post_endpoint(
     if session_id.is_none() && state.policy == SessionPolicy::Required {
         return StatusCode::BAD_REQUEST.into_response();
     }
-
-    // The first workspace seen on a session wins. A later request that names a
-    // different workspace is a 409, exactly like the Python multiplex.
-    if let (Some(session_id), Some(workspace)) = (session_id.as_deref(), &requested_workspace) {
-        match lock_sessions(&state).bind_workspace(session_id, &project, workspace) {
-            BindWorkspace::Bound | BindWorkspace::Unchanged => {}
-            BindWorkspace::Conflict => {
-                return (
-                    StatusCode::CONFLICT,
-                    "MCP session is bound to another workspace",
-                )
-                    .into_response()
-            }
-            BindWorkspace::Unknown => return StatusCode::NOT_FOUND.into_response(),
-        }
-    }
-    let effective_workspace = requested_workspace.clone().or_else(|| {
-        session_id
-            .as_deref()
-            .and_then(|session_id| lock_sessions(&state).workspace(session_id, &project))
-    });
 
     if method == "notifications/cancelled" {
         // MCP notifications must carry the protocol version and must not carry
@@ -593,6 +594,52 @@ async fn post_endpoint(
         }
         return StatusCode::ACCEPTED.into_response();
     }
+
+    // Validate the cancellation envelope before binding a workspace: an
+    // invalid notification must not leave the session pinned.
+    let effective_workspace = if managed_workspace {
+        if let (Some(session_id), Some(workspace)) = (session_id.as_deref(), &requested_workspace) {
+            match lock_sessions(&state).bind_workspace(session_id, &project, workspace) {
+                BindWorkspace::Bound | BindWorkspace::Unchanged => {}
+                BindWorkspace::Conflict => {
+                    return (
+                        StatusCode::CONFLICT,
+                        "MCP session is bound to another workspace",
+                    )
+                        .into_response()
+                }
+                BindWorkspace::Unknown => return StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+        let bound = requested_workspace.clone().or_else(|| {
+            session_id
+                .as_deref()
+                .and_then(|session_id| lock_sessions(&state).workspace(session_id, &project))
+        });
+        if let (Some(workspace), Some(authorizer)) = (bound.as_deref(), authorizer.clone()) {
+            if requested_workspace.is_none() {
+                match authorizer.authorize(workspace).await {
+                    Ok(canonical) if canonical == workspace => {}
+                    Ok(_) => {
+                        return (
+                            StatusCode::CONFLICT,
+                            "MCP session workspace is no longer authorized",
+                        )
+                            .into_response()
+                    }
+                    Err(WorkspaceAuthError::Timeout) => return auth_timeout_response(),
+                    Err(WorkspaceAuthError::Denied(message)) => {
+                        return (StatusCode::FORBIDDEN, message).into_response()
+                    }
+                }
+            }
+        }
+        bound
+    } else {
+        // URL-relay routes keep the historical request-scoped forwarding and
+        // never store the raw query on the session.
+        requested_workspace.clone()
+    };
 
     let Some(id) = message_id else {
         // Any other notification (including notifications/initialized) has no
@@ -1258,6 +1305,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(denied_delete.status(), StatusCode::FORBIDDEN);
+        let conflicting_delete = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri(format!(
+                        "/mcp/alpha?workspace={}",
+                        urlencoding(&beta.to_string_lossy())
+                    ))
+                    .header(SESSION_HEADER, &session)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conflicting_delete.status(), StatusCode::CONFLICT);
 
         // Without a workspace query, the bound workspace is reused.
         let bound = app

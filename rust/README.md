@@ -64,8 +64,9 @@ Implemented:
   workspace, authorizes exact roots and registered linked Git worktrees, binds
   each downstream session to one canonical workspace (409 on conflict),
   serializes `activate_project` + scoped calls when the process is not pinned
-  with `--project`, retries read tools once after upstream session loss or
-  "No active project", never replays writes (`outcome_unknown`), allocates
+  with `--project`, retries read tools once after upstream session loss, retries any tool once
+  after "No active project" or a pre-dispatch HTTP 408/425/429, and never
+  replays a write after uncertain dispatch (`outcome_unknown`), allocates
   ports from `port_base`, enforces `idle_ttl_s`/`max_processes` (LRU), and
   reaps whole process groups on eviction/stop. The existing `url` relay to the
   Python multiplex remains as the rollback path.

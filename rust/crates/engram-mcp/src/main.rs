@@ -119,10 +119,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     println!("engram-mcp listening on http://{address}/mcp/<project>");
     // Graceful shutdown drops the router (and every supervised Serena
-    // process group) instead of leaving children behind after a restart.
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    // process group) instead of leaving children behind after a restart. The
+    // drain is bounded so a client that stops sending a request body cannot
+    // keep supervised processes alive forever.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    use std::future::IntoFuture;
+    let server = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+        })
+        .into_future();
+    tokio::pin!(server);
+    tokio::select! {
+        result = server.as_mut() => result?,
+        _ = shutdown_signal() => {
+            let _ = shutdown_tx.send(());
+            match tokio::time::timeout(std::time::Duration::from_secs(10), server.as_mut()).await {
+                Ok(result) => result?,
+                Err(_) => eprintln!("engram-mcp: shutdown drain timed out; dropping connections"),
+            }
+        }
+    }
     Ok(())
 }
 

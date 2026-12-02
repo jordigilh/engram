@@ -305,8 +305,9 @@ Landed:
   linked Git worktrees (403 denial, typed `workspace_auth_timeout`), binds a
   downstream session to one workspace (409 conflict), serializes
   `activate_project` + scoped calls for non-pinned processes, retries read
-  tools once after session loss or "No active project", never replays writes,
-  and reaps process groups on eviction/stop. The `url` relay remains as the
+  tools once after session loss, retries any tool once after "No active
+  project" or a pre-dispatch HTTP 408/425/429, never replays a write after
+  uncertain dispatch, and reaps process groups on eviction/stop. The `url` relay remains as the
   rollback path; the Python multiplex is not required for the 17-tool path.
 - `src/engram/pipeline/serena_workspaces.py`: per-workspace epoch state, FIFO
   admission gate, worktree probe (deadline + process-group cleanup), typed

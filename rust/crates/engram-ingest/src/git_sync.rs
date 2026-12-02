@@ -883,6 +883,44 @@ mod tests {
         path
     }
 
+    /// Wait until the helper script has recorded its pid. Reading immediately
+    /// after the pull races a loaded machine: the kill can land before the
+    /// shell reached the `echo`.
+    #[cfg(unix)]
+    fn wait_for_pid_file(path: &Path) -> i32 {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if let Ok(pid) = text.trim().parse() {
+                    return pid;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "pid file was never written: {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Poll for the group kill instead of assuming it has completed after a
+    /// fixed sleep.
+    #[cfg(unix)]
+    fn wait_until_dead(pid: i32) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "pid {pid} survived the process-group kill"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     struct FakeRunner {
         calls: Mutex<Vec<PathBuf>>,
         fail: Option<PathBuf>,
@@ -1330,23 +1368,16 @@ mod tests {
         let program = script(&base, &format!("echo $$ > {}; sleep 5", pid_path.display()));
         let runner = ProcessGitRunner::with_program(program);
         let started = Instant::now();
+        // Generous enough that the child writes its pid before the timeout
+        // fires even when the full suite is running in parallel.
         let error = runner
-            .pull(&base, Duration::from_millis(100), None)
+            .pull(&base, Duration::from_millis(500), None)
             .expect_err("timeout")
             .to_string();
         assert!(error.contains("timed out"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(3));
-        std::thread::sleep(Duration::from_millis(50));
-        let pid: i32 = std::fs::read_to_string(&pid_path)
-            .expect("pid file")
-            .trim()
-            .parse()
-            .expect("pid");
-        let alive = unsafe { libc::kill(pid, 0) } == 0;
-        assert!(
-            !alive,
-            "the process group must be killed, pid {pid} survived"
-        );
+        let pid = wait_for_pid_file(&pid_path);
+        wait_until_dead(pid);
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -1359,8 +1390,14 @@ mod tests {
         let runner = ProcessGitRunner::with_program(program);
         let shutdown = Shutdown::default();
         let cancel = shutdown.clone();
+        let cancel_path = pid_path.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
+            // Cancel only after the child has started, so a loaded machine
+            // cannot kill it before it records its pid.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !cancel_path.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             cancel.cancel();
         });
         let started = Instant::now();
@@ -1370,16 +1407,8 @@ mod tests {
             .to_string();
         assert!(error.contains("cancelled"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(3));
-        std::thread::sleep(Duration::from_millis(50));
-        let pid: i32 = std::fs::read_to_string(&pid_path)
-            .expect("pid file")
-            .trim()
-            .parse()
-            .expect("pid");
-        assert!(
-            unsafe { libc::kill(pid, 0) } != 0,
-            "cancel must kill the process group, pid {pid} survived"
-        );
+        let pid = wait_for_pid_file(&pid_path);
+        wait_until_dead(pid);
         let _ = std::fs::remove_dir_all(base);
     }
 

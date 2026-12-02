@@ -878,7 +878,6 @@ impl SerenaSupervisor {
             }
             _ => None,
         };
-        state.starting += 1;
         drop(state);
 
         if let Some((victim_key, victim)) = victim {
@@ -891,7 +890,6 @@ impl SerenaSupervisor {
             loop {
                 let Some(candidate) = Self::next_port(&state, self.port_base, self.port_span)
                 else {
-                    state.starting = state.starting.saturating_sub(1);
                     return Err(SupervisorError::NoPortAvailable);
                 };
                 // Prove the port is free before spawning; otherwise an
@@ -901,6 +899,7 @@ impl SerenaSupervisor {
                     Ok(listener) => {
                         drop(listener);
                         state.reserved_ports.insert(candidate);
+                        state.starting += 1;
                         break candidate;
                     }
                     Err(_) => {

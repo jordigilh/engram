@@ -58,6 +58,7 @@ pub struct SerenaFreshnessSpec {
     pub activation_deadline_s: f64,
     pub queue_timeout_s: f64,
     pub barrier_timeout_s: f64,
+    pub readiness_timeout_s: f64,
     pub barrier_dir: Option<String>,
     pub spool_dir: Option<String>,
     pub readiness_symbol: Option<String>,
@@ -71,6 +72,7 @@ impl Default for SerenaFreshnessSpec {
             activation_deadline_s: 20.0,
             queue_timeout_s: 30.0,
             barrier_timeout_s: 5.0,
+            readiness_timeout_s: 120.0,
             barrier_dir: None,
             spool_dir: None,
             readiness_symbol: None,
@@ -275,6 +277,7 @@ fn parse_backend(project: &str, backend: &str, settings: &Value) -> Result<Backe
             "activation_deadline_s",
             "queue_timeout_s",
             "barrier_timeout_s",
+            "readiness_timeout_s",
         ] {
             if settings.contains_key(key) {
                 return Err(format!(
@@ -417,6 +420,7 @@ fn parse_supervisor(
             "activation_deadline_s",
             "queue_timeout_s",
             "barrier_timeout_s",
+            "readiness_timeout_s",
         ] {
             if settings.contains_key(key) {
                 return Err(format!(
@@ -586,6 +590,13 @@ fn parse_freshness(
         "barrier_timeout_s",
         SerenaFreshnessSpec::default().barrier_timeout_s,
     )?;
+    let readiness_timeout_s = optional_positive_f64(
+        project,
+        backend,
+        settings,
+        "readiness_timeout_s",
+        SerenaFreshnessSpec::default().readiness_timeout_s,
+    )?;
     let spool_dir =
         optional_non_empty_string(project, backend, settings, "invalidation_spool_dir")?;
     let barrier_dir = optional_non_empty_string(project, backend, settings, "barrier_dir")?
@@ -620,6 +631,7 @@ fn parse_freshness(
         activation_deadline_s,
         queue_timeout_s,
         barrier_timeout_s,
+        readiness_timeout_s,
         barrier_dir,
         spool_dir,
         readiness_symbol,

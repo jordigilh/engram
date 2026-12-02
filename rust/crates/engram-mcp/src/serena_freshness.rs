@@ -574,6 +574,24 @@ impl WorkspaceRuntime {
         true
     }
 
+    /// Readiness failed after the settle proof; never leave this epoch Ready.
+    pub fn mark_flushing(&self) {
+        let mut state = self.lock_state();
+        state.state = WorkspacePhase::Flushing;
+        state.activated_epoch = 0;
+    }
+
+    /// Final CAS after the readiness proof. A hook event or generation loss
+    /// between settle and readiness aborts instead of marking ready.
+    pub fn reconfirm(&self, admission: &Admission) -> Result<(), WorkspaceBusy> {
+        let mut state = self.lock_state();
+        if !Self::is_ready_for(&state, admission) {
+            state.state = WorkspacePhase::Flushing;
+            return Err(WorkspaceBusy::flushing(&self.workspace, Some(state.epoch)));
+        }
+        Ok(())
+    }
+
     /// A dispatched write whose outcome/cancellation was not settled. The
     /// next call must re-prove the workspace before serving anything.
     pub fn dispatch_unknown(&self) {
@@ -1769,6 +1787,23 @@ mod extra_tests {
         let result = probe_worktree(Path::new("."), PROBE_TIMEOUT);
         assert!(result.error.is_none());
         assert!(result.fingerprint.contains("ref:"));
+    }
+
+    #[tokio::test]
+    async fn readiness_failure_reconfirmation_never_leaves_ready() {
+        let runtime = Arc::new(runtime(
+            Arc::new(ScriptedProbe::new(vec![])),
+            "/tmp/ws-reconfirm",
+        ));
+        let mut admission = runtime.admit().await.unwrap();
+        runtime
+            .ensure_ready(&mut admission, async { Ok(()) })
+            .await
+            .unwrap();
+        runtime.mark_flushing();
+        let error = runtime.reconfirm(&admission).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::WorkspaceFlushing);
+        assert_eq!(runtime.phase(), WorkspacePhase::Flushing);
     }
 
     #[test]

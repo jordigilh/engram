@@ -51,19 +51,22 @@ def main(argv: list[str]) -> int:
         print("engram-mcp serena.rs/serena_freshness.rs were not measured", file=sys.stderr)
         return 1
 
-    serena_percent = float(serena["summary"]["lines"]["percent"])
+    serena_cov, serena_total, serena_percent = production_coverage(serena)
+    freshness_cov, freshness_total, freshness_percent = production_coverage(freshness)
     crate_percent = float(data["totals"]["lines"]["percent"])
-    covered, total, freshness_percent = production_coverage(freshness)
-    print(f"engram-mcp serena.rs line coverage: {serena_percent:.2f}%")
+    print(
+        "engram-mcp serena.rs production line coverage: "
+        f"{serena_percent:.2f}% ({serena_cov}/{serena_total})"
+    )
     print(
         "engram-mcp serena_freshness.rs production line coverage: "
-        f"{freshness_percent:.2f}% ({covered}/{total})"
+        f"{freshness_percent:.2f}% ({freshness_cov}/{freshness_total})"
     )
     print(f"engram-mcp crate line coverage: {crate_percent:.2f}%")
 
     failures = []
     if serena_percent < 90.0:
-        failures.append(f"serena.rs {serena_percent:.2f}% < 90%")
+        failures.append(f"serena.rs production {serena_percent:.2f}% < 90%")
     if freshness_percent < 90.0:
         failures.append(f"serena_freshness.rs production {freshness_percent:.2f}% < 90%")
     if crate_percent < 90.0:

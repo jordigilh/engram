@@ -318,7 +318,9 @@ Landed:
   recycles a workspace through the supervisor before a readiness proof, and
   returns the Python `-32002` payloads/status codes unchanged. Like Python,
   freshness admission is enabled only when `invalidation_spool_dir` is
-  configured, and enabling it requires `readiness_symbol` or `readiness_file`.
+  configured, and enabling it requires `readiness_symbol` or `readiness_file`;
+  readiness has its own `readiness_timeout_s` (default 120 s) and is re-checked
+  by a final CAS before ready.
   The Rust activation deadline is floored to the supervisor spawn budget
   (`ready_timeout_s + terminate grace`) so a cold start cannot be cancelled
   and retried forever. Differential tests run the Python state machine and the Rust state machine

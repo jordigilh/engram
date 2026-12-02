@@ -79,8 +79,8 @@ Implemented:
   dedup, and startup reconciliation. Optional config keys under
   `[instances.*.backends.serena]`: `invalidation_spool_dir`, `barrier_dir`
   (defaults to `<spool>/.barrier`), `settle_s`, `activation_deadline_s`,
-  `queue_timeout_s`, `barrier_timeout_s`, `readiness_symbol`, and
-  `readiness_file`. Freshness admission/probing is enabled only when
+  `queue_timeout_s`, `barrier_timeout_s`, `readiness_timeout_s`,
+  `readiness_symbol`, and `readiness_file`. Freshness admission/probing is enabled only when
   `invalidation_spool_dir` is configured (matching the Python multiplex), and
   enabling it requires `readiness_symbol` or `readiness_file`; startup fails
   closed otherwise. `activation_deadline_s` is floored to

@@ -1264,6 +1264,7 @@ pub struct SerenaWorkspaceAdapter {
     freshness_probe: Arc<dyn WorktreeProbe>,
     readiness_symbol: Option<String>,
     readiness_file: Option<String>,
+    readiness_timeout: Duration,
     runtimes: Arc<StdMutex<HashMap<String, Arc<WorkspaceRuntime>>>>,
     generations: Arc<StdMutex<HashMap<String, u64>>>,
 }
@@ -1354,6 +1355,8 @@ impl SerenaWorkspaceAdapter {
             freshness_probe: Arc::new(GitWorktreeProbe),
             readiness_symbol: spec.freshness.readiness_symbol.clone(),
             readiness_file: spec.freshness.readiness_file.clone(),
+            readiness_timeout: Duration::try_from_secs_f64(spec.freshness.readiness_timeout_s)
+                .unwrap_or(Duration::from_secs(120)),
             runtimes,
             generations,
         };
@@ -1481,16 +1484,11 @@ impl SerenaWorkspaceAdapter {
         if recycled {
             runtime.runtime_lost();
         }
-        let (url, _lease) = self
+        let (_url, _lease) = self
             .supervisor
             .lease(workspace)
             .await
             .map_err(|error| error.message())?;
-        if self.readiness_symbol.is_some() || self.readiness_file.is_some() {
-            self.readiness_call(&url, workspace)
-                .await
-                .map_err(|error| error.message)?;
-        }
         if self.freshness.settle_s > 0.0 {
             tokio::time::sleep(Duration::from_secs_f64(self.freshness.settle_s)).await;
         }
@@ -1722,6 +1720,24 @@ impl SerenaWorkspaceAdapter {
         Ok(())
     }
 
+    async fn readiness_for_workspace(
+        &self,
+        runtime: &WorkspaceRuntime,
+        workspace: &str,
+    ) -> Result<(), UpstreamFailure> {
+        let (url, lease) = self
+            .supervisor
+            .lease(workspace)
+            .await
+            .map_err(|error| UpstreamFailure::before_dispatch(error.message()))?;
+        if self.observe_generation(runtime, workspace, lease.generation()) {
+            return Err(UpstreamFailure::before_dispatch(
+                "Serena process was replaced during the readiness probe",
+            ));
+        }
+        self.readiness_call(&url, workspace).await
+    }
+
     async fn call_once(
         &self,
         url: &Url,
@@ -1816,6 +1832,28 @@ impl SerenaWorkspaceAdapter {
                 .ensure_ready(&mut admission, prepare)
                 .await
                 .map_err(busy_to_backend)?;
+            if self.readiness_symbol.is_some() || self.readiness_file.is_some() {
+                let readiness = tokio::time::timeout(
+                    self.readiness_timeout,
+                    self.readiness_for_workspace(&runtime, workspace),
+                )
+                .await;
+                match readiness {
+                    Ok(Ok(())) => runtime.reconfirm(&admission).map_err(busy_to_backend)?,
+                    Ok(Err(error)) => {
+                        runtime.mark_flushing();
+                        return Err(BackendError::transient(error.message)
+                            .typed(TypedError::flushing().in_workspace(workspace.to_string())));
+                    }
+                    Err(_) => {
+                        runtime.mark_flushing();
+                        return Err(BackendError::transient(format!(
+                            "Serena readiness probe timed out for {workspace}"
+                        ))
+                        .typed(TypedError::flushing().in_workspace(workspace.to_string())));
+                    }
+                }
+            }
         } else {
             runtime
                 .check_reconciled(&admission)
@@ -2696,6 +2734,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn launcher_rejects_empty_and_unspawnable_commands() {
+        let launcher = TokioProcessLauncher;
+        let empty = match launcher
+            .launch(LaunchSpec {
+                workspace: "/workspace/alpha".into(),
+                port: 0,
+                command: Vec::new(),
+                env: Default::default(),
+            })
+            .await
+        {
+            Ok(_) => panic!("an empty command must be rejected"),
+            Err(error) => error,
+        };
+        assert!(empty.contains("must not be empty"));
+
+        let missing = match launcher
+            .launch(LaunchSpec {
+                workspace: "/workspace/alpha".into(),
+                port: 0,
+                command: vec!["/nonexistent/engram-287-serena".into()],
+                env: Default::default(),
+            })
+            .await
+        {
+            Ok(_) => panic!("a missing program must fail to spawn"),
+            Err(error) => error,
+        };
+        assert!(missing.contains("could not spawn Serena"));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_workspace_has_no_endpoint_or_generation() {
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(FakeProbe::default());
+        let supervisor = Arc::new(supervised(
+            &spec(&["serena", "--port", "{port}"]),
+            launcher,
+            probe,
+            FakeClock::new(),
+        ));
+        assert!(supervisor.endpoint("/workspace/missing").await.is_none());
+        assert!(supervisor.generation("/workspace/missing").await.is_none());
+    }
+
+    #[tokio::test]
     async fn recycle_checked_reports_busy_when_a_lease_is_live() {
         let launcher = FakeLauncher::new();
         let probe = Arc::new(FakeProbe::default());
@@ -2803,6 +2887,25 @@ mod tests {
     }
 
     #[test]
+    fn supervisor_and_adapter_construction_validate_empty_inputs() {
+        let mut empty = spec(&["serena", "--port", "{port}"]);
+        empty.command.clear();
+        assert!(SerenaSupervisor::with_default_runtime(&empty).is_err());
+
+        let mut no_roots = spec(&["serena", "--port", "{port}"]);
+        no_roots.allowed_roots.clear();
+        assert!(SerenaWorkspaceAdapter::from_spec(&no_roots, 5.0).is_err());
+
+        let mut barrier_only = spec(&["serena", "--port", "{port}"]);
+        barrier_only.freshness.barrier_dir = Some("/tmp/barrier".into());
+        assert!(SerenaWorkspaceAdapter::from_spec(&barrier_only, 5.0).is_err());
+
+        let mut readiness_only = spec(&["serena", "--port", "{port}"]);
+        readiness_only.freshness.readiness_symbol = Some("Ready".into());
+        assert!(SerenaWorkspaceAdapter::from_spec(&readiness_only, 5.0).is_err());
+    }
+
+    #[test]
     fn activation_deadline_is_floored_to_the_spawn_budget() {
         let mut settings = spec(&["serena", "--port", "{port}"]);
         settings.ready_timeout_s = 30.0;
@@ -2845,6 +2948,33 @@ mod tests {
         for name in ["rename_symbol", "replace_content", "unknown_future_tool"] {
             assert!(!is_serena_read_only_tool(name), "{name} is a write");
         }
+    }
+
+    #[test]
+    fn authorization_error_messages_are_the_python_contract() {
+        assert_eq!(
+            WorkspaceAuthError::Denied("outside".into()).message(),
+            "outside"
+        );
+        assert!(WorkspaceAuthError::Timeout
+            .message()
+            .contains("timed out; retry"));
+    }
+
+    #[test]
+    fn expand_home_and_lexical_normalization_handle_local_paths() {
+        let home = expand_home("~/engram-287");
+        assert!(!home.to_string_lossy().starts_with('~'));
+        assert!(home.ends_with("engram-287"));
+        assert_eq!(
+            normalize_path(Path::new("/nonexistent/./engram/../287")),
+            PathBuf::from("/nonexistent/287")
+        );
+    }
+
+    #[test]
+    fn default_liveness_probe_constructs() {
+        let _probe = McpInitializeProbe::default();
     }
 
     #[test]

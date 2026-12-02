@@ -109,6 +109,11 @@ async fn mock_post(
             if !headers.contains_key("mcp-session-id") {
                 return StatusCode::BAD_REQUEST.into_response();
             }
+            if name == "find_symbol"
+                && arguments.get("name_path_pattern").and_then(Value::as_str) == Some("SlowReady")
+            {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
             match name.as_str() {
                 "initial_instructions" => sse(json!({
                     "jsonrpc": "2.0",
@@ -310,9 +315,32 @@ fn temp_dir(label: &str) -> std::path::PathBuf {
 }
 
 fn next_test_port() -> u16 {
-    static NEXT: std::sync::OnceLock<std::sync::atomic::AtomicU32> = std::sync::OnceLock::new();
-    NEXT.get_or_init(|| std::sync::atomic::AtomicU32::new(19_000 + (std::process::id() % 200) * 40))
-        .fetch_add(40, Ordering::SeqCst) as u16
+    // Ask the OS for a free ephemeral base, then prove the whole supervisor
+    // span (base..base+20) binds before handing it to the test. Fixed pid-based
+    // ranges collided when cargo/llvm-cov ran test binaries concurrently.
+    loop {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let base = listener.local_addr().unwrap().port();
+        drop(listener);
+        if base > u16::MAX - 20 {
+            continue;
+        }
+        let mut guards = Vec::new();
+        let mut free = true;
+        for offset in 0..20 {
+            match std::net::TcpListener::bind(("127.0.0.1", base + offset)) {
+                Ok(guard) => guards.push(guard),
+                Err(_) => {
+                    free = false;
+                    break;
+                }
+            }
+        }
+        drop(guards);
+        if free {
+            return base;
+        }
+    }
 }
 
 fn specification(roots: &[std::path::PathBuf], port_base: u16) -> SerenaSupervisorSpec {
@@ -1274,5 +1302,92 @@ async fn an_unconfigured_workspace_is_not_probed_or_fenced() {
     .await;
     assert_eq!(status, StatusCode::OK, "{payload}");
     assert_eq!(payload["result"]["isError"], false);
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn a_freshness_enabled_write_is_dispatched_once_and_served() {
+    let alpha = temp_dir("fresh-write");
+    let mut spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    spec.freshness.spool_dir = Some(
+        plain_temp_dir("fresh-write-spool")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    spec.freshness.readiness_symbol = Some("Ready".into());
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
+    let session = initialize(&app, "family", &alpha).await;
+
+    let (status, _, _) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, headers, payload) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        3,
+        "rename_symbol",
+        json!({"name_path": "Foo", "new_name": "Bar"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{headers:?} {payload}");
+    assert_eq!(payload["result"]["isError"], false);
+    assert_eq!(
+        launcher
+            .state(alpha.to_str().unwrap())
+            .unwrap()
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name == "rename_symbol")
+            .count(),
+        1,
+        "a settled write is dispatched exactly once"
+    );
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn readiness_has_its_own_budget_after_a_slow_cold_spawn() {
+    let alpha = temp_dir("slow-readiness");
+    let mut spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    spec.ready_timeout_s = 30.0;
+    spec.freshness.activation_deadline_s = 20.0;
+    spec.freshness.readiness_timeout_s = 5.0;
+    spec.freshness.readiness_symbol = Some("SlowReady".into());
+    spec.freshness.spool_dir = Some(
+        plain_temp_dir("slow-readiness-spool")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
+    let session = initialize(&app, "family", &alpha).await;
+    let started = std::time::Instant::now();
+    let (status, _, payload) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    assert!(started.elapsed() < Duration::from_secs(30));
     supervisor.stop().await;
 }

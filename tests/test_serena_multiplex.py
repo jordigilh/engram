@@ -1242,6 +1242,18 @@ def test_pinned_workspace_endpoints_do_not_activate_the_shared_upstream(
                 content=b'{"jsonrpc":"2.0","id":3,"result":{"content":[]}}',
             )
 
+        async def post(self, url, **kwargs):
+            import json as _json
+
+            response = await self.request(
+                "POST",
+                url,
+                content=_json.dumps(kwargs.get("json", {})).encode(),
+                headers=kwargs.get("headers"),
+            )
+            response.request = httpx.Request("POST", url)
+            return response
+
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: FakeClient())
     app = serena_multiplex.build_app(
         ["kubernaut"],
@@ -1269,3 +1281,107 @@ def test_pinned_workspace_endpoints_do_not_activate_the_shared_upstream(
     assert response.status_code == 200
     assert calls
     assert {url for _method, url, _content, _headers in calls} == {pinned_url}
+
+
+def test_unmapped_workspace_still_activates_the_shared_upstream(
+    serena_multiplex, tmp_path, monkeypatch
+):
+    import httpx
+    from starlette.testclient import TestClient
+
+    mapped = tmp_path / "mapped"
+    unmapped = tmp_path / "unmapped"
+    mapped.mkdir()
+    unmapped.mkdir()
+    calls = []
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def request(self, method, url, content=None, headers=None):
+            calls.append((method, url, content, dict(headers or {})))
+            if len(calls) == 1:
+                return httpx.Response(
+                    200,
+                    headers={
+                        "mcp-session-id": "upstream-1",
+                        "content-type": "application/json",
+                    },
+                    content=b'{"jsonrpc":"2.0","id":1,"result":{}}',
+                )
+            if method == "POST" and b"notifications/initialized" in (content or b""):
+                return httpx.Response(202, content=b"")
+            if method == "POST" and b"initial_instructions" in (content or b""):
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "application/json"},
+                    content=b'{"jsonrpc":"2.0","id":2,"result":{"content":[]}}',
+                )
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                content=b'{"jsonrpc":"2.0","id":3,"result":{"content":[]}}',
+            )
+
+        async def post(self, url, **kwargs):
+            import json as _json
+
+            response = await self.request(
+                "POST",
+                url,
+                content=_json.dumps(kwargs.get("json", {})).encode(),
+                headers=kwargs.get("headers"),
+            )
+            response.request = httpx.Request("POST", url)
+            return response
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: FakeClient())
+    app = serena_multiplex.build_app(
+        ["kubernaut"],
+        "http://default-upstream/mcp",
+        allowed_roots=[mapped, unmapped],
+        workspace_upstreams={str(mapped.resolve()): "http://pinned/mcp"},
+    )
+    client = TestClient(app)
+    initialized = client.post(
+        f"/mcp/kubernaut?workspace={urllib.parse.quote(str(unmapped))}",
+        json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+    )
+    session = initialized.headers["mcp-session-id"]
+    response = client.post(
+        f"/mcp/kubernaut?workspace={urllib.parse.quote(str(unmapped))}",
+        headers={"mcp-session-id": session},
+        json={
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "find_symbol", "arguments": {"name_path_pattern": "X"}},
+        },
+    )
+
+    assert response.status_code == 200
+    assert any(
+        url == "http://default-upstream/mcp" and b"activate_project" in (content or b"")
+        for _method, url, content, _headers in calls
+    )
+
+
+def test_supervisor_command_must_pin_the_workspace(serena_multiplex, monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        serena_multiplex.sys,
+        "argv",
+        [
+            "engram-serena-multiplex",
+            "--allowed-root",
+            str(tmp_path),
+            "--workspace-serena-command",
+            "serena start-mcp-server --port {port}",
+        ],
+    )
+
+    with pytest.raises(SystemExit):
+        serena_multiplex.main()

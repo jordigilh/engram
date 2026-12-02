@@ -50,26 +50,26 @@ change ticket.
 | --- | --- | --- |
 | Stack merged | #286, #287, #288 merged; #289 rebased to `main` | merge commit SHAs |
 | Unit/integration tests | Python unit tier, Rust `cargo test --all`, clippy/fmt | CI run URLs |
-| Parity harness | 100% of fixture calls explained; read tools >= 95% identical | `docs/audits/2026-12-02-289-serena-cutover.md` report |
+| Parity harness | 100% of fixture calls explained; read tools 10/10 (100%), gate fails below 95% | `docs/audits/2026-12-02-289-serena-cutover.md` report |
 | Rollback artifact | `create`, `verify`, and restore rehearsal pass | archive path, SHA-256, rehearsal output |
 | Hook relink | invalidation hooks active in every family worktree | `git config core.hooksPath`, rendered hook paths |
 | Baseline metrics | at least 7 days before cutover in `gateway-calls.jsonl` | baseline query output |
 | Serena version | main / 2.2.0 build with `restart_language_server` and SIGTERM fixes | `serena --version` |
 | Backup | current plists, units, config, and binary copied | backup directory listing |
 
-Parity command (from the repository, with a built Rust binary):
+Parity command (from the repository; Rust integration test):
 
 ```bash
-cargo build --manifest-path rust/Cargo.toml -p engram-mcp --locked
-PYTHONPATH=src python -m engram.deploy.serena_parity \
-  --rust-binary rust/target/debug/engram-mcp \
-  --report docs/audits/2026-12-02-289-serena-cutover-parity.md
+mkdir -p artifacts
+SERENA_PARITY_REPORT=artifacts/serena-parity.md \
+  cargo test --manifest-path rust/Cargo.toml -p engram-mcp \
+    --test serena_parity --locked -- --ignored --nocapture
 ```
 
-The harness starts the Python multiplex and the Rust gateway on free test
-ports, points both at the same fixture Serena upstream, replays
-`tests/fixtures/serena_parity/calls.json`, and fails on any unexplained diff or
-a read-tool normalized identity below 95%.
+The test starts the Python multiplex and the `engram-mcp` binary on free test
+ports, points both at the same fixture Serena upstream, replays all 17 tools
+plus the overflow and `tools/list` cases, and fails on any unexplained diff or
+a read-tool normalized identity below 95% (current fixture: 10/10, 100%).
 
 ## 3. Build and install the Rust binary (no traffic change)
 
@@ -94,24 +94,22 @@ systemd unit for `engram-mcp`; do not create a multiplex unit.
 
 ## 4. Create the rollback artifact (before removing anything)
 
-Run this from the **cutover commit** (or any checkout that contains
-`src/engram/deploy/serena_cutover_artifact.py`) and pass `--repo-ref` with the
-pre-cutover commit/tag. The pre-cutover checkout does **not** contain the
-helper; `--repo-ref` reads the deleted templates from git. The helper archives
-the installed Python console script, the modules the venv actually imports,
-the launcher, the live deployment templates, the repository templates, and a
-SHA-256 manifest.
+Run this from the **cutover commit** and pass `--ref` with the pre-cutover
+commit/tag. The script uses `git archive` to capture the Python sources,
+launcher, and removed launchd/systemd templates from that ref, then adds the
+deployed console script and live plist/unit definitions plus a SHA-256
+manifest.
 
 ```bash
 set -euo pipefail
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 ARTIFACT_DIR="$HOME/.engram/artifacts/serena-cutover-$STAMP"
 mkdir -p "$ARTIFACT_DIR"
-PYTHONPATH=src python -m engram.deploy.serena_cutover_artifact create \
+sh scripts/serena-cutover-artifact.sh create \
   --home "$HOME/.engram" \
   --user-home "$HOME" \
   --repo /path/to/engram \
-  --repo-ref "<pre-cutover-ref>" \
+  --ref "<pre-cutover-ref>" \
   --dest "$ARTIFACT_DIR" \
   --name "serena-python-rollback-$STAMP.tar.gz" \
   | tee "$ARTIFACT_DIR/create.log"
@@ -119,31 +117,32 @@ ARCHIVE="$ARTIFACT_DIR/serena-python-rollback-$STAMP.tar.gz"
 ARCHIVE_SHA="$(shasum -a 256 "$ARCHIVE" | awk '{print $1}')"  # Linux: sha256sum
 printf '%s  %s\n' "$ARCHIVE_SHA" "$(basename "$ARCHIVE")" \
   | tee "$ARTIFACT_DIR/SHA256SUMS"
-PYTHONPATH=src python -m engram.deploy.serena_cutover_artifact verify \
+sh scripts/serena-cutover-artifact.sh verify \
   --artifact "$ARCHIVE" --sha256 "$ARCHIVE_SHA"
 ```
 
 `--user-home` archives the live `~/Library/LaunchAgents` or
 `~/.config/systemd/user` multiplex/liveness definitions, not just repository
-templates. The helper resolves the modules the deployed venv actually imports,
-so an editable install (`__editable__.engram-*.pth`) is supported. If the
-deployment override path is non-default, add `--extra-home <glob>` for it.
+templates. The Python sources come from the pre-cutover `--ref`, so an editable
+install is covered without depending on the live checkout. The archive is a
+same-home artifact: the console script keeps its original venv shebang, so
+restore into the same `~/.engram` layout (or install a matching venv first).
 
 Rehearse the restore before the change window:
 
 ```bash
 REHEARSAL="$(mktemp -d /tmp/serena-rollback-rehearsal.XXXXXX)"
-PYTHONPATH=src python -m engram.deploy.serena_cutover_artifact restore \
+sh scripts/serena-cutover-artifact.sh restore \
   --artifact "$ARCHIVE" --sha256 "$ARCHIVE_SHA" \
   --home "$REHEARSAL" --rehearse
 test -x "$REHEARSAL/venv/bin/engram-serena-multiplex"
-test -f "$REHEARSAL/modules/engram/pipeline/serena_multiplex.py"
+test -f "$REHEARSAL/src/engram/pipeline/serena_multiplex.py"
 ```
 
-The rehearsal imports every archived module with `python -S` and an empty
-`PYTHONPATH`, and asserts each imported `__file__` is under the rehearsal
-directory. Record the archive SHA-256 and the rehearsal output; a module that
-can only be imported from the live checkout fails the gate.
+The rehearsal imports every archived module with `python3 -S` from the
+restored `src` tree and asserts each imported `__file__` is under that tree.
+Record the archive SHA-256 and the rehearsal output; a module that can only be
+imported from the live checkout fails the gate.
 
 ## 5. Switch the config and stop the Python jobs
 
@@ -160,7 +159,7 @@ can only be imported from the live checkout fails the gate.
    for plist in "$HOME"/Library/LaunchAgents/io.vectorize.serena-multiplex.*.plist; do
      [ -f "$plist" ] || continue
      plutil -extract ProgramArguments json -o - "$plist" \
-       | python -c 'import json,sys; a=json.load(sys.stdin); print("\n".join(a[i+1] for i,x in enumerate(a[:-1]) if x=="--allowed-root"))'
+       | python3 -c 'import json,sys; a=json.load(sys.stdin); print("\n".join(a[i+1] for i,x in enumerate(a[:-1]) if x=="--allowed-root"))'
    done | sort -u | tee /tmp/serena-allowed-roots-before.txt
    # Linux equivalent:
    grep -ho -- '--allowed-root[= ][^ ]*' \
@@ -200,7 +199,7 @@ can only be imported from the live checkout fails the gate.
    for unit in $(systemctl --user list-unit-files --plain --no-legend        'engram-serena-multiplex-*.service' 'engram-serena-liveness-*.service'        | awk '{print $1}'); do
      systemctl --user disable --now "$unit" 2>/dev/null || true
    done
-   systemctl --user list-units --all 'engram-serena-{multiplex,liveness}-*.service' || true
+   systemctl --user list-units --all 'engram-serena-multiplex-*.service' 'engram-serena-liveness-*.service' || true
    ```
 
 6. Remove the plist/unit files from the live home only after the artifact is
@@ -245,42 +244,39 @@ Metrics source: `$HOME/.engram/logs/gateway-calls.jsonl`. Compute the same
 window before and after cutover (replace dates):
 
 ```bash
-python - <<'PY'
-import json, pathlib, statistics
-path = pathlib.Path.home() / ".engram/logs/gateway-calls.jsonl"
-rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-rows = [r for r in rows if r.get("backend") == "serena"]
-errors = [r for r in rows if r.get("outcome") != "ok"]
-latencies = [r["latency_ms"] for r in rows if "latency_ms" in r]
-print({
-    "calls": len(rows),
-    "success_rate": round(1 - len(errors) / max(len(rows), 1), 4),
-    "p50_ms": round(statistics.median(latencies), 1) if latencies else None,
-    "p95_ms": round(sorted(latencies)[int(len(latencies) * 0.95) - 1], 1) if latencies else None,
-    "workspaces": len({r.get("workspace") for r in rows if r.get("workspace")}),
-    "generations": len({r.get("upstream_generation") for r in rows if r.get("upstream_generation")}),
-})
-PY
+LOG="$HOME/.engram/logs/gateway-calls.jsonl"
+ROWS=$(mktemp)
+jq -c 'select(.backend == "serena")' "$LOG" > "$ROWS"
+calls=$(wc -l < "$ROWS" | tr -d ' ')
+errors=$(jq -r 'select(.outcome != "ok") | .outcome' "$ROWS" | wc -l | tr -d ' ')
+latencies=$(mktemp)
+jq -r '.latency_ms // empty' "$ROWS" | sort -n > "$latencies"
+p50=$(awk '{a[NR]=$1} END {if (NR) print a[int((NR+1)/2)]; else print "n/a"}' "$latencies")
+p95=$(awk '{a[NR]=$1} END {if (NR) {i=int(NR*0.95); if (i<NR*0.95) i++; print a[i]} else print "n/a"}' "$latencies")
+workspaces=$(jq -r 'select(.workspace) | .workspace' "$ROWS" | sort -u | wc -l | tr -d ' ')
+generations=$(jq -r 'select(.upstream_generation) | .upstream_generation' "$ROWS" | sort -u | wc -l | tr -d ' ')
+awk -v c="$calls" -v e="$errors" -v p50="$p50" -v p95="$p95" -v w="$workspaces" -v g="$generations" \
+  'BEGIN { printf "calls=%s success_rate=%.4f p50_ms=%s p95_ms=%s workspaces=%s generations=%s\n", c, 1-e/(c?c:1), p50, p95, w, g }'
+rm -f "$ROWS" "$latencies"
 ```
 
 Direct-vs-gateway warm overhead (same idempotent call, warm upstream):
 
 ```bash
-python scripts/serena-latency-probe.py \
+sh scripts/serena-latency-probe.sh \
   --url http://127.0.0.1:8892/mcp --samples 30 --tool find_symbol \
   --arguments '{"name_path_pattern":"Widget"}' --activate-project <project> \
   | tee /tmp/serena-direct-latency.txt
-python scripts/serena-latency-probe.py \
-  --url "http://127.0.0.1:8898/mcp/<project>?workspace=$(python -c 'import urllib.parse; print(urllib.parse.quote("<absolute-checkout>"))')" \
+WORKSPACE_ENC="$(printf '%s' "<absolute-checkout>" | jq -sRr @uri)"
+sh scripts/serena-latency-probe.sh \
+  --url "http://127.0.0.1:8898/mcp/<project>?workspace=$WORKSPACE_ENC" \
   --samples 30 --tool find_symbol \
   --arguments '{"name_path_pattern":"Widget"}' \
   | tee /tmp/serena-gateway-latency.txt
-python - <<'PY'
-import re
-direct = float(re.search(r"p95_ms=([0-9.]+)", open("/tmp/serena-direct-latency.txt").read()).group(1))
-gateway = float(re.search(r"p95_ms=([0-9.]+)", open("/tmp/serena-gateway-latency.txt").read()).group(1))
-print({"direct_p95_ms": direct, "gateway_p95_ms": gateway, "overhead_ms": round(gateway - direct, 3)})
-PY
+direct_p95=$(sed -n 's/.*p95_ms=\([0-9.]*\).*/\1/p' /tmp/serena-direct-latency.txt)
+gateway_p95=$(sed -n 's/.*p95_ms=\([0-9.]*\).*/\1/p' /tmp/serena-gateway-latency.txt)
+awk -v d="$direct_p95" -v g="$gateway_p95" \
+  'BEGIN { printf "direct_p95_ms=%s gateway_p95_ms=%s overhead_ms=%.3f\n", d, g, g-d }'
 ```
 
 Gates for the 7-day window:
@@ -308,12 +304,12 @@ set -euo pipefail
 ARTIFACT="<path from section 4>/serena-python-rollback-<STAMP>.tar.gz"
 ARCHIVE_SHA="$(awk '{print $1}' "$(dirname "$ARTIFACT")/SHA256SUMS")"
 STAMP="<stamp>"
-PYTHONPATH=src python -m engram.deploy.serena_cutover_artifact verify \
+sh scripts/serena-cutover-artifact.sh verify \
   --artifact "$ARTIFACT" --sha256 "$ARCHIVE_SHA"
 cp "$HOME/.engram/runtime/native-instances.toml" \
    "$HOME/.engram/runtime/native-instances.toml.pre-rollback-$STAMP"
 REHEARSAL="$(mktemp -d /tmp/serena-rollback.XXXXXX)"
-PYTHONPATH=src python -m engram.deploy.serena_cutover_artifact restore \
+sh scripts/serena-cutover-artifact.sh restore \
   --artifact "$ARTIFACT" --sha256 "$ARCHIVE_SHA" \
   --home "$REHEARSAL" --rehearse
 ```
@@ -330,7 +326,13 @@ install -m 0644 "$REHEARSAL/scripts/serena-launchd-supervisor.py" \
   "$HOME/.engram/scripts/serena-launchd-supervisor.py"
 MODULE_DIR="$(HOME="$HOME" "$HOME/.engram/venv/bin/python" -c \
   'import pathlib; from engram.pipeline import serena_multiplex; print(pathlib.Path(serena_multiplex.__file__).resolve().parent)')"
-install -m 0644 "$REHEARSAL"/modules/engram/pipeline/*.py "$MODULE_DIR/"
+install -m 0644 \
+  "$REHEARSAL/src/engram/pipeline/serena_multiplex.py" \
+  "$REHEARSAL/src/engram/pipeline/serena_supervisor.py" \
+  "$REHEARSAL/src/engram/pipeline/serena_workspaces.py" \
+  "$REHEARSAL/src/engram/pipeline/serena_liveness.py" \
+  "$REHEARSAL/src/engram/pipeline/zvec_policy.py" \
+  "$MODULE_DIR/"
 for plist in "$REHEARSAL"/deployed/Library/LaunchAgents/io.vectorize.serena-multiplex.*.plist \
              "$REHEARSAL"/deployed/Library/LaunchAgents/io.vectorize.serena-liveness.*.plist; do
   [ -f "$plist" ] || continue
@@ -340,7 +342,7 @@ for plist in "$REHEARSAL"/deployed/Library/LaunchAgents/io.vectorize.serena-mult
   launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/$label.plist"
 done
 for _ in $(seq 1 30); do
-  curl -s -o /dev/null http://127.0.0.1:8893/mcp && break
+  curl -fsS --max-time 2 http://127.0.0.1:8893/mcp >/dev/null && break
   sleep 1
 done
 # Before this line, replace the supervisor block in native-instances.toml with

@@ -390,17 +390,19 @@ Landed:
   relay to the Rust gateway (:8898). The Python multiplex launchd/systemd
   templates and standalone liveness job templates are removed from fresh
   installs; the documented URL relay and rollback artifact remain through the
-  soak window. A Python/Rust parity harness
-  (`src/engram/deploy/serena_parity.py`) replays a frozen fixture against both
-  multiplexes and fails on any unexplained diff or a read-tool ratio below 95%.
-  The cutover/rollback procedure is `docs/SERENA_MULTIPLEX_CUTOVER.md`.
+  soak window. The Rust integration test
+  `rust/crates/engram-mcp/tests/serena_parity.rs` replays all 17 tools plus
+  `tools/list` against both multiplexes and fails on any unexplained diff or a
+  read-tool normalized identity below 95% (current fixture: 10/10, 100%); `scripts/serena-cutover-artifact.sh`
+  provides the shell rollback artifact. The cutover/rollback procedure is
+  `docs/SERENA_MULTIPLEX_CUTOVER.md`.
 - Tests: workspace state machine, tombstones/recovery, barrier broker,
   supervisor (including a hung listener), generator, admin endpoints,
-  auth-timeout typing, parity allowlisting, and rollback artifact
+  auth-timeout typing, Rust parity, and the shell rollback artifact
   (`tests/test_serena_workspaces.py`, `tests/test_serena_barrier.py`,
   `tests/test_serena_supervisor.py`, `tests/test_generate_family_hooks.py`,
-  `tests/test_serena_parity_harness.py`,
-  `tests/test_serena_cutover_artifact.py`).
+  `rust/crates/engram-mcp/tests/serena_parity.rs`,
+  `scripts/serena-cutover-artifact.sh`).
 
 Pending before the issue is closed:
 

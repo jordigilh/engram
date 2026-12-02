@@ -39,10 +39,6 @@ jobs:
           # The native zvec-grep deployment path (#249) is deterministic
           # business logic: rendering, fail-closed preflight, verify, uninstall.
           coverage report --include='*/src/engram/deploy/zvec_grep_native.py' --fail-under=90
-          # Serena cutover tooling (#289): parity allowlisting and the
-          # rollback artifact are business-critical deployment contracts.
-          coverage report --include='*/src/engram/deploy/serena_parity.py' --fail-under=90
-          coverage report --include='*/src/engram/deploy/serena_cutover_artifact.py' --fail-under=90
 
   opencode-plugin-tests:
     runs-on: ubuntu-latest
@@ -84,21 +80,20 @@ jobs:
         with:
           workspaces: rust
 
-      - name: Install the parity harness runtime
+      - name: Install the Python multiplex runtime
         run: |
           pip install -e . --no-deps
           pip install "starlette==1.10.0" "uvicorn==0.54.0" "httpx==0.29.0"
 
-      - name: Build the Rust gateway
-        working-directory: rust
-        run: cargo build -p engram-mcp --locked
+      - name: Rollback artifact shell selftest (#289)
+        run: sh scripts/serena-cutover-artifact.sh selftest
 
       - name: Python/Rust Serena parity gate (#289)
         run: |
           mkdir -p artifacts
-          python -m engram.deploy.serena_parity \
-            --rust-binary rust/target/debug/engram-mcp \
-            --report artifacts/serena-parity.md
+          SERENA_PARITY_REPORT=artifacts/serena-parity.md \
+            cargo test --manifest-path rust/Cargo.toml -p engram-mcp \
+              --test serena_parity --locked -- --ignored --nocapture
 
       - name: Upload the parity report
         if: always()

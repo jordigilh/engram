@@ -23,16 +23,15 @@ This slice prepares the cutover; it does not touch the live host.
   They now relay to the host Rust gateway (:8898), which owns the supervisor;
   otherwise a fresh container topology would still require the removed hop.
 - A parity harness can run both real implementations without touching the live
-  host: the Python multiplex and Rust gateway each own the same deterministic
-  fixture Serena upstream through their workspace supervisors, and the Rust
-  gateway accepts a dynamic `--port`.
+  host: the Python multiplex and Rust gateway are started on free test ports
+  and both forward to the same deterministic fixture Serena upstream.
 - The Python multiplex source and console script remain in the tree for the
   soak window. #232, not #289, deletes them.
 
 ## Plan
 
 1. Ship a parity harness with a frozen call fixture, explained-diff allowlist,
-   dynamic Rust port, and a hard 95% read-tool gate.
+   dynamic Rust port, and a read-tool gate that fails below 95% (current fixture: 10/10).
 2. Ship a rollback-artifact helper (create/verify/restore/rehearse) with a
    SHA-256 manifest and path-traversal protection.
 3. Migrate the native config template to the supervisor form; add a
@@ -41,8 +40,8 @@ This slice prepares the cutover; it does not touch the live host.
    update install/setup/open-code/hook/rule docs.
 5. Write the cutover/rollback runbook with exact commands, gates, soak metrics,
    and evidence list.
-6. Add tests for parity allowlisting, artifact safety, and topology guards;
-   keep coverage >= 90% for the new deploy modules.
+6. Add Rust parity coverage, a shell artifact selftest, and topology guards;
+   avoid Python cutover tooling that #232 would have to delete.
 7. Run adversarial review loops, then open the stacked PR and monitor CI.
 
 Confidence after preflight: **0.86**. The mechanism is proven by the #286–#288
@@ -51,12 +50,12 @@ drift and real-Serena cold-start latency, both owned by the post-merge soak.
 
 ## Parity evidence
 
-Command:
+Command (Rust integration test):
 
 ```bash
-cargo build --manifest-path rust/Cargo.toml -p engram-mcp --locked
-PYTHONPATH=src python -m engram.deploy.serena_parity \
-  --rust-binary rust/target/debug/engram-mcp
+SERENA_PARITY_REPORT=artifacts/serena-parity.md \
+  cargo test --manifest-path rust/Cargo.toml -p engram-mcp \
+    --test serena_parity --locked -- --ignored --nocapture
 ```
 
 Result on 2026-12-02:
@@ -66,57 +65,37 @@ Result on 2026-12-02:
 - Read-tool normalized identity: **10/10 (100%)** after removing only the
   session header and the freshness envelope from the comparison.
 - Unexplained differences: **0**.
-- Raw wire-identical calls: 0/19. The harness reports raw identity separately:
+- Raw wire-identical calls: 0/19. The test reports raw identity separately:
   Python returns a downstream `Mcp-Session-Id`, Rust attaches
   `_meta.engram_freshness`, and `activate_project` interception text names the
   project in Python and the workspace in Rust. The freshness envelope is not
   blanket-allowlisted: `workspace` must equal the requested workspace and
   `backend_errors` must be empty, or the diff is unexplained.
 - The allowlist contains only the two `activate_project` interception text
-  paths; every entry requires a human-readable reason. Unit tests prove an
-  unlisted Serena payload difference stays unexplained and fails the report.
+  paths; read-tool differences can never be allowlisted.
 - The mock echoes the received tool arguments, so request-translation drift is
   visible, and `tools/list` is compared as a first-class result.
-- The harness exits non-zero on any unexplained diff or a read identity below
-  95%. It runs in the `serena-parity` CI job.
+- The test exits non-zero on any unexplained diff or a read identity below
+  95% (current fixture: 10/10, 100%). It runs in the `serena-parity` CI job.
 
-## Test and coverage evidence
+## Test and evidence
 
-Python (new/changed suites):
-
-```bash
-PYTHONPATH=src python -m pytest \
-  tests/test_serena_parity_harness.py \
-  tests/test_serena_cutover_artifact.py \
-  tests/test_serena_deployment.py \
-  tests/test_serena_latency_probe.py -q
-```
-
-Result: 57 passed, 1 skipped (the live harness test runs only when
-`ENGRAM_MCP_BIN` is set; it passed separately with the built binary).
-`tests/test_engram_gateway.py`: 132 passed, including the canonical supervisor
-example and the rollback loader.
-
-Coverage (branch, targeted modules):
-
-| Module | Coverage |
-| --- | --- |
-| `src/engram/deploy/serena_parity.py` | 91% |
-| `src/engram/deploy/serena_cutover_artifact.py` | 92% |
-
-CI enforces both at `--fail-under=90`. The live subprocess orchestration is
-excluded with a pragma; the pure comparison/allowlist/artifact paths are
-covered, and the live path is exercised by the harness invocation above.
-
-Rust:
+Rust parity and shell rollback tooling:
 
 ```bash
-cargo fmt --manifest-path rust/Cargo.toml --all --check
-cargo test --manifest-path rust/Cargo.toml -p engram-mcp registry::tests --locked
+cargo test --manifest-path rust/Cargo.toml -p engram-mcp --test serena_parity -- --ignored
+sh scripts/serena-cutover-artifact.sh selftest
+cargo test --manifest-path rust/Cargo.toml -p engram-mcp --test serena_workspace_routing
+cargo test --manifest-path rust/Cargo.toml -p engram-mcp registry::tests
 ```
 
-Result: 11 registry tests passed, including the canonical supervisor template
-and the rollback URL relay. The full Rust suite is part of CI.
+Result: parity integration test passed; rollback artifact selftest passed;
+27 workspace-routing tests and 11 registry tests passed. The Python Serena
+suite (including the pinned-endpoint regression) is 105 passed.
+
+There are no Python cutover-tooling modules or coverage gates to maintain after
+the direction change; the harness and artifact checks are Rust/shell artifacts
+inside the migration target.
 
 ## Control-objective mapping
 
@@ -161,6 +140,18 @@ slice does not claim ASVS clauses beyond those concrete checks.
   rehearsal path output, staging fallback, DEVNULL server pipes, refusing
   allowlisted read diffs, catalog-drift/read-allowlist tests, and the hook
   documentation anchor.
+- Review pass 3 (direction change): replaced the Python cutover tooling with
+  `rust/crates/engram-mcp/tests/serena_parity.rs` and POSIX shell artifact/
+  latency scripts. Findings were addressed: parity now fails on non-200 or
+  missing-result calls and requires the freshness envelope; pinned activation
+  is chosen per workspace and supervisor commands must pass
+  `--project {workspace}`; the artifact requires live or fallback service
+  definitions, archives `engram/__init__.py` and only the five Serena modules,
+  rejects unsafe names/member types and manifest mismatches, and selftests the
+  real modules; Rust child guards clean up on panic and readiness is checked at
+  the MCP layer; latency uses the session header, fails on non-2xx/no-result,
+  and checks initialize; docs use `python3`, separate systemd globs, and
+  `curl -fsS` readiness.
 
 ## Residual risks
 

@@ -213,6 +213,24 @@ impl Project {
         self
     }
 
+    /// Supervised Serena owners for this project, deduplicated by pointer.
+    pub fn serena_supervisors(&self) -> Vec<Arc<crate::serena::SerenaSupervisor>> {
+        let mut supervisors = Vec::new();
+        if let Some(backends) = &self.backends {
+            for (_, adapter) in &backends.adapters {
+                if let Some(supervisor) = adapter.serena_supervisor() {
+                    if !supervisors
+                        .iter()
+                        .any(|existing| Arc::ptr_eq(existing, &supervisor))
+                    {
+                        supervisors.push(supervisor);
+                    }
+                }
+            }
+        }
+        supervisors
+    }
+
     /// Best-effort catalog warm-up. A dead backend is simply absent from the
     /// catalog; prewarm never fails the process.
     pub async fn prewarm(&self) {
@@ -595,6 +613,16 @@ async fn post_endpoint(
         return StatusCode::ACCEPTED.into_response();
     }
 
+    let Some(id) = message_id else {
+        // Any other notification (including notifications/initialized) has no
+        // response body by MCP contract.
+        return StatusCode::ACCEPTED.into_response();
+    };
+
+    if !matches!(method, "ping" | "tools/list" | "tools/call") {
+        return sse(method_not_found_error(id, method));
+    }
+
     // Validate the cancellation envelope before binding a workspace: an
     // invalid notification must not leave the session pinned.
     let effective_workspace = if managed_workspace {
@@ -639,12 +667,6 @@ async fn post_endpoint(
         // URL-relay routes keep the historical request-scoped forwarding and
         // never store the raw query on the session.
         requested_workspace.clone()
-    };
-
-    let Some(id) = message_id else {
-        // Any other notification (including notifications/initialized) has no
-        // response body by MCP contract.
-        return StatusCode::ACCEPTED.into_response();
     };
 
     match method {
@@ -1422,5 +1444,102 @@ mod tests {
         one.expect("first refresh");
         two.expect("second refresh");
         assert_eq!(max.load(Ordering::SeqCst), 1);
+    }
+    #[tokio::test]
+    async fn a_rejected_method_does_not_bind_the_session_workspace() {
+        let alpha = workspace_temp_dir("method-alpha");
+        let beta = workspace_temp_dir("method-beta");
+        let (project, seen) = workspace_project(
+            &[
+                alpha.to_string_lossy().into_owned(),
+                beta.to_string_lossy().into_owned(),
+            ],
+            vec![tool_definition("find_symbol", "find")],
+        );
+        project.prewarm().await;
+        let app = router([project]);
+        let init = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/mcp/alpha")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let session = init.headers()[SESSION_HEADER].to_str().unwrap().to_string();
+
+        let unknown = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/mcp/alpha?workspace={}",
+                        urlencoding(&alpha.to_string_lossy())
+                    ))
+                    .header("content-type", "application/json")
+                    .header(SESSION_HEADER, &session)
+                    .body(axum::body::Body::from(
+                        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/mispelled"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::OK);
+
+        let call = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/mcp/alpha?workspace={}",
+                        urlencoding(&beta.to_string_lossy())
+                    ))
+                    .header("content-type", "application/json")
+                    .header(SESSION_HEADER, &session)
+                    .body(axum::body::Body::from(
+                        json!({
+                            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                            "params": {"name": "find_symbol", "arguments": {}}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(call.status(), StatusCode::OK);
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            [beta.to_string_lossy().into_owned()]
+        );
+    }
+
+    #[test]
+    fn project_exposes_its_serena_supervisors_for_shutdown() {
+        let root = workspace_temp_dir("shutdown-supervisor");
+        let spec = crate::registry::SerenaSupervisorSpec {
+            command: vec!["serena".into(), "--port".into(), "{port}".into()],
+            env: Default::default(),
+            allowed_roots: vec![root.to_string_lossy().into_owned()],
+            port_base: 19_000,
+            port_span: 10,
+            idle_ttl_s: 1_800.0,
+            max_processes: Some(1),
+            ready_timeout_s: 30.0,
+            liveness_timeout_s: 15.0,
+            liveness_cache_s: 30.0,
+        };
+        let adapter: Arc<dyn BackendAdapter> =
+            Arc::new(crate::serena::SerenaWorkspaceAdapter::from_spec(&spec, 5.0).unwrap());
+        let project = Project::with_backends("alpha", vec![("serena".into(), adapter)]);
+        assert_eq!(project.serena_supervisors().len(), 1);
     }
 }

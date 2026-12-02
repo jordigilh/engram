@@ -12,6 +12,8 @@ use url::Url;
 
 pub const DEFAULT_FORWARD_TIMEOUT_S: f64 = 60.0;
 pub const MAX_FORWARD_TIMEOUT_S: f64 = 600.0;
+/// Readiness/liveness deadlines must fit comfortably in a monotonic clock.
+pub const MAX_SUPERVISOR_TIMEOUT_S: f64 = 86_400.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
@@ -525,10 +527,20 @@ fn optional_positive_f64(
                 .ok_or_else(|| {
                     format!("Backend {project:?}/{backend:?} {key} must be a positive number")
                 })?;
-            if std::time::Duration::try_from_secs_f64(value).is_err() {
-                return Err(format!(
-                    "Backend {project:?}/{backend:?} {key} must be a usable duration"
-                ));
+            let duration = std::time::Duration::try_from_secs_f64(value).map_err(|_| {
+                format!("Backend {project:?}/{backend:?} {key} must be a usable duration")
+            })?;
+            if matches!(key, "ready_timeout_s" | "liveness_timeout_s") {
+                if duration.is_zero() {
+                    return Err(format!(
+                        "Backend {project:?}/{backend:?} {key} must be greater than zero"
+                    ));
+                }
+                if value > MAX_SUPERVISOR_TIMEOUT_S {
+                    return Err(format!(
+                        "Backend {project:?}/{backend:?} {key} must be at most {MAX_SUPERVISOR_TIMEOUT_S}s"
+                    ));
+                }
             }
             Ok(value)
         }
@@ -939,6 +951,14 @@ allowed_roots = ["/checkout"]
             (
                 "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/c\"]\nliveness_timeout_s=1e30\n",
                 "liveness_timeout_s must be a usable duration",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/c\"]\nready_timeout_s=1e19\n",
+                "ready_timeout_s must be at most",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/c\"]\nready_timeout_s=1e-20\n",
+                "ready_timeout_s must be greater than zero",
             ),
             (
                 "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\",\"--project\",\"/fixed/checkout\"]\nallowed_roots=[\"/c\"]\n",

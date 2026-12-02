@@ -490,14 +490,22 @@ impl LivenessProbe for McpInitializeProbe {
             .headers()
             .get("mcp-session-id")
             .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
         {
-            let _ = self
-                .client
-                .delete(url.clone())
-                .header("mcp-session-id", session_id)
-                .timeout(Duration::from_secs(2))
-                .send()
-                .await;
+            // Readiness must not wait for cleanup; bound the DELETE in a
+            // background task instead of spending the caller's budget.
+            let client = self.client.clone();
+            let delete_url = url.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = client
+                        .delete(delete_url)
+                        .header("mcp-session-id", session_id)
+                        .timeout(Duration::from_secs(2))
+                        .send()
+                        .await;
+                });
+            }
         }
         if require_success {
             (200..300).contains(&status)
@@ -684,6 +692,14 @@ impl SerenaSupervisor {
             .map_err(|_| "ready_timeout_s must be a usable duration".to_string())?;
         let liveness_timeout_s = Duration::try_from_secs_f64(spec.liveness_timeout_s)
             .map_err(|_| "liveness_timeout_s must be a usable duration".to_string())?;
+        if ready_timeout_s.is_zero() || liveness_timeout_s.is_zero() {
+            return Err("readiness/liveness timeouts must be greater than zero".into());
+        }
+        if spec.ready_timeout_s > crate::registry::MAX_SUPERVISOR_TIMEOUT_S
+            || spec.liveness_timeout_s > crate::registry::MAX_SUPERVISOR_TIMEOUT_S
+        {
+            return Err("readiness/liveness timeouts are impractically large".into());
+        }
         Ok(Self {
             command: spec.command.clone(),
             env: spec.env.clone(),
@@ -732,12 +748,18 @@ impl SerenaSupervisor {
             .collect()
     }
 
-    fn next_port(state: &SupervisorState, base: u16, span: u16) -> Option<u16> {
+    fn next_port(
+        state: &SupervisorState,
+        base: u16,
+        span: u16,
+        tried: &HashSet<u16>,
+    ) -> Option<u16> {
         let used: HashSet<u16> = state
             .processes
             .values()
             .map(|entry| entry.port)
             .chain(state.reserved_ports.iter().copied())
+            .chain(tried.iter().copied())
             .collect();
         (0..span)
             .map(|offset| base.saturating_add(offset))
@@ -745,7 +767,9 @@ impl SerenaSupervisor {
     }
 
     async fn wait_ready(&self, url: &Url, process: &mut dyn ManagedProcess) -> bool {
-        let deadline = tokio::time::Instant::now() + self.ready_timeout_s;
+        let Some(deadline) = tokio::time::Instant::now().checked_add(self.ready_timeout_s) else {
+            return false;
+        };
         while tokio::time::Instant::now() < deadline {
             if process.has_exited() {
                 return false;
@@ -887,8 +911,10 @@ impl SerenaSupervisor {
 
         let port = {
             let mut state = self.state.lock().await;
+            let mut tried = HashSet::new();
             loop {
-                let Some(candidate) = Self::next_port(&state, self.port_base, self.port_span)
+                let Some(candidate) =
+                    Self::next_port(&state, self.port_base, self.port_span, &tried)
                 else {
                     return Err(SupervisorError::NoPortAvailable);
                 };
@@ -903,7 +929,9 @@ impl SerenaSupervisor {
                         break candidate;
                     }
                     Err(_) => {
-                        state.reserved_ports.insert(candidate);
+                        // A failed bind proves the port is occupied right now,
+                        // but it must not stay reserved after the check.
+                        tried.insert(candidate);
                     }
                 }
             }
@@ -1525,13 +1553,21 @@ impl SerenaWorkspaceAdapter {
             // Re-lease for every attempt: a retry must resolve the current
             // endpoint for this workspace, never reuse a URL whose process
             // exited and whose port may now belong to another workspace.
-            let (url, lease) = self.supervisor.lease(workspace).await.map_err(|error| {
-                BackendError::transient(format!(
-                    "could not start Serena for {workspace}: {}",
-                    error.message()
-                ))
-                .typed(TypedError::flushing().in_workspace(workspace.to_string()))
-            })?;
+            let (url, lease) = match self.supervisor.lease(workspace).await {
+                Ok(leased) => leased,
+                Err(error) => {
+                    let retryable = !matches!(error, SupervisorError::Stopped);
+                    if attempts < 2 && retryable {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        continue;
+                    }
+                    return Err(BackendError::transient(format!(
+                        "could not start Serena for {workspace}: {}",
+                        error.message()
+                    ))
+                    .typed(TypedError::flushing().in_workspace(workspace.to_string())));
+                }
+            };
             let outcome = if self.activation_required && !project_agnostic {
                 let lock = self.activation_lock(workspace);
                 let _guard = lock.lock().await;
@@ -1631,13 +1667,14 @@ impl SerenaWorkspaceAdapter {
                 Ok(result) => result,
                 Err(failure) => return Err(BackendError::permanent(failure.message)),
             };
-            tools.extend(
-                result
-                    .get("tools")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default(),
-            );
+            let page_tools = result
+                .get("tools")
+                .and_then(Value::as_array)
+                .cloned()
+                .ok_or_else(|| {
+                    BackendError::permanent("Serena tools/list result is missing a tools array")
+                })?;
+            tools.extend(page_tools);
             match result
                 .get("nextCursor")
                 .and_then(Value::as_str)
@@ -2507,6 +2544,7 @@ mod tests {
     struct ScriptedLauncher {
         state: ScriptState,
         next_pid: AtomicU32,
+        fail_first_launch: AtomicBool,
     }
 
     impl ScriptedLauncher {
@@ -2521,6 +2559,7 @@ mod tests {
                     delete_delay_ms: 0,
                 },
                 next_pid: AtomicU32::new(900),
+                fail_first_launch: AtomicBool::new(false),
             })
         }
     }
@@ -2528,6 +2567,9 @@ mod tests {
     #[async_trait]
     impl ProcessLauncher for ScriptedLauncher {
         async fn launch(&self, spec: LaunchSpec) -> Result<Box<dyn ManagedProcess>, String> {
+            if self.fail_first_launch.swap(false, Ordering::SeqCst) {
+                return Err("injected spawn failure".into());
+            }
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", spec.port))
                 .await
                 .map_err(|error| error.to_string())?;
@@ -3235,14 +3277,19 @@ mod tests {
             FakeClock::new()
         )
         .is_err());
-        settings.ready_timeout_s = 1e30;
-        assert!(SerenaSupervisor::new(
-            &settings,
-            FakeLauncher::new(),
-            Arc::new(FakeProbe::default()),
-            FakeClock::new()
-        )
-        .is_err());
+        for value in [1e30, 1e19, 1e-20] {
+            settings.ready_timeout_s = value;
+            assert!(
+                SerenaSupervisor::new(
+                    &settings,
+                    FakeLauncher::new(),
+                    Arc::new(FakeProbe::default()),
+                    FakeClock::new()
+                )
+                .is_err(),
+                "ready_timeout_s={value} must be rejected"
+            );
+        }
         settings.ready_timeout_s = 1.0;
         settings.liveness_timeout_s = f64::INFINITY;
         assert!(SerenaSupervisor::new(
@@ -3328,7 +3375,12 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         call.abort();
-        let _ = call.await;
+        assert!(
+            call.await
+                .expect_err("aborted call must not complete")
+                .is_cancelled(),
+            "the spawned call must be cancelled, not finish normally"
+        );
 
         for _ in 0..500 {
             if launcher.state.delete_started.load(Ordering::SeqCst) > 0 {
@@ -3355,5 +3407,100 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("endpoint stayed pinned after the deferred DELETE completed");
+    }
+    #[tokio::test]
+    async fn a_failed_bind_does_not_reserve_the_only_port_forever() {
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.port_span = 1;
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", settings.port_base)).unwrap();
+        let supervisor = supervised(&settings, launcher, probe, clock);
+        assert_eq!(
+            supervisor.ensure("/workspace/alpha").await,
+            Err(SupervisorError::NoPortAvailable)
+        );
+        drop(occupied);
+        assert_eq!(
+            supervisor.ensure("/workspace/alpha").await.unwrap().port(),
+            Some(settings.port_base)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recoverable_spawn_failure_is_retried() {
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.port_span = 2;
+        let root = temp_dir("spawn-retry");
+        settings.allowed_roots = vec![root.to_string_lossy().into_owned()];
+        let launcher = ScriptedLauncher::new(vec![
+            ok(1, json!({})),
+            raw(202, ""),
+            ok(
+                2,
+                json!({"content": [{"type": "text", "text": "Your Serena session id is 'x'"}]}),
+            ),
+            ok(
+                3,
+                json!({"content": [{"type": "text", "text": "activated"}]}),
+            ),
+            ok(
+                4,
+                json!({"content": [{"type": "text", "text": "found"}], "isError": false}),
+            ),
+        ]);
+        let supervisor = Arc::new(
+            SerenaSupervisor::new(
+                &settings,
+                launcher,
+                Arc::new(FakeProbe {
+                    alive: AtomicBool::new(true),
+                    ..Default::default()
+                }),
+                FakeClock::new(),
+            )
+            .unwrap(),
+        );
+        let adapter =
+            SerenaWorkspaceAdapter::with_supervisor(&settings, Arc::clone(&supervisor), 2.0)
+                .unwrap();
+        // Occupy the first candidate so the first launcher bind fails and the
+        // retry has to select the next port.
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", settings.port_base)).unwrap();
+        let result = adapter
+            .call_tool_with_workspace("find_symbol", json!({}), "/workspace/alpha")
+            .await;
+        drop(occupied);
+        assert!(
+            result.is_ok(),
+            "recoverable spawn failure must retry: {result:?}"
+        );
+        assert_eq!(
+            supervisor
+                .endpoint("/workspace/alpha")
+                .await
+                .unwrap()
+                .port(),
+            Some(settings.port_base + 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tools_page_without_a_tools_array_is_not_cached() {
+        let (adapter, _) = scripted_adapter(vec![
+            ok(1, json!({})),
+            raw(202, ""),
+            ok(2, json!({})),
+            ok(1, json!({})),
+            raw(202, ""),
+            ok(2, json!({"tools": []})),
+        ])
+        .await;
+        let error = adapter.list_tools().await.unwrap_err();
+        assert!(error.message.contains("tools array"), "{error:?}");
+        let tools = adapter.list_tools().await.unwrap();
+        assert!(tools.is_empty());
     }
 }

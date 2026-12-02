@@ -64,9 +64,9 @@ generalization claim.
 - Base: `5f2c5e490c93652619b3661faa42a439981517fb`; candidate branch:
   `spike/proposal-1-source-evidence`.
 - Baseline TypeScript CLI:
-  `/Users/jgil/go/src/github.com/jordigilh/zvec-grep-lexical-baseline/dist/cli/index.js`
+  `$HOME/go/src/github.com/jordigilh/zvec-grep-lexical-baseline/dist/cli/index.js`
 - Candidate TypeScript CLI:
-  `/Users/jgil/go/src/github.com/jordigilh/zvec-grep-proposal-1-source-evidence/dist/cli/index.js`
+  `$HOME/go/src/github.com/jordigilh/zvec-grep-proposal-1-source-evidence/dist/cli/index.js`
 - The CLI entrypoint SHA is `817ff1c4ff0b57b0c27eb9c3d8869f9a4db32d1765267798e77c3be6d1b49f6f`
   for both binaries; the entrypoint file is unchanged. The built search files
   differ and are identified by their SHA-256 values below.
@@ -106,18 +106,18 @@ npm run typecheck
 npm run test:run:unit
 ```
 
-Paired matrix command, run from `/Users/jgil/go/src/github.com/jordigilh/engram`:
+Paired matrix command, run from `$HOME/src/engram`:
 
 ```sh
 python3 -m scripts.replay_multilanguage_zvec \
-  --fixtures /Users/jgil/go/src/github.com/jordigilh/engram/benchmarks/semantic_search/fixtures \
+  --fixtures $HOME/src/engram/benchmarks/semantic_search/fixtures \
   --work-dir /private/var/folders/r7/gktmmltd1zq7wqhsjjslwsm80000gn/T/zvec-grep-proposal-1-four-language.9nAjxl \
-  --output-dir /Users/jgil/go/src/github.com/jordigilh/engram/benchmarks/semantic_search/multilanguage-runs/2026-09-25-proposal-1-four-language \
-  --baseline-worktree /Users/jgil/go/src/github.com/jordigilh/zvec-grep-lexical-baseline \
-  --candidate-worktree /Users/jgil/go/src/github.com/jordigilh/zvec-grep-proposal-1-source-evidence \
-  --baseline-typescript /Users/jgil/go/src/github.com/jordigilh/zvec-grep-lexical-baseline/dist/cli/index.js \
-  --candidate-typescript /Users/jgil/go/src/github.com/jordigilh/zvec-grep-proposal-1-source-evidence/dist/cli/index.js \
+  --output-dir $HOME/src/engram/benchmarks/semantic_search/multilanguage-runs/2026-09-25-proposal-1-four-language \
+  --baseline-worktree $HOME/go/src/github.com/jordigilh/zvec-grep-lexical-baseline \
+  --candidate-worktree $HOME/go/src/github.com/jordigilh/zvec-grep-proposal-1-source-evidence \
+  --baseline-typescript $HOME/go/src/github.com/jordigilh/zvec-grep-lexical-baseline/dist/cli/index.js \
+  --candidate-typescript $HOME/go/src/github.com/jordigilh/zvec-grep-proposal-1-source-evidence/dist/cli/index.js \
   --baseline-rust /private/var/folders/r7/gktmmltd1zq7wqhsjjslwsm80000gn/T/opencode/zvec-sense-evidence-baseline-target/debug/zg \
   --candidate-rust /private/var/folders/r7/gktmmltd1zq7wqhsjjslwsm80000gn/T/opencode/zvec-sense-evidence-baseline-target/debug/zg \
-  --model-cache /Users/jgil/.engram/zvec-grep/model
+  --model-cache $HOME/.engram/zvec-grep/model
 ```

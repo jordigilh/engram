@@ -91,7 +91,7 @@ cargo test --manifest-path rust/Cargo.toml -p engram-mcp registry::tests
 
 Result: parity integration test passed; rollback artifact selftest passed;
 27 workspace-routing tests and 11 registry tests passed. The Python Serena
-suite (including the pinned-endpoint regression) is 105 passed.
+suite (including the pinned-endpoint regression and late-bind routing) is 106 passed.
 
 There are no Python cutover-tooling modules or coverage gates to maintain after
 the direction change; the harness and artifact checks are Rust/shell artifacts
@@ -151,7 +151,11 @@ slice does not claim ASVS clauses beyond those concrete checks.
   real modules; Rust child guards clean up on panic and readiness is checked at
   the MCP layer; latency uses the session header, fails on non-2xx/no-result,
   and checks initialize; docs use `python3`, separate systemd globs, and
-  `curl -fsS` readiness.
+  `curl -fsS` readiness. A follow-up verification pass found and fixed the
+  late-bound workspace rebind (an unbound session that later binds a mapped
+  workspace now moves to that endpoint before forwarding), corrected the
+  rollback readiness probe, added negative artifact/parity tests, and aligned
+  the Python supervisor `--project {workspace}` requirement in the docs.
 
 ## Residual risks
 

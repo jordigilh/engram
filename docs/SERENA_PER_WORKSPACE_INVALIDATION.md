@@ -226,8 +226,9 @@ process on the same signal.
 - `mcp-session-id` header flow is unchanged; the downstream-session model
   survives.
 - `activate_project` exists only in multi-project mode. A shared daemon must
-  **not** launch with `--project`; per-workspace processes may, and then do not
-  need activation.
+  **not** launch with `--project`; the Python per-workspace supervisor must pass
+  `--project {workspace}` and then does not need activation; the Rust registry
+  may omit it because its adapter activates.
 - Serena 2.1.0 requires an internal `session` argument on `activate_project`
   (renamed from `session_id`). The multiplex obtains it by calling
   `initial_instructions` once per upstream session and parsing

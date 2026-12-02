@@ -249,7 +249,9 @@ arbitrary descendant paths fail closed.
 Verify the catalog and one symbol read through the Rust gateway:
 
 ```bash
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8898/mcp/<project>
+curl -fsS -X POST http://127.0.0.1:8898/mcp/<project> \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' >/tmp/engram-catalog.json
 # The Linux runtime path is scripts/run-engram-runtime.sh (public :8896), or
 # the deployment's own systemd unit for engram-mcp. There is no tracked
 # engram-mcp.service.

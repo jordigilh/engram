@@ -260,11 +260,14 @@ class DownstreamSessionRegistry:
         entry: DownstreamSession,
         upstream_session_id: str,
         serena_session_id: str | None = None,
+        upstream_url: str | None = None,
     ) -> None:
         async with self._lock:
             if self._sessions.get(session_id) is entry:
                 entry.upstream_session_id = upstream_session_id
                 entry.serena_session_id = serena_session_id
+                if upstream_url is not None:
+                    entry.upstream_url = upstream_url
                 entry.last_used = self._clock()
 
     async def bind_workspace(self, session_id: str, entry: DownstreamSession, workspace: str) -> bool:
@@ -1150,6 +1153,44 @@ def build_app(
             if requested_workspace is not None:
                 if not await sessions.bind_workspace(downstream_session_id, entry, requested_workspace):
                     return Response(status_code=409, content=b"MCP session is bound to another workspace")
+                target_url = await _url_for_workspace(entry.workspace)
+                if entry.upstream_url != target_url:
+                    # A session may initialize without ?workspace and bind a
+                    # mapped workspace later. Move the upstream session to the
+                    # endpoint that owns that workspace before forwarding.
+                    old_url = entry.upstream_url or upstream_url
+                    old_session = entry.upstream_session_id
+                    try:
+                        (
+                            upstream_session_id,
+                            serena_session_id,
+                            _,
+                        ) = await _open_upstream_session(target_url)
+                    except WorkspaceBusy as busy:
+                        return _busy_response(busy, message)
+                    except Exception as exc:
+                        log.warning(
+                            "could not rebind %s to %s: %s",
+                            requested_workspace,
+                            target_url,
+                            exc,
+                        )
+                        return Response(
+                            content=json.dumps(
+                                {"detail": "Serena upstream is temporarily unavailable"}
+                            ).encode(),
+                            status_code=503,
+                            headers={"Retry-After": "1"},
+                            media_type="application/json",
+                        )
+                    await _close_upstream_session(old_url, old_session)
+                    await sessions.replace_upstream(
+                        downstream_session_id,
+                        entry,
+                        upstream_session_id,
+                        serena_session_id,
+                        upstream_url=target_url,
+                    )
 
             async def forward_raw() -> Response:
                 headers = {
@@ -1177,6 +1218,7 @@ def build_app(
                     entry,
                     upstream_session_id,
                     serena_session_id,
+                    upstream_url=session_url,
                 )
 
             async def forward_with_recovery() -> Response:

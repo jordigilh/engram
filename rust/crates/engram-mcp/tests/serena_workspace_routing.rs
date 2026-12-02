@@ -114,6 +114,15 @@ async fn mock_post(
             {
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
+            if name == "find_symbol"
+                && arguments.get("name_path_pattern").and_then(Value::as_str) == Some("FailReady")
+            {
+                return sse(json!({
+                    "jsonrpc": "2.0",
+                    "id": message.get("id").cloned().unwrap_or(Value::Null),
+                    "result": {"content": [{"type": "text", "text": "not ready"}], "isError": true}
+                }));
+            }
             match name.as_str() {
                 "initial_instructions" => sse(json!({
                     "jsonrpc": "2.0",
@@ -315,32 +324,33 @@ fn temp_dir(label: &str) -> std::path::PathBuf {
 }
 
 fn next_test_port() -> u16 {
-    // Ask the OS for a free ephemeral base, then prove the whole supervisor
-    // span (base..base+20) binds before handing it to the test. Fixed pid-based
-    // ranges collided when cargo/llvm-cov ran test binaries concurrently.
-    loop {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let base = listener.local_addr().unwrap().port();
-        drop(listener);
-        if base > u16::MAX - 20 {
-            continue;
-        }
-        let mut guards = Vec::new();
-        let mut free = true;
-        for offset in 0..20 {
-            match std::net::TcpListener::bind(("127.0.0.1", base + offset)) {
-                Ok(guard) => guards.push(guard),
-                Err(_) => {
-                    free = false;
-                    break;
-                }
-            }
-        }
-        drop(guards);
-        if free {
-            return base;
-        }
+    // Allocate from a file-locked counter so lib/integration test binaries
+    // running concurrently under llvm-cov cannot pick overlapping spans.
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::unix::io::AsRawFd;
+    let path = std::env::temp_dir().join("engram-mcp-test-port-counter");
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .unwrap();
+    assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let mut text = String::new();
+    file.read_to_string(&mut text).unwrap();
+    let mut base = text.trim().parse::<u32>().unwrap_or(20_000);
+    if !(20_000..60_000).contains(&base) {
+        base = 20_000;
     }
+    let next = base + 40;
+    file.set_len(0).unwrap();
+    file.seek(SeekFrom::Start(0)).unwrap();
+    write!(file, "{next}").unwrap();
+    unsafe {
+        libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+    }
+    base as u16
 }
 
 fn specification(roots: &[std::path::PathBuf], port_base: u16) -> SerenaSupervisorSpec {
@@ -1389,5 +1399,92 @@ async fn readiness_has_its_own_budget_after_a_slow_cold_spawn() {
     assert_eq!(status, StatusCode::OK, "{payload}");
     assert!(started.elapsed() >= Duration::from_millis(300));
     assert!(started.elapsed() < Duration::from_secs(30));
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn a_readiness_tool_error_returns_typed_flushing() {
+    let alpha = temp_dir("readiness-tool-error");
+    let mut spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    spec.freshness.spool_dir = Some(
+        plain_temp_dir("readiness-tool-error-spool")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    spec.freshness.readiness_symbol = Some("FailReady".into());
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
+    let session = initialize(&app, "family", &alpha).await;
+    let (status, headers, payload) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers["x-engram-error"], "workspace_flushing");
+    assert_eq!(payload["error"]["data"]["kind"], "workspace_flushing");
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn readiness_can_probe_a_file_instead_of_a_symbol() {
+    let alpha = temp_dir("readiness-file");
+    let mut spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    spec.freshness.spool_dir = Some(
+        plain_temp_dir("readiness-file-spool")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    spec.freshness.readiness_file = Some("src/lib.rs".into());
+    spec.freshness.settle_s = 0.01;
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
+    let session = initialize(&app, "family", &alpha).await;
+    let (status, _, payload) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn a_failed_readiness_probe_returns_typed_flushing() {
+    let alpha = temp_dir("readiness-fail");
+    let mut spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    spec.freshness.spool_dir = Some(
+        plain_temp_dir("readiness-fail-spool")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    spec.freshness.readiness_symbol = Some("Ready".into());
+    let launcher = MockLauncher::new(&[alpha.to_str().unwrap()], &[], &[]);
+    let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
+    let session = initialize(&app, "family", &alpha).await;
+    let (status, headers, payload) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers["x-engram-error"], "workspace_flushing");
+    assert_eq!(payload["error"]["data"]["kind"], "workspace_flushing");
+    assert_eq!(payload["error"]["data"]["retryable"], true);
     supervisor.stop().await;
 }

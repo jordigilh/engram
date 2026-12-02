@@ -1237,6 +1237,22 @@ impl Drop for WriteDispatchFence<'_> {
     }
 }
 
+/// Clears readiness if the task is cancelled while the readiness proof is in
+/// flight. `ensure_ready` marks the epoch proven before the probe answers, so
+/// without this a cancelled probe would leave the workspace Ready unproven.
+struct ReadinessFence<'a> {
+    runtime: &'a WorkspaceRuntime,
+    committed: bool,
+}
+
+impl Drop for ReadinessFence<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.runtime.mark_flushing();
+        }
+    }
+}
+
 enum UpstreamResponse {
     Ok(Value),
     NoActiveProject(Value),
@@ -1378,18 +1394,6 @@ impl SerenaWorkspaceAdapter {
                 self.freshness.clone(),
             ))
         }))
-    }
-
-    /// Test seam for the worktree probe. The default is the real bounded git
-    /// probe.
-    #[cfg(test)]
-    pub fn with_worktree_probe(mut self, probe: Arc<dyn WorktreeProbe>) -> Self {
-        self.freshness_probe = probe;
-        self.runtimes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-        self
     }
 
     fn drain_spool_on_startup(&self) {
@@ -1835,24 +1839,38 @@ impl SerenaWorkspaceAdapter {
                 .await
                 .map_err(busy_to_backend)?;
             if self.readiness_symbol.is_some() || self.readiness_file.is_some() {
+                let mut readiness_fence = ReadinessFence {
+                    runtime: &runtime,
+                    committed: false,
+                };
                 let readiness = tokio::time::timeout(
                     self.readiness_timeout,
                     self.readiness_for_workspace(&runtime, workspace),
                 )
                 .await;
                 match readiness {
-                    Ok(Ok(())) => runtime.reconfirm(&admission).map_err(busy_to_backend)?,
+                    Ok(Ok(())) => {
+                        runtime.reconfirm(&admission).map_err(busy_to_backend)?;
+                        readiness_fence.committed = true;
+                    }
                     Ok(Err(error)) => {
                         runtime.mark_flushing();
-                        return Err(BackendError::transient(error.message)
-                            .typed(TypedError::flushing().in_workspace(workspace.to_string())));
+                        return Err(BackendError::transient(error.message).typed(
+                            TypedError::flushing()
+                                .in_workspace(workspace.to_string())
+                                .with_epoch(runtime.epoch()),
+                        ));
                     }
                     Err(_) => {
                         runtime.mark_flushing();
                         return Err(BackendError::transient(format!(
                             "Serena readiness probe timed out for {workspace}"
                         ))
-                        .typed(TypedError::flushing().in_workspace(workspace.to_string())));
+                        .typed(
+                            TypedError::flushing()
+                                .in_workspace(workspace.to_string())
+                                .with_epoch(runtime.epoch()),
+                        ));
                     }
                 }
             }
@@ -2818,11 +2836,18 @@ mod tests {
             let probe = Arc::new(FakeProbe::default());
             probe.alive.store(true, Ordering::SeqCst);
             let supervisor = Arc::new(supervised(&settings, launcher, probe, FakeClock::new()));
-            SerenaWorkspaceAdapter::with_supervisor(&settings, supervisor, 5.0)
-                .unwrap()
-                .with_worktree_probe(Arc::new(crate::serena_freshness::ScriptedProbe::new(
-                    Vec::new(),
-                )))
+            {
+                let mut adapter =
+                    SerenaWorkspaceAdapter::with_supervisor(&settings, supervisor, 5.0).unwrap();
+                adapter.freshness_probe =
+                    Arc::new(crate::serena_freshness::ScriptedProbe::new(Vec::new()));
+                adapter
+                    .runtimes
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clear();
+                adapter
+            }
         };
         adapter
             .generations
@@ -2831,6 +2856,66 @@ mod tests {
             .insert("/workspace/alpha".into(), 1);
         assert!(adapter.observe_generation(&runtime, "/workspace/alpha", 2));
         assert_eq!(runtime.runtime_generation(), 1);
+        assert_eq!(
+            runtime.phase(),
+            crate::serena_freshness::WorkspacePhase::Flushing
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_generation_fences_a_changed_supervisor_generation() {
+        let (adapter, _) = scripted_adapter(Vec::new()).await;
+        let runtime = adapter.runtime_for("/workspace/alpha");
+        adapter
+            .generations
+            .lock()
+            .unwrap()
+            .insert("/workspace/alpha".into(), 0);
+        let (url, lease) = adapter.supervisor.lease("/workspace/alpha").await.unwrap();
+        debug_assert!(url.port().is_some());
+        drop(lease);
+        adapter
+            .reconcile_generation(&runtime, "/workspace/alpha")
+            .await
+            .unwrap();
+        assert!(runtime.runtime_generation() > 0);
+        assert_eq!(
+            runtime.phase(),
+            crate::serena_freshness::WorkspacePhase::Flushing
+        );
+    }
+
+    #[tokio::test]
+    async fn readiness_call_without_a_configured_probe_is_a_noop() {
+        let (adapter, _) = scripted_adapter(Vec::new()).await;
+        let url = url::Url::parse("http://127.0.0.1:9/mcp").unwrap();
+        match adapter.readiness_call(&url, "/workspace/alpha").await {
+            Ok(()) => {}
+            Err(error) => panic!("unconfigured readiness must be a no-op: {}", error.message),
+        }
+    }
+
+    #[test]
+    fn adapter_exposes_its_supervisor_and_authorizer() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (adapter, _) = runtime.block_on(scripted_adapter(Vec::new()));
+        assert!(Arc::ptr_eq(&adapter.authorizer(), &adapter.authorizer()));
+        assert!(Arc::ptr_eq(&adapter.supervisor(), &adapter.supervisor()));
+    }
+
+    #[test]
+    fn dropping_an_uncommitted_readiness_fence_clears_readiness() {
+        let runtime = crate::serena_freshness::WorkspaceRuntime::new(
+            "/workspace/alpha",
+            Arc::new(crate::serena_freshness::ScriptedProbe::new(Vec::new())),
+            crate::serena_freshness::WorkspaceRuntimeConfig::default(),
+        );
+        {
+            let _fence = ReadinessFence {
+                runtime: &runtime,
+                committed: false,
+            };
+        }
         assert_eq!(
             runtime.phase(),
             crate::serena_freshness::WorkspacePhase::Flushing
@@ -2993,6 +3078,10 @@ mod tests {
         assert_eq!(
             parse_serena_session_id(text),
             Some("abc-123_XY.z".to_string())
+        );
+        assert_eq!(
+            parse_serena_session_id("Your Serena session id is \"quoted-id\"."),
+            Some("quoted-id".to_string())
         );
         assert_eq!(parse_serena_session_id("no id here"), None);
     }
@@ -3209,10 +3298,30 @@ mod tests {
     }
 
     fn next_script_port() -> u16 {
-        static PORTS: std::sync::OnceLock<AtomicU32> = std::sync::OnceLock::new();
-        PORTS
-            .get_or_init(|| AtomicU32::new(19_000 + (std::process::id() % 200) * 40))
-            .fetch_add(40, Ordering::SeqCst) as u16
+        use std::io::{Read, Seek, SeekFrom, Write};
+        use std::os::unix::io::AsRawFd;
+        let path = std::env::temp_dir().join("engram-mcp-test-port-counter");
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap();
+        let mut base = text.trim().parse::<u32>().unwrap_or(20_000);
+        if !(20_000..60_000).contains(&base) {
+            base = 20_000;
+        }
+        file.set_len(0).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        write!(file, "{}", base + 40).unwrap();
+        unsafe {
+            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
+        base as u16
     }
 
     async fn scripted_adapter(
@@ -3237,11 +3346,14 @@ mod tests {
             )
             .unwrap(),
         );
-        let adapter = SerenaWorkspaceAdapter::with_supervisor(&settings, supervisor, 2.0)
-            .unwrap()
-            .with_worktree_probe(Arc::new(crate::serena_freshness::ScriptedProbe::new(
-                Vec::new(),
-            )));
+        let mut adapter =
+            SerenaWorkspaceAdapter::with_supervisor(&settings, supervisor, 2.0).unwrap();
+        adapter.freshness_probe = Arc::new(crate::serena_freshness::ScriptedProbe::new(Vec::new()));
+        adapter
+            .runtimes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         (Arc::new(adapter), launcher)
     }
 

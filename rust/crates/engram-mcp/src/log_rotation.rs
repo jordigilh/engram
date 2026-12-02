@@ -6,9 +6,9 @@
 //! by its record timestamps. This module is the Rust production equivalent
 //! for `gateway-calls.jsonl`.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, SecondsFormat, TimeZone, Utc};
@@ -48,7 +48,7 @@ impl RetentionPolicy {
         let retention_days = std::env::var("ENGRAM_LOG_RETENTION_DAYS")
             .ok()
             .and_then(|value| value.parse().ok())
-            .filter(|value| *value > 0)
+            .filter(|value| *value > 0 && *value <= 36_500)
             .unwrap_or(DEFAULT_RETENTION_DAYS);
         Self {
             max_family_bytes,
@@ -57,7 +57,8 @@ impl RetentionPolicy {
     }
 
     fn retention(&self) -> Duration {
-        Duration::days(self.retention_days)
+        Duration::try_days(self.retention_days)
+            .unwrap_or_else(|| Duration::days(DEFAULT_RETENTION_DAYS))
     }
 }
 
@@ -73,6 +74,7 @@ pub fn append_jsonl<T: Serialize>(
 ) -> io::Result<()> {
     let line = serde_json::to_string(entry).map_err(io::Error::other)?;
     let payload = format!("{line}\n").into_bytes();
+    reject_symlink(path)?;
     ensure_directory(path)?;
     let _lock = FamilyLock::acquire(path)?;
     repair_torn_tail(path)?;
@@ -81,16 +83,34 @@ pub fn append_jsonl<T: Serialize>(
     append_bytes(path, &payload)
 }
 
-fn ensure_directory(path: &Path) -> io::Result<()> {
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
-    let existed = parent.exists();
-    fs::create_dir_all(parent)?;
-    if !existed {
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
     }
+}
+
+fn ensure_directory(path: &Path) -> io::Result<()> {
+    let parent = parent_dir(path);
+    if parent.exists() {
+        return Ok(());
+    }
+    // Every newly created ancestor gets private permissions.
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)?;
     Ok(())
+}
+
+fn reject_symlink(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing to write symlinked log family {}", path.display()),
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn lock_path(path: &Path) -> PathBuf {
@@ -137,6 +157,7 @@ fn append_bytes(path: &Path, payload: &[u8]) -> io::Result<()> {
         .create(true)
         .append(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
     file.write_all(payload)?;
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
@@ -145,7 +166,12 @@ fn append_bytes(path: &Path, payload: &[u8]) -> io::Result<()> {
 
 /// Drop a partial final line left by a crash before appending again.
 fn repair_torn_tail(path: &Path) -> io::Result<()> {
-    let mut file = match OpenOptions::new().read(true).write(true).open(path) {
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
@@ -177,7 +203,7 @@ fn repair_torn_tail(path: &Path) -> io::Result<()> {
 }
 
 fn prune_expired(path: &Path, policy: &RetentionPolicy, now: DateTime<Utc>) -> io::Result<()> {
-    let cutoff = now - policy.retention();
+    let cutoff = now.checked_sub_signed(policy.retention()).unwrap_or(now);
     if let Ok(metadata) = fs::metadata(path) {
         let mtime = metadata
             .modified()
@@ -215,16 +241,16 @@ fn drop_expired_records(path: &Path, cutoff: DateTime<Utc>) -> io::Result<()> {
         .mode(0o600)
         .open(&temporary)?;
     let mut kept = false;
-    let mut input = match File::open(path) {
+    let input = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
+    let mut input = BufReader::new(input);
     let mut line = Vec::new();
     loop {
         line.clear();
-        let read = read_line(&mut input, &mut line)?;
-        if read == 0 {
+        if input.read_until(b'\n', &mut line)? == 0 {
             break;
         }
         let expired = match serde_json::from_slice::<Value>(&line) {
@@ -248,19 +274,6 @@ fn drop_expired_records(path: &Path, cutoff: DateTime<Utc>) -> io::Result<()> {
         let _ = fs::remove_file(path);
     }
     Ok(())
-}
-
-fn read_line(input: &mut File, output: &mut Vec<u8>) -> io::Result<usize> {
-    let mut byte = [0u8; 1];
-    let mut read = 0;
-    while input.read(&mut byte)? == 1 {
-        output.push(byte[0]);
-        read += 1;
-        if byte[0] == b'\n' {
-            break;
-        }
-    }
-    Ok(read)
 }
 
 fn make_room(
@@ -359,9 +372,7 @@ fn archive_sort_key(archive: &Path, base: &Path) -> (String, u32, String) {
 }
 
 fn archive_files(path: &Path) -> io::Result<Vec<PathBuf>> {
-    let Some(parent) = path.parent() else {
-        return Ok(Vec::new());
-    };
+    let parent = parent_dir(path);
     if !parent.exists() {
         return Ok(Vec::new());
     }
@@ -782,7 +793,43 @@ mod tests {
     }
 
     #[test]
+    fn nested_directories_are_created_private() {
+        let dir = TempDir::new("nested");
+        let path = dir.path("a/b/gateway-calls.jsonl");
+        append_jsonl(&path, &json!({"n": 1}), &RetentionPolicy::default(), now()).expect("append");
+        assert_eq!(
+            fs::metadata(dir.path("a")).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(dir.path("a/b")).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+    #[test]
+    fn relative_path_without_a_parent_uses_the_current_directory() {
+        assert_eq!(parent_dir(Path::new("gateway-calls.jsonl")), Path::new("."));
+        assert!(ensure_directory(Path::new("gateway-calls.jsonl")).is_ok());
+    }
+
+    #[test]
+    fn symlinked_active_file_is_refused() {
+        let dir = TempDir::new("symlink");
+        let target = dir.path("target.jsonl");
+        let link = dir.path("gateway-calls.jsonl");
+        fs::write(&target, "").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let error = append_jsonl(&link, &json!({"n": 1}), &RetentionPolicy::default(), now())
+            .expect_err("symlink must be refused");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "");
+    }
+
+    #[test]
     fn retention_policy_reads_environment_overrides_and_defaults() {
+        let _guard = crate::ENV_TEST_LOCK.lock().unwrap();
         let previous_max = std::env::var_os("ENGRAM_LOG_MAX_BYTES");
         let previous_days = std::env::var_os("ENGRAM_LOG_RETENTION_DAYS");
         std::env::set_var("ENGRAM_LOG_MAX_BYTES", "1234");

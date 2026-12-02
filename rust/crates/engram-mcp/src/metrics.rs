@@ -242,6 +242,7 @@ mod tests {
 
     #[test]
     fn metrics_log_reads_environment_path_and_policy() {
+        let _guard = crate::ENV_TEST_LOCK.lock().unwrap();
         let previous_path = std::env::var_os(METRICS_LOG_ENV);
         let previous_max = std::env::var_os("ENGRAM_LOG_MAX_BYTES");
         std::env::set_var(METRICS_LOG_ENV, temp_path("environment"));

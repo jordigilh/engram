@@ -4,6 +4,9 @@
 //! backend routing, catalog aggregation, and Hindsight scope enforcement.
 //! The Rust gateway is the production path; the Python gateway is deprecated.
 
+#[cfg(test)]
+pub(crate) static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub mod aggregate;
 pub mod backend;
 pub mod catalog;

@@ -432,7 +432,7 @@ async fn gateway(
 async fn two_worktrees_get_distinct_upstreams_and_do_not_move_each_other() {
     let alpha = temp_dir("alpha");
     let beta = temp_dir("beta");
-    let spec = specification(&[alpha.clone(), beta.clone()], 26_000);
+    let spec = specification(&[alpha.clone(), beta.clone()], next_test_port());
     let launcher = MockLauncher::new(&[], &[], &[]);
     let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
 
@@ -506,7 +506,7 @@ async fn two_worktrees_get_distinct_upstreams_and_do_not_move_each_other() {
 #[tokio::test]
 async fn the_seventeen_serena_tools_are_exposed_through_the_rust_gateway() {
     let alpha = temp_dir("catalog");
-    let spec = specification(std::slice::from_ref(&alpha), 26_100);
+    let spec = specification(std::slice::from_ref(&alpha), next_test_port());
     let launcher = MockLauncher::new(&[], &[], &[]);
     let (app, _) = gateway(&spec, launcher).await;
     let session = initialize(&app, "family", &alpha).await;
@@ -550,7 +550,7 @@ async fn the_seventeen_serena_tools_are_exposed_through_the_rust_gateway() {
 async fn a_read_retries_once_on_no_active_project_and_session_loss() {
     let alpha = temp_dir("retry-alpha");
     let beta = temp_dir("retry-beta");
-    let spec = specification(&[alpha.clone(), beta.clone()], 26_200);
+    let spec = specification(&[alpha.clone(), beta.clone()], next_test_port());
     let launcher = MockLauncher::new(&[beta.to_str().unwrap()], &[alpha.to_str().unwrap()], &[]);
     let (app, _) = gateway(&spec, Arc::clone(&launcher)).await;
     let session_alpha = initialize(&app, "family", &alpha).await;
@@ -604,7 +604,7 @@ async fn a_read_retries_once_on_no_active_project_and_session_loss() {
 #[tokio::test]
 async fn a_write_after_session_loss_is_never_replayed() {
     let alpha = temp_dir("write-alpha");
-    let spec = specification(std::slice::from_ref(&alpha), 26_300);
+    let spec = specification(std::slice::from_ref(&alpha), next_test_port());
     let launcher = MockLauncher::new(&[], &[alpha.to_str().unwrap()], &[]);
     let (app, _) = gateway(&spec, Arc::clone(&launcher)).await;
     let session = initialize(&app, "family", &alpha).await;
@@ -639,7 +639,7 @@ async fn a_write_after_session_loss_is_never_replayed() {
 #[tokio::test]
 async fn activate_project_is_intercepted_and_project_discovery_is_forwarded() {
     let alpha = temp_dir("intercept");
-    let spec = specification(std::slice::from_ref(&alpha), 26_400);
+    let spec = specification(std::slice::from_ref(&alpha), next_test_port());
     let launcher = MockLauncher::new(&[], &[], &[]);
     let (app, _) = gateway(&spec, Arc::clone(&launcher)).await;
     let session = initialize(&app, "family", &alpha).await;
@@ -698,7 +698,10 @@ async fn the_supervisor_works_after_the_catalog_refresh_and_evicts_idle_processe
     let alpha = temp_dir("idle-alpha");
     let beta = temp_dir("idle-beta");
     let gamma = temp_dir("idle-gamma");
-    let mut spec = specification(&[alpha.clone(), beta.clone(), gamma.clone()], 26_500);
+    let mut spec = specification(
+        &[alpha.clone(), beta.clone(), gamma.clone()],
+        next_test_port(),
+    );
     spec.idle_ttl_s = 0.05;
     let launcher = MockLauncher::new(&[], &[], &[]);
     let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
@@ -848,7 +851,7 @@ async fn a_registered_linked_worktree_routes_to_its_own_upstream() {
 
     // Only the main checkout is an exact allowed root; the linked worktree
     // must be authorized through the Git worktree identity check.
-    let spec = specification(std::slice::from_ref(&repo), 26_600);
+    let spec = specification(std::slice::from_ref(&repo), next_test_port());
     let launcher = MockLauncher::new(&[], &[], &[]);
     let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
 

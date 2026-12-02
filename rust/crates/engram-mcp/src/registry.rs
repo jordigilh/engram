@@ -728,21 +728,20 @@ mod tests {
     }
 
     #[test]
-    fn native_example_parses_the_rust_serena_supervisor() {
+    fn native_example_parses_stdio_serena_for_config_compatibility() {
         let path = repo_root().join("docs/native-instances.toml.example");
         let registry = Registry::load(&path).expect("native example parses");
         let serena = registry
             .get("my-project")
             .and_then(|project| project.backend("serena"))
             .expect("serena");
-        assert_eq!(serena.kind, BackendKind::Http);
-        assert!(serena.workspace_routing);
-        assert!(serena.url.is_none());
-        let supervisor = serena.supervisor.as_ref().expect("supervisor");
-        assert!(supervisor.command.contains(&"{port}".to_string()));
-        assert!(supervisor.command.contains(&"{workspace}".to_string()));
-        assert_eq!(supervisor.allowed_roots.len(), 2);
-        assert_eq!(supervisor.max_processes, Some(3));
+        assert_eq!(serena.kind, BackendKind::Stdio);
+        assert!(!serena.workspace_routing);
+        assert!(serena.supervisor.is_none());
+        assert_eq!(
+            serena.args.last().map(String::as_str),
+            Some("/path/to/my-project")
+        );
     }
 
     #[test]

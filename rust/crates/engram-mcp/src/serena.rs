@@ -2375,8 +2375,8 @@ mod tests {
     fn next_script_port() -> u16 {
         static PORTS: std::sync::OnceLock<AtomicU32> = std::sync::OnceLock::new();
         PORTS
-            .get_or_init(|| AtomicU32::new(30_000 + (std::process::id() % 2_000) * 10))
-            .fetch_add(1, Ordering::SeqCst) as u16
+            .get_or_init(|| AtomicU32::new(19_000 + (std::process::id() % 200) * 40))
+            .fetch_add(40, Ordering::SeqCst) as u16
     }
 
     async fn scripted_adapter(

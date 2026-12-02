@@ -10,6 +10,29 @@ is still in use; final code removal is tracked in
 [#232](https://github.com/jordigilh/engram/issues/232).
 Rust 1.88+ is required (the HTTP client stack's ICU dependencies).
 
+### Serena workspace supervisor configuration
+
+The supervisor keeps using the existing `[instances.*.backends.serena]` table;
+only the process owner changes. `allowed_roots` gate every `?workspace`
+request on the route, so list each checkout the route serves. A fixed
+`--project` value is rejected: use `{workspace}` (or omit `--project` and let
+the adapter activate the workspace).
+
+```toml
+[instances."my-project".backends.serena]
+kind = "http"
+workspace_routing = true
+command = "/path/to/serena"
+args = ["start-mcp-server", "--transport", "streamable-http", "--port", "{port}", "--project", "{workspace}"]
+allowed_roots = ["/path/to/my-project", "/path/to/another-checkout"]
+port_base = 19000
+idle_ttl_s = 1800
+max_processes = 3
+```
+
+To roll back, remove `command`/`args`/`allowed_roots` and set
+`url = "http://127.0.0.1:8893/mcp/my-project"`.
+
 ## Scope
 
 Implemented:

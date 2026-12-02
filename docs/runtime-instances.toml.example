@@ -41,16 +41,8 @@ timeout_seconds = 180
 
 [instances."my-project".backends.serena]
 kind = "http"
-# Native host gateway (#286): Rust owns the Serena process per workspace.
-# For the container runtime, put the same keys here only when the Serena
-# binary is available inside the container; otherwise relay to the Python
-# multiplex with `url` as shown in the comment below.
+url = "http://host.containers.internal:8893/mcp/my-project"
 workspace_routing = true
-command = "/opt/serena"
-args = ["start-mcp-server", "--transport", "streamable-http", "--port", "{port}", "--project", "{workspace}"]
-allowed_roots = ["/path/to/my-project"]
-# Rollback relay: remove command/args/allowed_roots and set
-# url = "http://host.containers.internal:8893/mcp/my-project"
 
 # Optional HTTP headers for backends that require them. Keep actual secrets in
 # deployment-local configuration; do not commit populated credentials.

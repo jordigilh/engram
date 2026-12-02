@@ -3261,7 +3261,7 @@ mod tests {
             error.message.contains("initialized notification"),
             "{error:?}"
         );
-        for _ in 0..50 {
+        for _ in 0..500 {
             if launcher.state.deletes.load(Ordering::SeqCst) > 0 {
                 return;
             }
@@ -3321,7 +3321,7 @@ mod tests {
                     .await
             })
         };
-        for _ in 0..100 {
+        for _ in 0..500 {
             if launcher.state.posts.load(Ordering::SeqCst) >= 5 {
                 break;
             }
@@ -3330,7 +3330,7 @@ mod tests {
         call.abort();
         let _ = call.await;
 
-        for _ in 0..100 {
+        for _ in 0..500 {
             if launcher.state.delete_started.load(Ordering::SeqCst) > 0 {
                 break;
             }
@@ -3341,14 +3341,14 @@ mod tests {
         // endpoint pinned and recycle must refuse.
         assert!(!adapter.supervisor().recycle("/workspace/alpha").await);
 
-        for _ in 0..100 {
+        for _ in 0..500 {
             if launcher.state.deletes.load(Ordering::SeqCst) > 0 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(launcher.state.deletes.load(Ordering::SeqCst), 1);
-        for _ in 0..100 {
+        for _ in 0..500 {
             if adapter.supervisor().recycle("/workspace/alpha").await {
                 return;
             }

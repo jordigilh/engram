@@ -176,7 +176,11 @@ imported from the live checkout fails the gate.
      --port 8899 >/tmp/engram-mcp-validate.log 2>&1 &
    VALIDATE_PID=$!
    sleep 2
-   curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8899/mcp/<project>
+   status=$(curl -sS -o /tmp/engram-catalog.json -w '%{http_code}' \
+     -X POST http://127.0.0.1:8899/mcp/<project> \
+     -H 'Content-Type: application/json' \
+     -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}')
+   [ "$status" = 200 ] || { cat /tmp/engram-catalog.json >&2; kill "$VALIDATE_PID"; exit 1; }
    kill "$VALIDATE_PID"
    wait "$VALIDATE_PID" 2>/dev/null || true
    ```
@@ -341,10 +345,15 @@ for plist in "$REHEARSAL"/deployed/Library/LaunchAgents/io.vectorize.serena-mult
   launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
   launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/$label.plist"
 done
+ready=0
 for _ in $(seq 1 30); do
-  curl -fsS --max-time 2 http://127.0.0.1:8893/mcp >/dev/null && break
+  if curl -fsS --max-time 2 "http://127.0.0.1:8893/mcp/<project>" >/dev/null; then
+    ready=1
+    break
+  fi
   sleep 1
 done
+[ "$ready" -eq 1 ] || { echo "Python multiplex did not become ready on :8893" >&2; exit 1; }
 # Before this line, replace the supervisor block in native-instances.toml with
 # the URL relay from docs/native-instances.python-rollback.toml.example.
 launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/io.vectorize.engram-mcp.plist"

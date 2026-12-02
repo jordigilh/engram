@@ -290,6 +290,36 @@ selftest() {
     tar -tzf "$tmp/fallback/fallback.tar.gz" \
         | grep -q 'deployed/Library/LaunchAgents/io.vectorize.serena-multiplex.kubernaut-family.plist' \
         || die "empty live-home fallback did not stage a launchd plist"
+
+    # Negative checks: traversal names, unsafe archive members, tampered manifest.
+    if ( create_archive --home "$home" --user-home "$user_home" --repo "$repo" \
+        --ref HEAD --dest "$tmp/negative" --name ../escape.tar.gz >/dev/null 2>&1 ); then
+        die "create accepted a traversal --name"
+    fi
+    mkdir -p "$tmp/evil"
+    printf 'x\n' > "$tmp/escape"
+    tar -czf "$tmp/dotdot.tar.gz" -C "$tmp/evil" ../escape
+    if ( verify_archive --artifact "$tmp/dotdot.tar.gz" >/dev/null 2>&1 ); then
+        die "verify accepted an unsafe ../ member"
+    fi
+    ln -s escape "$tmp/evil/link"
+    tar -czf "$tmp/symlink.tar.gz" -C "$tmp/evil" link
+    if ( verify_archive --artifact "$tmp/symlink.tar.gz" >/dev/null 2>&1 ); then
+        die "verify accepted a symlink member"
+    fi
+    mkdir -p "$tmp/tamper"
+    tar -xzf "$tmp/artifacts/rollback.tar.gz" -C "$tmp/tamper"
+    first_line=$(head -n 1 "$tmp/tamper/MANIFEST.sha256")
+    zero_hash=$(printf '0%.0s' $(seq 1 64))
+    rest=$(tail -n +2 "$tmp/tamper/MANIFEST.sha256")
+    printf '%s  %s\n%s\n' "$zero_hash" "$(printf '%s' "$first_line" | awk '{print $2}')" "$rest" \
+        > "$tmp/tamper/MANIFEST.sha256.tmp"
+    mv "$tmp/tamper/MANIFEST.sha256.tmp" "$tmp/tamper/MANIFEST.sha256"
+    tar -czf "$tmp/tampered.tar.gz" -C "$tmp/tamper" .
+    if ( verify_archive --artifact "$tmp/tampered.tar.gz" >/dev/null 2>&1 ); then
+        die "verify accepted a tampered manifest"
+    fi
+
     rm -rf "$tmp"
     printf 'selftest passed\n'
 }

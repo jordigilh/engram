@@ -741,6 +741,19 @@ def build_app(
     tracker = ActiveProjectTracker()
     sessions = DownstreamSessionRegistry()
     activate = _make_activate(upstream_url, upstream_host_header)
+    if (
+        workspace_serena_command
+        or workspace_upstreams
+    ):
+        # Each workspace owns a pinned Serena process/endpoint. Activating the
+        # shared upstream would target the wrong process (and fails closed when
+        # no shared daemon exists), so scoped forwarding is already pinned.
+        async def _already_pinned(_project: str) -> None:
+            return None
+
+        forward_activate = _already_pinned
+    else:
+        forward_activate = activate
     registry = WorkspaceRegistry()
     invalidation_enabled = bool(invalidation_token or invalidation_spool_dir)
     if require_workspace not in {"off", "warn", "enforce"}:
@@ -1138,13 +1151,15 @@ def build_app(
                     if k.lower() not in _DROP_REQUEST_HEADERS and k.lower() != "mcp-session-id"
                 }
                 headers["mcp-session-id"] = entry.upstream_session_id
-                url = await _url_for_workspace(entry.workspace)
+                url = entry.upstream_url or await _url_for_workspace(entry.workspace)
                 return await _upstream_request(
                     url, "POST", body, _upstream_headers(headers)
                 )
 
             async def refresh_session() -> None:
-                session_url = await _url_for_workspace(entry.workspace)
+                session_url = entry.upstream_url or await _url_for_workspace(
+                    entry.workspace
+                )
                 (
                     upstream_session_id,
                     serena_session_id,
@@ -1250,7 +1265,7 @@ def build_app(
                     response = await _forward_scoped(
                         entry.workspace or project,
                         tracker,
-                        activate,
+                        forward_activate,
                         forward_raw,
                     )
                 else:
@@ -1264,7 +1279,7 @@ def build_app(
                     return await _forward_scoped(
                         entry.workspace or project,
                         tracker,
-                        activate,
+                        forward_activate,
                         forward_raw,
                     )
                 return await forward_raw()

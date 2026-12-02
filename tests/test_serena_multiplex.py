@@ -1191,3 +1191,81 @@ class TestBuildApp:
             "upstream-1",
             "upstream-2",
         ]
+
+
+def test_pinned_workspace_endpoints_do_not_activate_the_shared_upstream(
+    serena_multiplex, tmp_path, monkeypatch
+):
+    """A per-workspace supervisor/endpoint is already pinned (#289 CI finding).
+
+    The legacy shared-daemon activation path must not run for a per-workspace
+    topology: there may be no shared daemon, and activation on the default
+    upstream turns every scoped read into a 503.
+    """
+    import httpx
+    from starlette.testclient import TestClient
+
+    calls = []
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    pinned_url = "http://pinned-workspace/mcp"
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def request(self, method, url, content=None, headers=None):
+            calls.append((method, url, content, dict(headers or {})))
+            if len(calls) == 1:
+                return httpx.Response(
+                    200,
+                    headers={
+                        "mcp-session-id": "upstream-1",
+                        "content-type": "application/json",
+                    },
+                    content=b'{"jsonrpc":"2.0","id":1,"result":{}}',
+                )
+            if method == "POST" and b"notifications/initialized" in (content or b""):
+                return httpx.Response(202, content=b"")
+            if method == "POST" and b"initial_instructions" in (content or b""):
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "application/json"},
+                    content=b'{"jsonrpc":"2.0","id":2,"result":{"content":[]}}',
+                )
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                content=b'{"jsonrpc":"2.0","id":3,"result":{"content":[]}}',
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: FakeClient())
+    app = serena_multiplex.build_app(
+        ["kubernaut"],
+        "http://default-upstream/mcp",
+        allowed_roots=[workspace],
+        workspace_upstreams={str(workspace.resolve()): pinned_url},
+    )
+    client = TestClient(app)
+    initialized = client.post(
+        f"/mcp/kubernaut?workspace={urllib.parse.quote(str(workspace))}",
+        json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+    )
+    session = initialized.headers["mcp-session-id"]
+    response = client.post(
+        f"/mcp/kubernaut?workspace={urllib.parse.quote(str(workspace))}",
+        headers={"mcp-session-id": session},
+        json={
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "find_symbol", "arguments": {"name_path_pattern": "X"}},
+        },
+    )
+
+    assert response.status_code == 200
+    assert calls
+    assert {url for _method, url, _content, _headers in calls} == {pinned_url}

@@ -84,9 +84,9 @@ The authoritative signal is explicit, and delivery is durable:
   and checked-out ref lock. This covers a lost hook and the pre-ref-update
   phase of a checkout. It never probes `--git-common-dir`, so sibling
   worktrees are isolated.
-- The probe has a hard deadline (default 1 s) and is single-flight per
-  workspace; a timeout returns typed flushing rather than holding the call gate
-  indefinitely.
+- Each probe git command has a hard deadline (default 1 s) and the admission
+  probe is single-flight per workspace through the call gate; a timeout returns
+  typed flushing rather than holding the call gate indefinitely.
 - Deduplication is keyed by `(transaction_id, phase, mutation_id)`, so a
   `begin` never suppresses its own terminal event.
 

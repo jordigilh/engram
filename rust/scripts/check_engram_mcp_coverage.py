@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Coverage gate for the engram-mcp Serena routing/freshness slices.
+
+The aggregate and `serena.rs` percentages use llvm-cov's own line summary.
+`serena_freshness.rs` also gets a production-only gate: llvm-cov includes
+`#[cfg(test)]` modules, which can hide a production regression when the test
+code itself is large. The production slice ends at the first `#[cfg(test)]`
+item (test support and test modules follow the production functions).
+
+Usage: check_engram_mcp_coverage.py <llvm-cov.json>
+"""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import sys
+
+
+def production_coverage(file: dict) -> tuple[int, int, float]:
+    path = pathlib.Path(file["filename"])
+    source = path.read_text().splitlines()
+    cutoff = len(source)
+    for index, line in enumerate(source):
+        if line.strip() == "#[cfg(test)]":
+            cutoff = index + 1
+            break
+    line_counts: dict[int, int] = {}
+    for segment in file["segments"]:
+        line, _column, count, has_count, is_region = segment[:5]
+        if has_count and is_region and line < cutoff:
+            line_counts[line] = max(line_counts.get(line, 0), count)
+    covered = sum(1 for count in line_counts.values() if count > 0)
+    total = len(line_counts)
+    return covered, total, (100.0 * covered / total if total else 100.0)
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 2:
+        print("usage: check_engram_mcp_coverage.py <llvm-cov.json>", file=sys.stderr)
+        return 2
+    report = json.loads(pathlib.Path(argv[1]).read_text())
+    data = report["data"][0]
+    files = {item["filename"]: item for item in data["files"]}
+    serena = next((item for name, item in files.items() if name.endswith("engram-mcp/src/serena.rs")), None)
+    freshness = next(
+        (item for name, item in files.items() if name.endswith("engram-mcp/src/serena_freshness.rs")),
+        None,
+    )
+    if serena is None or freshness is None:
+        print("engram-mcp serena.rs/serena_freshness.rs were not measured", file=sys.stderr)
+        return 1
+
+    serena_percent = float(serena["summary"]["lines"]["percent"])
+    crate_percent = float(data["totals"]["lines"]["percent"])
+    covered, total, freshness_percent = production_coverage(freshness)
+    print(f"engram-mcp serena.rs line coverage: {serena_percent:.2f}%")
+    print(
+        "engram-mcp serena_freshness.rs production line coverage: "
+        f"{freshness_percent:.2f}% ({covered}/{total})"
+    )
+    print(f"engram-mcp crate line coverage: {crate_percent:.2f}%")
+
+    failures = []
+    if serena_percent < 90.0:
+        failures.append(f"serena.rs {serena_percent:.2f}% < 90%")
+    if freshness_percent < 90.0:
+        failures.append(f"serena_freshness.rs production {freshness_percent:.2f}% < 90%")
+    if crate_percent < 90.0:
+        failures.append(f"crate {crate_percent:.2f}% < 90%")
+    if failures:
+        print("coverage gate failed: " + "; ".join(failures), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

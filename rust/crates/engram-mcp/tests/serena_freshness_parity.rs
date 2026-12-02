@@ -248,26 +248,36 @@ async fn scenarios() -> HashMap<String, Value> {
 }
 
 fn python_reference() -> Option<HashMap<String, Value>> {
+    // Skip only when the interpreter itself is absent. Once python3 exists, a
+    // non-zero reference exit or malformed output is a test failure: silently
+    // skipping would make the differential oracle vacuous.
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("python3 unavailable; skipping the differential freshness check");
+        return None;
+    }
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("fixtures")
         .join("serena_freshness_reference.py");
-    let output = Command::new("python3").arg(script).output().ok()?;
-    if !output.status.success() {
-        eprintln!(
-            "python reference exited {:?}: {}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return None;
-    }
-    serde_json::from_slice::<HashMap<String, Value>>(&output.stdout).ok()
+    let output = Command::new("python3")
+        .arg(script)
+        .output()
+        .expect("python3 exists but the reference process could not start");
+    assert!(
+        output.status.success(),
+        "python reference exited {:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Some(
+        serde_json::from_slice::<HashMap<String, Value>>(&output.stdout)
+            .expect("python reference emitted invalid JSON"),
+    )
 }
 
 #[tokio::test]
 async fn rust_freshness_outcomes_match_the_python_contract() {
     let Some(reference) = python_reference() else {
-        eprintln!("python3 unavailable; skipping the differential freshness check");
         return;
     };
     let rust = scenarios().await;

@@ -922,6 +922,9 @@ pub struct AdapterCache {
 
 struct SharedSerena {
     supervisor: Arc<crate::serena::SerenaSupervisor>,
+    runtimes:
+        Arc<std::sync::Mutex<HashMap<String, Arc<crate::serena_freshness::WorkspaceRuntime>>>>,
+    generations: Arc<std::sync::Mutex<HashMap<String, u64>>>,
 }
 
 struct SharedStdio {
@@ -1001,25 +1004,36 @@ pub fn build_project_adapters_with_cache(
             // processes for the same workspace.
             let fingerprint = format!("{supervisor:?}");
             let shared = if let Some(existing) = cache.serena_routers.get(&fingerprint) {
-                Arc::clone(&existing.supervisor)
+                (
+                    Arc::clone(&existing.supervisor),
+                    Arc::clone(&existing.runtimes),
+                    Arc::clone(&existing.generations),
+                )
             } else {
                 let created = Arc::new(crate::serena::SerenaSupervisor::with_default_runtime(
                     supervisor,
                 )?);
+                let runtimes = Arc::new(std::sync::Mutex::new(HashMap::new()));
+                let generations = Arc::new(std::sync::Mutex::new(HashMap::new()));
                 cache.serena_routers.insert(
                     fingerprint.clone(),
                     SharedSerena {
                         supervisor: Arc::clone(&created),
+                        runtimes: Arc::clone(&runtimes),
+                        generations: Arc::clone(&generations),
                     },
                 );
-                created
+                (created, runtimes, generations)
             };
-            let adapter: Arc<dyn BackendAdapter> =
-                Arc::new(crate::serena::SerenaWorkspaceAdapter::with_supervisor(
+            let adapter: Arc<dyn BackendAdapter> = Arc::new(
+                crate::serena::SerenaWorkspaceAdapter::with_supervisor_and_state(
                     supervisor,
-                    shared,
+                    shared.0,
                     backend.timeout_seconds,
-                )?);
+                    shared.1,
+                    shared.2,
+                )?,
+            );
             adapters.push((key.clone(), adapter));
             continue;
         }

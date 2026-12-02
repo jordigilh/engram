@@ -134,7 +134,10 @@ async def activation_failure():
 
 
 async def lock_held():
-    rt, _ = runtime([probe(lock=True)])
+    rt, _ = runtime()
+    # A held lock must persist across the admission and settle probes; a
+    # one-shot sequence would let _ensure_ready observe a clean probe.
+    rt.probe = lambda _workspace: probe(lock=True)
 
     async def forward():  # pragma: no cover - must not run
         raise AssertionError("forward must not run")

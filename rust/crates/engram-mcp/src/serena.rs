@@ -32,7 +32,7 @@ use crate::backend::{BackendAdapter, BackendError};
 use crate::error::TypedError;
 use crate::registry::SerenaSupervisorSpec;
 use crate::serena_freshness::{
-    busy_to_backend, drain_spool_for_authorized, GitWorktreeProbe, WorkspaceRuntime,
+    busy_to_backend, drain_spool_for_authorized, GitWorktreeProbe, WorkspaceBusy, WorkspaceRuntime,
     WorkspaceRuntimeConfig, WorktreeProbe,
 };
 
@@ -43,15 +43,18 @@ pub const TERMINATE_GRACE: Duration = Duration::from_secs(5);
 
 /// Serena tools that may be retried after an upstream session loss and whose
 /// post-call epoch drift is a retryable `workspace_flushing`. This is the
-/// Python `serena_workspaces.READ_ONLY_TOOLS` intersection with the exposed
-/// 17-tool catalog. Everything else is treated as a write and never replayed.
-const SERENA_READ_ONLY_TOOLS: [&str; 7] = [
+/// Python `serena_workspaces.READ_ONLY_TOOLS` plus the exposed discovery/read
+/// tools that the gateway cancellation path also classifies as reads.
+/// Everything else is treated as a write and never replayed.
+const SERENA_READ_ONLY_TOOLS: [&str; 9] = [
     "search_for_pattern",
     "get_symbols_overview",
     "find_symbol",
     "find_referencing_symbols",
     "find_implementations",
+    "find_declaration",
     "get_diagnostics_for_file",
+    "list_queryable_projects",
     "query_project",
 ];
 
@@ -1218,6 +1221,22 @@ impl UpstreamFailure {
     }
 }
 
+/// Fences a dispatched write when its future is cancelled or the response is
+/// not reconciled. Dropping the guard clears readiness so the next call cannot
+/// serve a result under an old epoch.
+struct WriteDispatchFence<'a> {
+    runtime: &'a WorkspaceRuntime,
+    settled: bool,
+}
+
+impl Drop for WriteDispatchFence<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.runtime.dispatch_unknown();
+        }
+    }
+}
+
 enum UpstreamResponse {
     Ok(Value),
     NoActiveProject(Value),
@@ -1245,8 +1264,8 @@ pub struct SerenaWorkspaceAdapter {
     freshness_probe: Arc<dyn WorktreeProbe>,
     readiness_symbol: Option<String>,
     readiness_file: Option<String>,
-    runtimes: StdMutex<HashMap<String, Arc<WorkspaceRuntime>>>,
-    generations: StdMutex<HashMap<String, u64>>,
+    runtimes: Arc<StdMutex<HashMap<String, Arc<WorkspaceRuntime>>>>,
+    generations: Arc<StdMutex<HashMap<String, u64>>>,
 }
 
 impl SerenaWorkspaceAdapter {
@@ -1260,6 +1279,25 @@ impl SerenaWorkspaceAdapter {
         supervisor: Arc<SerenaSupervisor>,
         timeout_seconds: f64,
     ) -> Result<Self, String> {
+        Self::with_supervisor_and_state(
+            spec,
+            supervisor,
+            timeout_seconds,
+            Arc::new(StdMutex::new(HashMap::new())),
+            Arc::new(StdMutex::new(HashMap::new())),
+        )
+    }
+
+    /// Build an adapter sharing one process-wide freshness registry. Multiple
+    /// project routes that resolve to the same Serena deployment must share
+    /// epoch/barrier state, or each would drain the same spool event.
+    pub fn with_supervisor_and_state(
+        spec: &SerenaSupervisorSpec,
+        supervisor: Arc<SerenaSupervisor>,
+        timeout_seconds: f64,
+        runtimes: Arc<StdMutex<HashMap<String, Arc<WorkspaceRuntime>>>>,
+        generations: Arc<StdMutex<HashMap<String, u64>>>,
+    ) -> Result<Self, String> {
         let authorizer = Arc::new(SerenaWorkspaceAuthorizer::new(&spec.allowed_roots)?);
         let catalog_workspace = authorizer
             .catalog_workspace()
@@ -1272,6 +1310,14 @@ impl SerenaWorkspaceAdapter {
         if spec.freshness.barrier_dir.is_some() && spec.freshness.spool_dir.is_none() {
             return Err("Serena barrier_dir requires invalidation_spool_dir".into());
         }
+        if spec.freshness.spool_dir.is_none()
+            && (spec.freshness.readiness_symbol.is_some()
+                || spec.freshness.readiness_file.is_some())
+        {
+            return Err(
+                "Serena readiness_symbol/readiness_file require invalidation_spool_dir".into(),
+            );
+        }
         let freshness_enabled = spec.freshness.spool_dir.is_some();
         if freshness_enabled
             && spec.freshness.readiness_symbol.is_none()
@@ -1281,7 +1327,14 @@ impl SerenaWorkspaceAdapter {
         }
         let freshness = WorkspaceRuntimeConfig {
             settle_s: spec.freshness.settle_s,
-            activation_deadline_s: spec.freshness.activation_deadline_s,
+            // A recycle may wait for the supervised child to exit and a cold
+            // spawn may wait up to ready_timeout_s. A smaller activation
+            // deadline would cancel every cold start and livelock the next
+            // call on the same recycle.
+            activation_deadline_s: spec
+                .freshness
+                .activation_deadline_s
+                .max(spec.ready_timeout_s + TERMINATE_GRACE.as_secs_f64()),
             queue_timeout_s: spec.freshness.queue_timeout_s,
             barrier_timeout_s: spec.freshness.barrier_timeout_s,
             barrier_dir: spec.freshness.barrier_dir.as_deref().map(expand_home),
@@ -1301,8 +1354,8 @@ impl SerenaWorkspaceAdapter {
             freshness_probe: Arc::new(GitWorktreeProbe),
             readiness_symbol: spec.freshness.readiness_symbol.clone(),
             readiness_file: spec.freshness.readiness_file.clone(),
-            runtimes: StdMutex::new(HashMap::new()),
-            generations: StdMutex::new(HashMap::new()),
+            runtimes,
+            generations,
         };
         adapter.drain_spool_on_startup();
         Ok(adapter)
@@ -1397,7 +1450,12 @@ impl SerenaWorkspaceAdapter {
     /// A lease that resolves to a different process generation means the
     /// supervisor recycled the upstream mid-call. Clear readiness immediately
     /// so the post-call settle never returns a result from an unproven runtime.
-    fn observe_generation(&self, runtime: &WorkspaceRuntime, workspace: &str, generation: u64) {
+    fn observe_generation(
+        &self,
+        runtime: &WorkspaceRuntime,
+        workspace: &str,
+        generation: u64,
+    ) -> bool {
         let previous = self
             .generations
             .lock()
@@ -1405,7 +1463,9 @@ impl SerenaWorkspaceAdapter {
             .insert(workspace.to_string(), generation);
         if previous.is_some_and(|previous| previous != generation) {
             runtime.runtime_lost();
+            return true;
         }
+        false
     }
 
     async fn prepare_workspace(
@@ -1454,12 +1514,13 @@ impl SerenaWorkspaceAdapter {
             .await?
         {
             UpstreamResponse::Ok(result)
-                if result.get("isError").and_then(Value::as_bool) != Some(true) =>
+                if result.get("isError").and_then(Value::as_bool) != Some(true)
+                    && !result_message(&result).trim().is_empty() =>
             {
                 Ok(())
             }
             UpstreamResponse::Ok(result) => Err(UpstreamFailure::before_dispatch(format!(
-                "{name} readiness probe failed: {}",
+                "{name} readiness probe failed or returned no symbols: {}",
                 result_message(&result)
             ))),
             UpstreamResponse::NoActiveProject(result) => {
@@ -1774,6 +1835,10 @@ impl SerenaWorkspaceAdapter {
                     .map_err(busy_to_backend)?,
             )
         };
+        let mut write_fence = (!read_only).then(|| WriteDispatchFence {
+            runtime: &runtime,
+            settled: false,
+        });
         let outcome = self
             .forward_scoped(Some(&runtime), workspace, name, arguments, read_only)
             .await;
@@ -1785,6 +1850,9 @@ impl SerenaWorkspaceAdapter {
                     .finish(&admission, read_only)
                     .await
                     .map_err(busy_to_backend)?;
+                if let Some(fence) = &mut write_fence {
+                    fence.settled = true;
+                }
                 Ok(value)
             }
             // A definite/uncertain upstream failure propagates as-is; Python
@@ -1819,7 +1887,15 @@ impl SerenaWorkspaceAdapter {
                 .typed(TypedError::flushing().in_workspace(workspace.to_string()))
             })?;
             if let Some(runtime) = runtime {
-                self.observe_generation(runtime, workspace, lease.generation());
+                if self.observe_generation(runtime, workspace, lease.generation()) {
+                    // The supervisor replaced the process after admission.
+                    // Never dispatch against an unproven generation; the next
+                    // call refreshes and re-proves it.
+                    return Err(busy_to_backend(WorkspaceBusy::flushing(
+                        workspace,
+                        Some(runtime.epoch()),
+                    )));
+                }
             }
             let outcome = if self.activation_required && !project_agnostic {
                 let lock = self.activation_lock(workspace);
@@ -2667,11 +2743,76 @@ mod tests {
             .lock()
             .unwrap()
             .insert("/workspace/alpha".into(), 1);
-        adapter.observe_generation(&runtime, "/workspace/alpha", 2);
+        assert!(adapter.observe_generation(&runtime, "/workspace/alpha", 2));
         assert_eq!(runtime.runtime_generation(), 1);
         assert_eq!(
             runtime.phase(),
             crate::serena_freshness::WorkspacePhase::Flushing
+        );
+    }
+
+    #[test]
+    fn dropping_an_unsettled_write_fence_clears_readiness() {
+        let runtime = crate::serena_freshness::WorkspaceRuntime::new(
+            "/workspace/alpha",
+            Arc::new(crate::serena_freshness::ScriptedProbe::new(Vec::new())),
+            crate::serena_freshness::WorkspaceRuntimeConfig::default(),
+        );
+        {
+            let _fence = WriteDispatchFence {
+                runtime: &runtime,
+                settled: false,
+            };
+        }
+        assert_eq!(runtime.epoch(), 1);
+        assert_eq!(
+            runtime.phase(),
+            crate::serena_freshness::WorkspacePhase::Flushing
+        );
+    }
+
+    #[tokio::test]
+    async fn project_routes_share_one_freshness_runtime_per_workspace() {
+        let settings = spec(&["serena", "--port", "{port}"]);
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let supervisor = Arc::new(supervised(&settings, launcher, probe, FakeClock::new()));
+        let runtimes = Arc::new(StdMutex::new(HashMap::new()));
+        let generations = Arc::new(StdMutex::new(HashMap::new()));
+        let first = SerenaWorkspaceAdapter::with_supervisor_and_state(
+            &settings,
+            Arc::clone(&supervisor),
+            5.0,
+            Arc::clone(&runtimes),
+            Arc::clone(&generations),
+        )
+        .unwrap();
+        let second = SerenaWorkspaceAdapter::with_supervisor_and_state(
+            &settings,
+            supervisor,
+            5.0,
+            runtimes,
+            generations,
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(
+            &first.runtime_for("/workspace/alpha"),
+            &second.runtime_for("/workspace/alpha")
+        ));
+    }
+
+    #[test]
+    fn activation_deadline_is_floored_to_the_spawn_budget() {
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.ready_timeout_s = 30.0;
+        settings.freshness.activation_deadline_s = 20.0;
+        settings.freshness.spool_dir = Some("/tmp/engram-spool".into());
+        settings.freshness.readiness_symbol = Some("Ready".into());
+        let adapter = SerenaWorkspaceAdapter::from_spec(&settings, 5.0).unwrap();
+        assert!(
+            adapter.freshness.activation_deadline_s >= 35.0,
+            "a 20 s activation deadline would cancel a cold 30 s spawn"
         );
     }
 
@@ -2687,25 +2828,21 @@ mod tests {
     }
 
     #[test]
-    fn read_only_allowlist_matches_the_python_freshness_contract() {
+    fn read_only_allowlist_matches_the_gateway_contract() {
         for name in [
             "search_for_pattern",
             "get_symbols_overview",
             "find_symbol",
             "find_referencing_symbols",
             "find_implementations",
+            "find_declaration",
             "get_diagnostics_for_file",
+            "list_queryable_projects",
             "query_project",
         ] {
             assert!(is_serena_read_only_tool(name), "{name} must be retry-safe");
         }
-        for name in [
-            "find_declaration",
-            "list_queryable_projects",
-            "rename_symbol",
-            "replace_content",
-            "unknown_future_tool",
-        ] {
+        for name in ["rename_symbol", "replace_content", "unknown_future_tool"] {
             assert!(!is_serena_read_only_tool(name), "{name} is a write");
         }
     }

@@ -392,6 +392,22 @@ fn parse_supervisor(
     settings: &toml::Table,
 ) -> Result<Option<SerenaSupervisorSpec>, String> {
     let Some(command_value) = settings.get("command") else {
+        for key in [
+            "invalidation_spool_dir",
+            "barrier_dir",
+            "readiness_symbol",
+            "readiness_file",
+            "settle_s",
+            "activation_deadline_s",
+            "queue_timeout_s",
+            "barrier_timeout_s",
+        ] {
+            if settings.contains_key(key) {
+                return Err(format!(
+                    "Backend {project:?}/{backend:?} {key} requires a supervisor command"
+                ));
+            }
+        }
         if settings.contains_key("allowed_roots") {
             return Err(format!(
                 "Backend {project:?}/{backend:?} allowed_roots requires a supervisor command"
@@ -576,6 +592,11 @@ fn parse_freshness(
     if spool_dir.is_some() && readiness_symbol.is_none() && readiness_file.is_none() {
         return Err(format!(
             "Backend {project:?}/{backend:?} invalidation requires a revision-correlated readiness probe (readiness_symbol or readiness_file)"
+        ));
+    }
+    if spool_dir.is_none() && (readiness_symbol.is_some() || readiness_file.is_some()) {
+        return Err(format!(
+            "Backend {project:?}/{backend:?} readiness_symbol/readiness_file require invalidation_spool_dir"
         ));
     }
     Ok(SerenaFreshnessSpec {
@@ -1087,6 +1108,16 @@ readiness_symbol = "StableSymbol"
             "{error}"
         );
 
+        let error = parse(
+            "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/checkout\"]\nreadiness_symbol=\"Ready\"\n",
+        )
+        .unwrap_err();
+        assert!(error.contains("require invalidation_spool_dir"), "{error}");
+        let error = parse(
+            "[instances.demo.backends.serena]\nkind=\"http\"\nurl=\"http://127.0.0.1:9/mcp\"\ninvalidation_spool_dir=\"/spool\"\n",
+        )
+        .unwrap_err();
+        assert!(error.contains("requires a supervisor command"), "{error}");
         for (setting, expected) in [
             ("settle_s = -1", "settle_s must be a non-negative number"),
             (

@@ -24,8 +24,6 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-#[cfg(test)]
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -576,6 +574,14 @@ impl WorkspaceRuntime {
         true
     }
 
+    /// A dispatched write whose outcome/cancellation was not settled. The
+    /// next call must re-prove the workspace before serving anything.
+    pub fn dispatch_unknown(&self) {
+        let mut state = self.lock_state();
+        state.epoch += 1;
+        state.state = WorkspacePhase::Flushing;
+    }
+
     /// A lost/recycled upstream process clears readiness and fences the old
     /// runtime generation.
     pub fn runtime_lost(&self) {
@@ -918,8 +924,27 @@ pub fn workspace_digest(workspace: &str) -> String {
         .collect()
 }
 
-fn run_git(workspace: &Path, arguments: &[&str], timeout: Duration) -> Option<String> {
+const GIT_ENV_VARS: [&str; 6] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+];
+
+fn git_command() -> Command {
     let mut command = Command::new("git");
+    // A caller's GIT_DIR/GIT_WORK_TREE can make an unrelated checkout look
+    // like the probed worktree. Match the authorizer and Python probe.
+    for key in GIT_ENV_VARS {
+        command.env_remove(key);
+    }
+    command
+}
+
+fn run_git(workspace: &Path, arguments: &[&str], timeout: Duration) -> Option<String> {
+    let mut command = git_command();
     command
         .arg("-C")
         .arg(workspace)
@@ -1005,6 +1030,15 @@ pub fn drain_spool_for_authorized(
     applied
 }
 
+/// Map a runtime busy error to the adapter's typed backend error.
+pub fn busy_to_backend(busy: WorkspaceBusy) -> crate::backend::BackendError {
+    let typed = busy.to_typed();
+    crate::backend::BackendError::permanent(typed.message()).typed(typed)
+}
+
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
+
 /// Test seam: a probe that returns a scripted sequence and records calls.
 #[cfg(test)]
 #[derive(Default)]
@@ -1060,12 +1094,6 @@ impl WorktreeProbe for ScriptedProbe {
                 error: None,
             })
     }
-}
-
-/// Map a runtime busy error to the adapter's typed backend error.
-pub fn busy_to_backend(busy: WorkspaceBusy) -> crate::backend::BackendError {
-    let typed = busy.to_typed();
-    crate::backend::BackendError::permanent(typed.message()).typed(typed)
 }
 
 #[cfg(test)]
@@ -1563,7 +1591,7 @@ mod tests {
 mod extra_tests {
     use super::*;
     use std::io::Write;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn unique_dir(label: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -1596,6 +1624,19 @@ mod extra_tests {
                 ..Default::default()
             },
         )
+    }
+
+    #[test]
+    fn probe_git_commands_strip_hostile_git_environment() {
+        let command = git_command();
+        for key in GIT_ENV_VARS {
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(name, value)| name == key && value.is_none()),
+                "{key} must be removed from the probe environment"
+            );
+        }
     }
 
     #[test]
@@ -1679,6 +1720,63 @@ mod extra_tests {
             assert!(runtime.invalidate(Some(&format!("m-{index}"))));
         }
         assert!(runtime.invalidate(Some("m-0")));
+    }
+
+    #[test]
+    fn auth_timeout_maps_to_the_typed_envelope() {
+        let typed = WorkspaceBusy {
+            kind: ErrorKind::WorkspaceAuthTimeout,
+            workspace: None,
+            epoch: None,
+            retry_after_ms: None,
+            retryable: true,
+        }
+        .to_typed();
+        assert_eq!(typed.kind, ErrorKind::WorkspaceAuthTimeout);
+        assert_eq!(typed.kind.http_status(), 503);
+    }
+
+    #[test]
+    fn drain_spool_without_configuration_is_a_noop() {
+        let runtime = runtime(Arc::new(ScriptedProbe::new(vec![])), "/tmp/ws-no-spool");
+        assert_eq!(runtime.drain_spool(), 0);
+    }
+
+    #[test]
+    fn state_load_without_a_file_starts_fail_closed() {
+        let directory = unique_dir("no-state");
+        let runtime = WorkspaceRuntime::new(
+            "/tmp/ws-no-state",
+            Arc::new(ScriptedProbe::new(vec![])),
+            WorkspaceRuntimeConfig {
+                spool_dir: Some(directory),
+                ..Default::default()
+            },
+        );
+        assert_eq!(runtime.epoch(), 0);
+        assert_eq!(runtime.phase(), WorkspacePhase::Flushing);
+    }
+
+    #[test]
+    fn canonical_workspace_expands_a_home_prefix() {
+        let expanded = canonical_workspace("~/engram-287-missing-checkout");
+        assert!(!expanded.starts_with('~'), "{expanded}");
+        assert!(expanded.ends_with("engram-287-missing-checkout"));
+    }
+
+    #[test]
+    fn probe_worktree_handles_a_relative_git_directory() {
+        let result = probe_worktree(Path::new("."), PROBE_TIMEOUT);
+        assert!(result.error.is_none());
+        assert!(result.fingerprint.contains("ref:"));
+    }
+
+    #[test]
+    fn dispatch_unknown_advances_the_epoch_and_flushes() {
+        let runtime = runtime(Arc::new(ScriptedProbe::new(vec![])), "/tmp/ws-dispatch");
+        runtime.dispatch_unknown();
+        assert_eq!(runtime.epoch(), 1);
+        assert_eq!(runtime.phase(), WorkspacePhase::Flushing);
     }
 
     #[test]
@@ -1820,6 +1918,27 @@ mod extra_tests {
         let mut admission = runtime.admit().await.unwrap();
         let error = runtime
             .ensure_ready(&mut admission, async { Ok(()) })
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::WorkspaceFlushing);
+    }
+
+    #[tokio::test]
+    async fn ensure_ready_times_out_a_hung_activation() {
+        let runtime = WorkspaceRuntime::new(
+            "/tmp/ws-activation-timeout",
+            Arc::new(ScriptedProbe::new(vec![])),
+            WorkspaceRuntimeConfig {
+                activation_deadline_s: 0.01,
+                ..Default::default()
+            },
+        );
+        let mut admission = runtime.admit().await.unwrap();
+        let error = runtime
+            .ensure_ready(&mut admission, async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Ok(())
+            })
             .await
             .unwrap_err();
         assert_eq!(error.kind, ErrorKind::WorkspaceFlushing);

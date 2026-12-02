@@ -10,6 +10,29 @@ is still in use; final code removal is tracked in
 [#232](https://github.com/jordigilh/engram/issues/232).
 Rust 1.88+ is required (the HTTP client stack's ICU dependencies).
 
+### Serena workspace supervisor configuration
+
+The supervisor keeps using the existing `[instances.*.backends.serena]` table;
+only the process owner changes. `allowed_roots` gate every `?workspace`
+request on the route, so list each checkout the route serves. A fixed
+`--project` value is rejected: use `{workspace}` (or omit `--project` and let
+the adapter activate the workspace).
+
+```toml
+[instances."my-project".backends.serena]
+kind = "http"
+workspace_routing = true
+command = "/path/to/serena"
+args = ["start-mcp-server", "--transport", "streamable-http", "--port", "{port}", "--project", "{workspace}"]
+allowed_roots = ["/path/to/my-project", "/path/to/another-checkout"]
+port_base = 19000
+idle_ttl_s = 1800
+max_processes = 3
+```
+
+To roll back, remove `command`/`args`/`allowed_roots` and set
+`url = "http://127.0.0.1:8893/mcp/my-project"`.
+
 ## Scope
 
 Implemented:
@@ -35,6 +58,18 @@ Implemented:
   automatic `docs_manual`/`issues_manual` synthesis.
 - Best-effort concurrent catalog prewarm after the listener binds; `tools/list`
   refreshes and replaces the cache, `tools/call` routes from it.
+- Rust-owned Serena supervisor and per-workspace routing (#286):
+  `[instances.*.backends.serena]` with `command`/`args` templates
+  (`{workspace}`, `{port}`) and `allowed_roots` spawns one Serena process per
+  workspace, authorizes exact roots and registered linked Git worktrees, binds
+  each downstream session to one canonical workspace (409 on conflict),
+  serializes `activate_project` + scoped calls when the process is not pinned
+  with `--project`, retries read tools once after upstream session loss, retries any tool once
+  after "No active project" or a pre-dispatch HTTP 408/425/429, and never
+  replays a write after uncertain dispatch (`outcome_unknown`), allocates
+  ports from `port_base`, enforces `idle_ttl_s`/`max_processes` (LRU), and
+  reaps whole process groups on eviction/stop. The existing `url` relay to the
+  Python multiplex remains as the rollback path.
 - Typed `-32002` envelopes: upstream `workspace_unbound` (409) and
   `workspace_flushing` (503 + `Retry-After`) are relayed unchanged;
   `outcome_unknown` (409, non-retryable) is gateway-owned for
@@ -51,8 +86,12 @@ Deliberately not implemented in this slice:
 - `shadow_http` adapter. Registry parsing accepts it for config compatibility,
   but adapter construction rejects it with a startup error. `shadow_http` is a
   CocoIndex-comparison-only path and is expected to retire with #214.
-- Serena-specific `search_for_pattern` overflow normalization (the zvec alias
-  is implemented; no live config exposes raw Serena pattern search).
+- Serena-specific `search_for_pattern` overflow normalization beyond the zvec
+  alias: raw Serena pattern search is forwarded unchanged, while the public
+  `search_for_pattern` alias keeps `max_answer_chars` truncation.
+- Freshness epoch/barrier and typed invalidation errors for writes (#287), and
+  liveness recovery/spool drain/metrics parity (#288). #286 ships the
+  supervisor, authorization, session binding, activation, and read retries.
 - SCIP reads (#212), edit/diagnostics (#213), ingestion (#214), language
   adapters (#215).
 - Any change to the Python gateway. `src/engram/pipeline/engram_gateway.py`

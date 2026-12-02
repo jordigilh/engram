@@ -43,8 +43,18 @@ struct Args {
     allow_origins: Vec<String>,
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(run());
+    // A stalled blocking filesystem task (for example canonicalize) must not
+    // keep the process alive after shutdown.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+    result
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
     let host: IpAddr = args
@@ -109,6 +119,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    let supervisors: Vec<_> = projects
+        .iter()
+        .flat_map(|project| project.serena_supervisors())
+        .collect();
     let app = router_with_options(
         projects,
         policy,
@@ -118,8 +132,76 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
     println!("engram-mcp listening on http://{address}/mcp/<project>");
-    axum::serve(listener, app).await?;
+    // Graceful shutdown drops the router (and every supervised Serena
+    // process group) instead of leaving children behind after a restart. The
+    // drain is bounded so a client that stops sending a request body cannot
+    // keep supervised processes alive forever.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    use std::future::IntoFuture;
+    let server = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+        })
+        .into_future();
+    tokio::pin!(server);
+    let result = tokio::select! {
+        result = server.as_mut() => result,
+        _ = shutdown_signal() => {
+            let _ = shutdown_tx.send(());
+            match tokio::time::timeout(std::time::Duration::from_secs(10), server.as_mut()).await {
+                Ok(result) => result,
+                Err(_) => {
+                    eprintln!("engram-mcp: shutdown drain timed out; dropping connections");
+                    Ok(())
+                }
+            }
+        }
+    };
+    if !stop_supervisors(&supervisors, std::time::Duration::from_secs(20)).await {
+        eprintln!("engram-mcp: Serena supervisor stop timed out");
+    }
+    result?;
     Ok(())
+}
+
+async fn stop_supervisors(
+    supervisors: &[Arc<engram_mcp::SerenaSupervisor>],
+    timeout: std::time::Duration,
+) -> bool {
+    tokio::time::timeout(timeout, async {
+        for supervisor in supervisors {
+            supervisor.stop().await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            eprintln!("engram-mcp: Ctrl-C handler registration failed; waiting for SIGTERM");
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => {
+                eprintln!("engram-mcp: SIGTERM handler registration failed: {error}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
 
 fn session_policy(require_session: bool) -> SessionPolicy {
@@ -144,6 +226,61 @@ mod tests {
     fn session_policy_defaults_to_python_stateless_mode() {
         assert_eq!(session_policy(false), SessionPolicy::Optional);
         assert_eq!(session_policy(true), SessionPolicy::Required);
+    }
+
+    #[tokio::test]
+    async fn stop_supervisors_reaps_a_running_child() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("python3 unavailable; skipping supervisor shutdown test");
+            return;
+        }
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/mock_serena_http.py");
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let workspace =
+            std::env::temp_dir().join(format!("engram-shutdown-{}-{port}", std::process::id()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let spec = engram_mcp::SerenaSupervisorSpec {
+            command: vec![
+                "python3".into(),
+                fixture.to_string_lossy().into_owned(),
+                "--port".into(),
+                "{port}".into(),
+                "--workspace".into(),
+                "{workspace}".into(),
+            ],
+            env: Default::default(),
+            allowed_roots: vec![workspace.to_string_lossy().into_owned()],
+            port_base: port,
+            port_span: 1,
+            idle_ttl_s: 1_800.0,
+            max_processes: Some(1),
+            ready_timeout_s: 5.0,
+            liveness_timeout_s: 2.0,
+            liveness_cache_s: 30.0,
+        };
+        let supervisor =
+            Arc::new(engram_mcp::SerenaSupervisor::with_default_runtime(&spec).unwrap());
+        supervisor
+            .ensure(workspace.to_str().unwrap())
+            .await
+            .expect("fixture starts");
+        assert_eq!(supervisor.process_count().await, 1);
+        assert!(
+            stop_supervisors(
+                &[Arc::clone(&supervisor)],
+                std::time::Duration::from_secs(5)
+            )
+            .await
+        );
+        assert_eq!(supervisor.process_count().await, 0);
+        let _ = std::fs::remove_dir_all(&workspace);
     }
 
     #[test]

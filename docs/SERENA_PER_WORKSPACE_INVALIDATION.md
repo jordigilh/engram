@@ -297,6 +297,18 @@ scope:
 
 Landed:
 
+- **Rust supervisor slice (#286)**: `rust/crates/engram-mcp/src/serena.rs`
+  owns per-workspace Serena lifecycle and routing. `[instances.*.backends.serena]`
+  keeps the existing table and adds `command`/`args` (`{workspace}`, `{port}`),
+  `allowed_roots`, `port_base`, `idle_ttl_s`, `max_processes`, and the readiness
+  and liveness timings. The gateway authorizes exact roots and registered
+  linked Git worktrees (403 denial, typed `workspace_auth_timeout`), binds a
+  downstream session to one workspace (409 conflict), serializes
+  `activate_project` + scoped calls for non-pinned processes, retries read
+  tools once after session loss, retries any tool once after "No active
+  project" or a pre-dispatch HTTP 408/425/429, never replays a write after
+  uncertain dispatch, and reaps process groups on eviction/stop. The `url` relay remains as the
+  rollback path; the Python multiplex is not required for the 17-tool path.
 - `src/engram/pipeline/serena_workspaces.py`: per-workspace epoch state, FIFO
   admission gate, worktree probe (deadline + process-group cleanup), typed
   busy exceptions, read-only allowlist, spool drain, shared/exclusive write

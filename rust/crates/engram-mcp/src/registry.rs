@@ -12,6 +12,8 @@ use url::Url;
 
 pub const DEFAULT_FORWARD_TIMEOUT_S: f64 = 60.0;
 pub const MAX_FORWARD_TIMEOUT_S: f64 = 600.0;
+/// Readiness/liveness deadlines must fit comfortably in a monotonic clock.
+pub const MAX_SUPERVISOR_TIMEOUT_S: f64 = 86_400.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
@@ -45,6 +47,38 @@ pub struct BackendSpec {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub shared_key: Option<String>,
+    /// Present when the Rust gateway owns the Serena process lifecycle for
+    /// this backend (`[instances.*.backends.serena]` with `command`). The
+    /// legacy HTTP relay path leaves this `None`.
+    pub supervisor: Option<SerenaSupervisorSpec>,
+}
+
+/// Per-workspace Serena supervisor settings. All values are optional in the
+/// registry and default to the Python multiplex's deployed defaults.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SerenaSupervisorSpec {
+    /// Command template: the first element is the program, the rest are
+    /// arguments. `{workspace}` and `{port}` are substituted per spawn.
+    pub command: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub allowed_roots: Vec<String>,
+    pub port_base: u16,
+    pub port_span: u16,
+    pub idle_ttl_s: f64,
+    pub max_processes: Option<usize>,
+    pub ready_timeout_s: f64,
+    pub liveness_timeout_s: f64,
+    pub liveness_cache_s: f64,
+}
+
+impl SerenaSupervisorSpec {
+    pub const DEFAULT_PORT_BASE: u16 = 19_000;
+    pub const DEFAULT_PORT_SPAN: u16 = 200;
+    pub const DEFAULT_IDLE_TTL_S: f64 = 1_800.0;
+    pub const DEFAULT_MAX_PROCESSES: usize = 3;
+    pub const DEFAULT_READY_TIMEOUT_S: f64 = 30.0;
+    pub const DEFAULT_LIVENESS_TIMEOUT_S: f64 = 15.0;
+    pub const DEFAULT_LIVENESS_CACHE_S: f64 = 30.0;
 }
 
 #[derive(Debug, Clone, Default)]
@@ -202,25 +236,73 @@ fn parse_backend(project: &str, backend: &str, settings: &Value) -> Result<Backe
             "Backend {project:?}/{backend:?} workspace_routing=true requires an HTTP Serena multiplex endpoint"
         ));
     }
+    let supervisor = if backend == "serena" && kind == BackendKind::Http {
+        parse_supervisor(project, backend, settings)?
+    } else {
+        if settings.contains_key("allowed_roots") {
+            return Err(format!(
+                "Backend {project:?}/{backend:?} allowed_roots is only valid for a Serena workspace backend"
+            ));
+        }
+        None
+    };
 
     let timeout_seconds = parse_timeout(project, backend, settings.get("timeout_seconds"))?
         .unwrap_or(DEFAULT_FORWARD_TIMEOUT_S);
 
     match kind {
         BackendKind::Http | BackendKind::ShadowHttp => {
-            let url = settings
+            let url = match settings
                 .get("url")
                 .and_then(Value::as_str)
                 .filter(|url| !url.is_empty())
-                .ok_or_else(|| {
-                    format!("Backend {project:?}/{backend:?} requires a non-empty url")
-                })?;
+            {
+                Some(url) => Some(url),
+                None if supervisor.is_some() && kind == BackendKind::Http => None,
+                None => {
+                    return Err(format!(
+                        "Backend {project:?}/{backend:?} requires a non-empty url"
+                    ))
+                }
+            };
+            if supervisor.is_some() && settings.contains_key("url") {
+                // Reject the key even when its value is empty or invalid: the
+                // operator asked for two ownership modes.
+                return Err(format!(
+                    "Backend {project:?}/{backend:?} cannot define both url and a supervisor command"
+                ));
+            }
+            if supervisor.is_some() && !workspace_routing {
+                return Err(format!(
+                    "Backend {project:?}/{backend:?} supervisor mode requires workspace_routing=true"
+                ));
+            }
             let allow_insecure_http =
                 optional_bool(project, backend, settings, "allow_insecure_http")?.unwrap_or(false);
-            let mut spec =
-                validate_http(project, backend, url, timeout_seconds, allow_insecure_http)?;
+            let mut spec = match url {
+                Some(url) => {
+                    validate_http(project, backend, url, timeout_seconds, allow_insecure_http)?
+                }
+                None => BackendSpec {
+                    kind,
+                    url: None,
+                    headers: BTreeMap::new(),
+                    timeout_seconds,
+                    workspace_routing,
+                    allow_insecure_http,
+                    scope_tags: Vec::new(),
+                    allow_unscoped: false,
+                    mental_model_ids: Vec::new(),
+                    command: None,
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    shared_key: None,
+                    supervisor: None,
+                },
+            };
             spec.kind = kind;
             spec.workspace_routing = workspace_routing;
+            spec.supervisor = supervisor.clone();
             if kind == BackendKind::ShadowHttp {
                 let shadow = settings
                     .get("shadow_url")
@@ -271,8 +353,198 @@ fn parse_backend(project: &str, backend: &str, settings: &Value) -> Result<Backe
                 args,
                 env,
                 shared_key,
+                supervisor: None,
             })
         }
+    }
+}
+
+fn parse_supervisor(
+    project: &str,
+    backend: &str,
+    settings: &toml::Table,
+) -> Result<Option<SerenaSupervisorSpec>, String> {
+    let Some(command_value) = settings.get("command") else {
+        if settings.contains_key("allowed_roots") {
+            return Err(format!(
+                "Backend {project:?}/{backend:?} allowed_roots requires a supervisor command"
+            ));
+        }
+        return Ok(None);
+    };
+    let command = command_value
+        .as_str()
+        .filter(|command| !command.is_empty())
+        .ok_or_else(|| format!("Backend {project:?}/{backend:?} requires a non-empty command"))?
+        .to_string();
+    let mut template = vec![command];
+    template.extend(parse_string_list(project, backend, settings.get("args"))?);
+    if !template.iter().any(|argument| argument.contains("{port}")) {
+        return Err(format!(
+            "Backend {project:?}/{backend:?} supervisor command must contain {{port}}"
+        ));
+    }
+    // A fixed `--project` would pin every workspace's process to one checkout
+    // and silently serve cross-workspace results.
+    for (index, argument) in template.iter().enumerate() {
+        if argument == "--project" {
+            if template.get(index + 1).map(String::as_str) != Some("{workspace}") {
+                return Err(format!(
+                    "Backend {project:?}/{backend:?} supervisor --project must be {{workspace}}"
+                ));
+            }
+        } else if let Some(value) = argument.strip_prefix("--project=") {
+            if value != "{workspace}" {
+                return Err(format!(
+                    "Backend {project:?}/{backend:?} supervisor --project must be {{workspace}}"
+                ));
+            }
+        }
+    }
+    let allowed_roots = parse_string_list(project, backend, settings.get("allowed_roots"))?;
+    if allowed_roots.is_empty() {
+        return Err(format!(
+            "Backend {project:?}/{backend:?} supervisor mode requires at least one allowed_roots entry"
+        ));
+    }
+    let mut roots = Vec::new();
+    for root in allowed_roots {
+        let trimmed = root.trim();
+        if trimmed.is_empty() {
+            return Err(format!(
+                "Backend {project:?}/{backend:?} allowed_roots entries must be non-empty"
+            ));
+        }
+        roots.push(trimmed.to_string());
+    }
+    let port_base = optional_u16(
+        project,
+        backend,
+        settings,
+        "port_base",
+        SerenaSupervisorSpec::DEFAULT_PORT_BASE,
+    )?;
+    let port_span = optional_u16(
+        project,
+        backend,
+        settings,
+        "port_span",
+        SerenaSupervisorSpec::DEFAULT_PORT_SPAN,
+    )?;
+    if port_base == 0 || port_span == 0 || u32::from(port_base) + u32::from(port_span) > 65_536 {
+        return Err(format!(
+            "Backend {project:?}/{backend:?} port_base/port_span must describe a valid port range"
+        ));
+    }
+    let idle_ttl_s = optional_positive_f64(
+        project,
+        backend,
+        settings,
+        "idle_ttl_s",
+        SerenaSupervisorSpec::DEFAULT_IDLE_TTL_S,
+    )?;
+    let ready_timeout_s = optional_positive_f64(
+        project,
+        backend,
+        settings,
+        "ready_timeout_s",
+        SerenaSupervisorSpec::DEFAULT_READY_TIMEOUT_S,
+    )?;
+    let liveness_timeout_s = optional_positive_f64(
+        project,
+        backend,
+        settings,
+        "liveness_timeout_s",
+        SerenaSupervisorSpec::DEFAULT_LIVENESS_TIMEOUT_S,
+    )?;
+    let liveness_cache_s = optional_positive_f64(
+        project,
+        backend,
+        settings,
+        "liveness_cache_s",
+        SerenaSupervisorSpec::DEFAULT_LIVENESS_CACHE_S,
+    )?;
+    let max_processes = match settings.get("max_processes") {
+        Some(value) => {
+            let value = value
+                .as_integer()
+                .filter(|value| *value >= 1 && *value <= 1_024)
+                .ok_or_else(|| {
+                    format!(
+                        "Backend {project:?}/{backend:?} max_processes must be an integer between 1 and 1024"
+                    )
+                })?;
+            Some(value as usize)
+        }
+        None => Some(SerenaSupervisorSpec::DEFAULT_MAX_PROCESSES),
+    };
+    Ok(Some(SerenaSupervisorSpec {
+        command: template,
+        env: parse_headers(project, backend, settings.get("env"))?,
+        allowed_roots: roots,
+        port_base,
+        port_span,
+        idle_ttl_s,
+        max_processes,
+        ready_timeout_s,
+        liveness_timeout_s,
+        liveness_cache_s,
+    }))
+}
+
+fn optional_u16(
+    project: &str,
+    backend: &str,
+    settings: &toml::Table,
+    key: &str,
+    default: u16,
+) -> Result<u16, String> {
+    match settings.get(key) {
+        Some(value) => value
+            .as_integer()
+            .filter(|value| (1..=65_535).contains(value))
+            .map(|value| value as u16)
+            .ok_or_else(|| {
+                format!("Backend {project:?}/{backend:?} {key} must be an integer port")
+            }),
+        None => Ok(default),
+    }
+}
+
+fn optional_positive_f64(
+    project: &str,
+    backend: &str,
+    settings: &toml::Table,
+    key: &str,
+    default: f64,
+) -> Result<f64, String> {
+    match settings.get(key) {
+        Some(value) => {
+            let value = value
+                .as_float()
+                .or_else(|| value.as_integer().map(|value| value as f64))
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .ok_or_else(|| {
+                    format!("Backend {project:?}/{backend:?} {key} must be a positive number")
+                })?;
+            let duration = std::time::Duration::try_from_secs_f64(value).map_err(|_| {
+                format!("Backend {project:?}/{backend:?} {key} must be a usable duration")
+            })?;
+            if matches!(key, "ready_timeout_s" | "liveness_timeout_s") {
+                if duration.is_zero() {
+                    return Err(format!(
+                        "Backend {project:?}/{backend:?} {key} must be greater than zero"
+                    ));
+                }
+                if value > MAX_SUPERVISOR_TIMEOUT_S {
+                    return Err(format!(
+                        "Backend {project:?}/{backend:?} {key} must be at most {MAX_SUPERVISOR_TIMEOUT_S}s"
+                    ));
+                }
+            }
+            Ok(value)
+        }
+        None => Ok(default),
     }
 }
 
@@ -320,6 +592,7 @@ fn validate_http(
         args: Vec::new(),
         env: BTreeMap::new(),
         shared_key: None,
+        supervisor: None,
     })
 }
 
@@ -486,6 +759,7 @@ mod tests {
             .expect("serena");
         assert_eq!(serena.kind, BackendKind::Stdio);
         assert!(!serena.workspace_routing);
+        assert!(serena.supervisor.is_none());
         assert_eq!(
             serena.args.last().map(String::as_str),
             Some("/path/to/my-project")
@@ -563,6 +837,149 @@ endpoint = "http://127.0.0.1:9001/mcp/kubernaut"
         let (key, spec) = &project.backends[0];
         assert_eq!(key, "host");
         assert_eq!(spec.timeout_seconds, 60.0);
+    }
+
+    #[test]
+    fn serena_supervisor_config_reuses_the_existing_backend_table() {
+        let registry = parse(
+            r#"
+[instances.demo.backends.serena]
+kind = "http"
+workspace_routing = true
+command = "/opt/serena"
+args = ["start-mcp-server", "--transport", "streamable-http", "--port", "{port}", "--project", "{workspace}"]
+allowed_roots = ["/checkout/one", "/checkout/two"]
+port_base = 20000
+port_span = 40
+idle_ttl_s = 90
+max_processes = 2
+ready_timeout_s = 12
+liveness_timeout_s = 3
+liveness_cache_s = 7
+env = { SERENA_HOME = "/tmp/serena" }
+"#,
+        )
+        .unwrap();
+        let spec = registry.get("demo").unwrap().backend("serena").unwrap();
+        assert!(spec.workspace_routing);
+        assert!(spec.url.is_none());
+        let supervisor = spec.supervisor.as_ref().expect("supervisor");
+        assert_eq!(supervisor.command[0], "/opt/serena");
+        assert!(supervisor.command.contains(&"{port}".to_string()));
+        assert_eq!(
+            supervisor.allowed_roots,
+            vec!["/checkout/one", "/checkout/two"]
+        );
+        assert_eq!(supervisor.port_base, 20_000);
+        assert_eq!(supervisor.port_span, 40);
+        assert_eq!(supervisor.idle_ttl_s, 90.0);
+        assert_eq!(supervisor.max_processes, Some(2));
+        assert_eq!(supervisor.ready_timeout_s, 12.0);
+        assert_eq!(supervisor.liveness_timeout_s, 3.0);
+        assert_eq!(supervisor.liveness_cache_s, 7.0);
+        assert_eq!(supervisor.env["SERENA_HOME"], "/tmp/serena");
+    }
+
+    #[test]
+    fn serena_supervisor_defaults_match_the_python_multiplex() {
+        let registry = parse(
+            r#"
+[instances.demo.backends.serena]
+kind = "http"
+command = "/opt/serena"
+args = ["--port", "{port}"]
+allowed_roots = ["/checkout"]
+"#,
+        )
+        .unwrap();
+        let supervisor = registry
+            .get("demo")
+            .unwrap()
+            .backend("serena")
+            .unwrap()
+            .supervisor
+            .as_ref()
+            .unwrap();
+        assert_eq!(supervisor.port_base, 19_000);
+        assert_eq!(supervisor.port_span, 200);
+        assert_eq!(supervisor.idle_ttl_s, 1_800.0);
+        assert_eq!(supervisor.max_processes, Some(3));
+        assert_eq!(supervisor.ready_timeout_s, 30.0);
+        assert_eq!(supervisor.liveness_timeout_s, 15.0);
+        assert_eq!(supervisor.liveness_cache_s, 30.0);
+    }
+
+    #[test]
+    fn serena_supervisor_rejection_matrix() {
+        let cases = [
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\n",
+                "requires at least one allowed_roots",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\" \"]\n",
+                "allowed_roots entries must be non-empty",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"19000\"]\nallowed_roots=[\"/c\"]\n",
+                "must contain {port}",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\nurl=\"http://127.0.0.1:8893/mcp\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/c\"]\n",
+                "cannot define both url and a supervisor command",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\nworkspace_routing=false\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/c\"]\n",
+                "supervisor mode requires workspace_routing=true",
+            ),
+            (
+                "[instances.demo.backends.docs]\nkind=\"http\"\nurl=\"http://127.0.0.1/mcp\"\nallowed_roots=[\"/c\"]\n",
+                "allowed_roots is only valid",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/c\"]\nport_base=65500\nport_span=200\n",
+                "valid port range",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/c\"]\nmax_processes=0\n",
+                "max_processes",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/c\"]\nready_timeout_s=1e30\n",
+                "ready_timeout_s must be a usable duration",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/c\"]\nliveness_timeout_s=1e30\n",
+                "liveness_timeout_s must be a usable duration",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/c\"]\nready_timeout_s=1e19\n",
+                "ready_timeout_s must be at most",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/c\"]\nready_timeout_s=1e-20\n",
+                "ready_timeout_s must be greater than zero",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\",\"--project\",\"/fixed/checkout\"]\nallowed_roots=[\"/c\"]\n",
+                "--project must be {workspace}",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\",\"--project=/fixed\"]\nallowed_roots=[\"/c\"]\n",
+                "--project must be {workspace}",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\",\"--project\"]\nallowed_roots=[\"/c\"]\n",
+                "--project must be {workspace}",
+            ),
+        ];
+        for (contents, expected) in cases {
+            let error = parse(contents).expect_err(contents);
+            assert!(
+                error.contains(expected),
+                "expected {expected:?} in {error:?} for {contents:?}"
+            );
+        }
     }
 
     #[test]

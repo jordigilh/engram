@@ -79,6 +79,23 @@ pub trait BackendAdapter: Send + Sync {
     fn supports_workspace(&self) -> bool {
         false
     }
+
+    /// Exposes the workspace allowlist check when this adapter owns
+    /// per-workspace routing. The HTTP boundary asks it before binding a
+    /// downstream session so denials and auth timeouts keep the Python shape.
+    fn workspace_authorizer(&self) -> Option<Arc<dyn crate::serena::WorkspaceAuthorizer>> {
+        None
+    }
+
+    /// Evict this adapter's idle upstreams. Most adapters have none.
+    async fn evict_idle(&self) -> usize {
+        0
+    }
+
+    /// The shared Serena process owner, when this adapter supervises one.
+    fn serena_supervisor(&self) -> Option<Arc<crate::serena::SerenaSupervisor>> {
+        None
+    }
 }
 
 pub const MAX_FORWARD_TIMEOUT_S: f64 = 600.0;
@@ -900,6 +917,11 @@ pub fn manual_mental_model_tool() -> Value {
 #[derive(Default)]
 pub struct AdapterCache {
     shared_stdio: HashMap<String, SharedStdio>,
+    serena_routers: HashMap<String, SharedSerena>,
+}
+
+struct SharedSerena {
+    supervisor: Arc<crate::serena::SerenaSupervisor>,
 }
 
 struct SharedStdio {
@@ -922,6 +944,7 @@ pub fn build_project_adapters_with_cache(
     cache: &mut AdapterCache,
 ) -> Result<AdapterList, String> {
     let mut adapters: AdapterList = Vec::new();
+    let mut workspace_backends = 0_usize;
     for (key, backend) in &spec.backends {
         if backend.kind == BackendKind::ShadowHttp {
             return Err(format!(
@@ -960,6 +983,43 @@ pub fn build_project_adapters_with_cache(
                     },
                 );
             }
+            adapters.push((key.clone(), adapter));
+            continue;
+        }
+        if let Some(supervisor) = &backend.supervisor {
+            workspace_backends += 1;
+            if workspace_backends > 1 {
+                return Err(format!(
+                    "Instance {project:?} defines more than one Serena workspace backend; one workspace authorizer per instance is supported"
+                ));
+            }
+            // The supervisor is process-wide state: two project routes that
+            // describe the same Serena deployment must share one instance or
+            // they would spawn duplicate processes for the same workspace.
+            // Share the process owner by Serena deployment config only; the
+            // per-backend HTTP timeout may differ without spawning duplicate
+            // processes for the same workspace.
+            let fingerprint = format!("{supervisor:?}");
+            let shared = if let Some(existing) = cache.serena_routers.get(&fingerprint) {
+                Arc::clone(&existing.supervisor)
+            } else {
+                let created = Arc::new(crate::serena::SerenaSupervisor::with_default_runtime(
+                    supervisor,
+                )?);
+                cache.serena_routers.insert(
+                    fingerprint.clone(),
+                    SharedSerena {
+                        supervisor: Arc::clone(&created),
+                    },
+                );
+                created
+            };
+            let adapter: Arc<dyn BackendAdapter> =
+                Arc::new(crate::serena::SerenaWorkspaceAdapter::with_supervisor(
+                    supervisor,
+                    shared,
+                    backend.timeout_seconds,
+                )?);
             adapters.push((key.clone(), adapter));
             continue;
         }
@@ -1236,6 +1296,7 @@ mod tests {
                         args: vec![],
                         env: BTreeMap::new(),
                         shared_key: None,
+                        supervisor: None,
                     },
                 ),
                 (
@@ -1254,6 +1315,7 @@ mod tests {
                         args: vec![],
                         env: BTreeMap::new(),
                         shared_key: None,
+                        supervisor: None,
                     },
                 ),
             ],
@@ -1295,6 +1357,7 @@ mod tests {
                     args: vec![],
                     env: BTreeMap::new(),
                     shared_key: None,
+                    supervisor: None,
                 },
             )],
         };
@@ -1323,6 +1386,7 @@ mod tests {
                     args: vec!["--stdio".into()],
                     env: BTreeMap::new(),
                     shared_key: shared_key.map(str::to_string),
+                    supervisor: None,
                 },
             )],
         }
@@ -1396,5 +1460,103 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.contains("already bound"), "{error}");
+    }
+    fn serena_spec_fixture(command: &str) -> ProjectSpec {
+        ProjectSpec {
+            backends: vec![(
+                "serena".into(),
+                crate::registry::BackendSpec {
+                    kind: BackendKind::Http,
+                    url: None,
+                    headers: BTreeMap::new(),
+                    timeout_seconds: 60.0,
+                    workspace_routing: true,
+                    allow_insecure_http: false,
+                    scope_tags: vec![],
+                    allow_unscoped: false,
+                    mental_model_ids: vec![],
+                    command: None,
+                    args: vec![],
+                    env: BTreeMap::new(),
+                    shared_key: None,
+                    supervisor: Some(crate::registry::SerenaSupervisorSpec {
+                        command: vec![command.into(), "--port".into(), "{port}".into()],
+                        env: BTreeMap::new(),
+                        allowed_roots: vec!["/checkout".into()],
+                        port_base: 19_000,
+                        port_span: 200,
+                        idle_ttl_s: 1_800.0,
+                        max_processes: Some(3),
+                        ready_timeout_s: 30.0,
+                        liveness_timeout_s: 15.0,
+                        liveness_cache_s: 30.0,
+                    }),
+                },
+            )],
+        }
+    }
+
+    #[test]
+    fn serena_supervisors_are_shared_across_projects_with_the_same_config() {
+        let mut cache = AdapterCache::default();
+        let alpha = build_project_adapters_with_cache(
+            "alpha",
+            &serena_spec_fixture("/opt/serena"),
+            &mut cache,
+        )
+        .unwrap();
+        let beta = build_project_adapters_with_cache(
+            "beta",
+            &serena_spec_fixture("/opt/serena"),
+            &mut cache,
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(
+            &alpha[0].1.serena_supervisor().expect("alpha supervisor"),
+            &beta[0].1.serena_supervisor().expect("beta supervisor")
+        ));
+
+        let gamma = build_project_adapters_with_cache(
+            "gamma",
+            &serena_spec_fixture("/opt/other-serena"),
+            &mut cache,
+        )
+        .unwrap();
+        assert!(!Arc::ptr_eq(
+            &alpha[0].1.serena_supervisor().expect("alpha supervisor"),
+            &gamma[0].1.serena_supervisor().expect("gamma supervisor")
+        ));
+    }
+    #[test]
+    fn a_project_rejects_two_serena_workspace_backends() {
+        let mut spec = serena_spec_fixture("/opt/serena");
+        let (_, second) = spec.backends.pop().unwrap();
+        spec.backends.push(("serena".into(), second.clone()));
+        spec.backends.insert(0, ("serena_second".into(), second));
+        let error = match build_project_adapters("demo", &spec) {
+            Ok(_) => panic!("two workspace authorizers must be rejected"),
+            Err(error) => error,
+        };
+        assert!(
+            error.contains("more than one Serena workspace backend"),
+            "{error}"
+        );
+    }
+    #[test]
+    fn serena_supervisors_share_when_only_the_timeout_differs() {
+        let mut cache = AdapterCache::default();
+        let alpha = build_project_adapters_with_cache(
+            "alpha",
+            &serena_spec_fixture("/opt/serena"),
+            &mut cache,
+        )
+        .unwrap();
+        let mut slower = serena_spec_fixture("/opt/serena");
+        slower.backends[0].1.timeout_seconds = 120.0;
+        let beta = build_project_adapters_with_cache("beta", &slower, &mut cache).unwrap();
+        assert!(Arc::ptr_eq(
+            &alpha[0].1.serena_supervisor().unwrap(),
+            &beta[0].1.serena_supervisor().unwrap()
+        ));
     }
 }

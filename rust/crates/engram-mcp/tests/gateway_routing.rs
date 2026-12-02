@@ -741,10 +741,13 @@ async fn search_for_pattern_alias_translates_and_requires_workspace() {
             .is_none());
     }
 
+    // A fresh unbound session still needs an explicit workspace: binding is
+    // per-session, so the earlier `/worktree` session must not leak.
+    let unbound = initialize(&app, "alpha").await;
     let (_, body) = call(
         &app,
         "/mcp/alpha",
-        Some(&session),
+        Some(&unbound),
         json!({
             "jsonrpc": "2.0",
             "id": 7,

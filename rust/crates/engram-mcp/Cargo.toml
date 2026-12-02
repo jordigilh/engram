@@ -21,13 +21,14 @@ chrono = { workspace = true }
 clap = { workspace = true }
 futures = { workspace = true }
 getrandom = { workspace = true }
+libc = { workspace = true }
 reqwest = { workspace = true }
 rmcp = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tiktoken-rs = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["signal"] }
 tokio-util = { workspace = true }
 toml = { workspace = true }
 url = { workspace = true }

@@ -64,7 +64,7 @@ _CREDENTIAL_KEY = (
 _QUOTED_ASSIGNMENT = (
     r"(?i)(?<![A-Za-z0-9])("
     + _CREDENTIAL_KEY
-    + r")(\s*[\"']?\s*[:=]\s*)([\"'])((?:\\[\s\S]|(?!\3)[^\\]){1,}?)\3"
+    + r")(\s*[\"']?\s*[:=]\s*)([\"'])((?:\\[\s\S]|[^\\])*?)\3(?=[\s,;:})\]]|$)"
 )
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (

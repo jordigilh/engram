@@ -101,6 +101,16 @@ def test_short_quoted_secret_does_not_swallow_the_next_credential():
     assert scrubbed.count("[redacted-secret]") == 2
 
 
+def test_quoted_secret_starting_with_its_delimiter_is_masked():
+    for query in (
+        'password=""hunter2TRIPLE"',
+        "password=''hunter2TRIPLE'",
+        'password="""hunter2TRIPLE"""',
+    ):
+        scrubbed = zvec_policy.redact_shadow_value(query, "query")
+        assert "hunter2TRIPLE" not in scrubbed, (query, scrubbed)
+
+
 def test_unterminated_quoted_secret_stays_linear():
     """A user-controlled query must not trigger catastrophic backtracking."""
     query = 'password="' + "\\" * 2000

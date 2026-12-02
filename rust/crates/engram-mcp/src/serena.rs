@@ -1332,10 +1332,12 @@ impl SerenaWorkspaceAdapter {
             // spawn may wait up to ready_timeout_s. A smaller activation
             // deadline would cancel every cold start and livelock the next
             // call on the same recycle.
+            // Keep a settle-probe margin on top of the spawn budget too, so a
+            // spawn that uses its full deadline still reaches the settle CAS.
             activation_deadline_s: spec
                 .freshness
                 .activation_deadline_s
-                .max(spec.ready_timeout_s + TERMINATE_GRACE.as_secs_f64()),
+                .max(spec.ready_timeout_s + TERMINATE_GRACE.as_secs_f64() + 5.0),
             queue_timeout_s: spec.freshness.queue_timeout_s,
             barrier_timeout_s: spec.freshness.barrier_timeout_s,
             barrier_dir: spec.freshness.barrier_dir.as_deref().map(expand_home),
@@ -2969,6 +2971,14 @@ mod tests {
         assert_eq!(
             normalize_path(Path::new("/nonexistent/./engram/../287")),
             PathBuf::from("/nonexistent/287")
+        );
+    }
+
+    #[test]
+    fn render_argument_keeps_unknown_placeholders() {
+        assert_eq!(
+            render_argument("{unknown}-{workspace}-{port}", "/ws", 7),
+            "{unknown}-/ws-7"
         );
     }
 

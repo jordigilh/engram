@@ -1755,6 +1755,21 @@ mod extra_tests {
     }
 
     #[test]
+    fn unusable_runtime_durations_fall_back_to_defaults() {
+        let runtime = WorkspaceRuntime::new(
+            "/tmp/ws-unusable-durations",
+            Arc::new(ScriptedProbe::new(vec![])),
+            WorkspaceRuntimeConfig {
+                activation_deadline_s: f64::NAN,
+                queue_timeout_s: f64::NAN,
+                barrier_timeout_s: f64::NAN,
+                ..Default::default()
+            },
+        );
+        assert_eq!(runtime.phase(), WorkspacePhase::Flushing);
+    }
+
+    #[test]
     fn drain_spool_without_configuration_is_a_noop() {
         let runtime = runtime(Arc::new(ScriptedProbe::new(vec![])), "/tmp/ws-no-spool");
         assert_eq!(runtime.drain_spool(), 0);

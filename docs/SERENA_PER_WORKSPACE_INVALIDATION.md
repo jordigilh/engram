@@ -321,9 +321,9 @@ Landed:
   configured, and enabling it requires `readiness_symbol` or `readiness_file`;
   readiness has its own `readiness_timeout_s` (default 120 s) and is re-checked
   by a final CAS before ready.
-  The Rust activation deadline is floored to the supervisor spawn budget
-  (`ready_timeout_s + terminate grace`) so a cold start cannot be cancelled
-  and retried forever. Differential tests run the Python state machine and the Rust state machine
+  The Rust activation deadline is floored to the supervisor spawn budget plus
+  a settle margin (`ready_timeout_s + terminate grace + 5 s`) so a cold start
+  cannot be cancelled and retried forever. Differential tests run the Python state machine and the Rust state machine
   over the same admission/settle/abort matrix.
 - `src/engram/pipeline/serena_workspaces.py`: per-workspace epoch state, FIFO
   admission gate, worktree probe (deadline + process-group cleanup), typed

@@ -266,6 +266,22 @@ fn parse_backend(project: &str, backend: &str, settings: &Value) -> Result<Backe
     let supervisor = if backend == "serena" && kind == BackendKind::Http {
         parse_supervisor(project, backend, settings)?
     } else {
+        for key in [
+            "invalidation_spool_dir",
+            "barrier_dir",
+            "readiness_symbol",
+            "readiness_file",
+            "settle_s",
+            "activation_deadline_s",
+            "queue_timeout_s",
+            "barrier_timeout_s",
+        ] {
+            if settings.contains_key(key) {
+                return Err(format!(
+                    "Backend {project:?}/{backend:?} {key} is only valid for a Serena supervisor workspace backend"
+                ));
+            }
+        }
         if settings.contains_key("allowed_roots") {
             return Err(format!(
                 "Backend {project:?}/{backend:?} allowed_roots is only valid for a Serena workspace backend"

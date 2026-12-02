@@ -1145,6 +1145,8 @@ struct SessionCleanup {
     client: reqwest::Client,
     url: Url,
     id: String,
+    /// Keeps the endpoint pinned until the deferred DELETE finishes.
+    lease: Option<SerenaLease>,
 }
 
 impl Drop for SessionCleanup {
@@ -1152,6 +1154,7 @@ impl Drop for SessionCleanup {
         let client = self.client.clone();
         let url = self.url.clone();
         let id = self.id.clone();
+        let lease = self.lease.take();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 let _ = client
@@ -1160,6 +1163,9 @@ impl Drop for SessionCleanup {
                     .timeout(Duration::from_secs(2))
                     .send()
                     .await;
+                // The lease drops only after the DELETE completes so the
+                // supervisor cannot recycle the endpoint mid-cleanup.
+                drop(lease);
             });
         }
     }
@@ -1326,7 +1332,11 @@ impl SerenaWorkspaceAdapter {
         Ok((status, headers, body))
     }
 
-    async fn open(&self, url: &Url) -> Result<UpstreamSession, UpstreamFailure> {
+    async fn open(
+        &self,
+        url: &Url,
+        mut lease: Option<SerenaLease>,
+    ) -> Result<(UpstreamSession, Option<SerenaLease>), UpstreamFailure> {
         let response = self
             .post(
                 url,
@@ -1355,6 +1365,7 @@ impl SerenaWorkspaceAdapter {
             client: self.client.clone(),
             url: url.clone(),
             id: id.clone(),
+            lease: lease.take(),
         });
         let mut session = UpstreamSession {
             id: session_id,
@@ -1373,7 +1384,7 @@ impl SerenaWorkspaceAdapter {
                 status.as_u16()
             )));
         }
-        Ok(session)
+        Ok((session, lease))
     }
 
     async fn serena_session_id(&self, url: &Url, session: &UpstreamSession) -> Option<String> {
@@ -1435,8 +1446,9 @@ impl SerenaWorkspaceAdapter {
         name: &str,
         arguments: Value,
         activate: bool,
+        lease: SerenaLease,
     ) -> Result<UpstreamResponse, UpstreamFailure> {
-        let session = self.open(url).await?;
+        let (session, _fallback_lease) = self.open(url, Some(lease)).await?;
         let outcome = async {
             if activate {
                 let serena_session_id = self.serena_session_id(url, &session).await;
@@ -1513,7 +1525,7 @@ impl SerenaWorkspaceAdapter {
             // Re-lease for every attempt: a retry must resolve the current
             // endpoint for this workspace, never reuse a URL whose process
             // exited and whose port may now belong to another workspace.
-            let (url, _lease) = self.supervisor.lease(workspace).await.map_err(|error| {
+            let (url, lease) = self.supervisor.lease(workspace).await.map_err(|error| {
                 BackendError::transient(format!(
                     "could not start Serena for {workspace}: {}",
                     error.message()
@@ -1523,10 +1535,10 @@ impl SerenaWorkspaceAdapter {
             let outcome = if self.activation_required && !project_agnostic {
                 let lock = self.activation_lock(workspace);
                 let _guard = lock.lock().await;
-                self.call_once(&url, workspace, name, arguments.clone(), true)
+                self.call_once(&url, workspace, name, arguments.clone(), true, lease)
                     .await
             } else {
-                self.call_once(&url, workspace, name, arguments.clone(), false)
+                self.call_once(&url, workspace, name, arguments.clone(), false, lease)
                     .await
             };
 
@@ -1571,8 +1583,8 @@ impl SerenaWorkspaceAdapter {
         }
     }
 
-    async fn fetch_tools(&self, url: &Url) -> Result<Vec<Value>, BackendError> {
-        let session = self.open(url).await.map_err(|failure| {
+    async fn fetch_tools(&self, url: &Url, lease: SerenaLease) -> Result<Vec<Value>, BackendError> {
+        let (session, _fallback_lease) = self.open(url, Some(lease)).await.map_err(|failure| {
             BackendError::transient(format!(
                 "Serena tools/list session failed: {}",
                 failure.message
@@ -1663,7 +1675,7 @@ impl BackendAdapter for SerenaWorkspaceAdapter {
         if let Some(tools) = self.tools.lock().await.clone() {
             return Ok(tools);
         }
-        let (url, _lease) = self
+        let (url, lease) = self
             .supervisor
             .lease(&self.catalog_workspace)
             .await
@@ -1673,7 +1685,7 @@ impl BackendAdapter for SerenaWorkspaceAdapter {
                     error.message()
                 ))
             })?;
-        let tools = self.fetch_tools(&url).await?;
+        let tools = self.fetch_tools(&url, lease).await?;
         *self.tools.lock().await = Some(tools.clone());
         Ok(tools)
     }
@@ -2413,6 +2425,9 @@ mod tests {
         responses: Arc<StdMutex<std::collections::VecDeque<ScriptedResponse>>>,
         posts: Arc<AtomicUsize>,
         deletes: Arc<AtomicUsize>,
+        delete_started: Arc<AtomicUsize>,
+        tool_delay_ms: u64,
+        delete_delay_ms: u64,
     }
 
     async fn scripted_post(
@@ -2422,6 +2437,17 @@ mod tests {
         use axum::response::IntoResponse;
         state.posts.fetch_add(1, Ordering::SeqCst);
         let request_id = message.get("id").cloned();
+        let tool_name = message
+            .get("params")
+            .and_then(|params| params.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if state.tool_delay_ms > 0
+            && message.get("method").and_then(Value::as_str) == Some("tools/call")
+            && !matches!(tool_name, "initial_instructions" | "activate_project")
+        {
+            tokio::time::sleep(Duration::from_millis(state.tool_delay_ms)).await;
+        }
         let scripted = state
             .responses
             .lock()
@@ -2470,6 +2496,10 @@ mod tests {
     async fn scripted_delete(
         axum::extract::State(state): axum::extract::State<ScriptState>,
     ) -> axum::http::StatusCode {
+        state.delete_started.fetch_add(1, Ordering::SeqCst);
+        if state.delete_delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(state.delete_delay_ms)).await;
+        }
         state.deletes.fetch_add(1, Ordering::SeqCst);
         axum::http::StatusCode::OK
     }
@@ -2486,6 +2516,9 @@ mod tests {
                     responses: Arc::new(StdMutex::new(responses.into())),
                     posts: Arc::new(AtomicUsize::new(0)),
                     deletes: Arc::new(AtomicUsize::new(0)),
+                    delete_started: Arc::new(AtomicUsize::new(0)),
+                    tool_delay_ms: 0,
+                    delete_delay_ms: 0,
                 },
                 next_pid: AtomicU32::new(900),
             })
@@ -2549,13 +2582,23 @@ mod tests {
     async fn scripted_adapter(
         responses: Vec<ScriptedResponse>,
     ) -> (Arc<SerenaWorkspaceAdapter>, Arc<ScriptedLauncher>) {
+        scripted_adapter_with_delays(responses, 0, 0).await
+    }
+
+    async fn scripted_adapter_with_delays(
+        responses: Vec<ScriptedResponse>,
+        tool_delay_ms: u64,
+        delete_delay_ms: u64,
+    ) -> (Arc<SerenaWorkspaceAdapter>, Arc<ScriptedLauncher>) {
         let root = temp_dir("scripted");
         let port_base = next_script_port();
         let mut settings = spec(&["serena", "--port", "{port}"]);
         settings.allowed_roots = vec![root.to_string_lossy().into_owned()];
         settings.port_base = port_base;
         settings.port_span = 1;
-        let launcher = ScriptedLauncher::new(responses);
+        let mut launcher = ScriptedLauncher::new(responses);
+        Arc::get_mut(&mut launcher).unwrap().state.tool_delay_ms = tool_delay_ms;
+        Arc::get_mut(&mut launcher).unwrap().state.delete_delay_ms = delete_delay_ms;
         let supervisor = Arc::new(
             SerenaSupervisor::new(
                 &settings,
@@ -3246,5 +3289,71 @@ mod tests {
         let tools = adapter.list_tools().await.unwrap();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["name"], "find_symbol");
+    }
+    #[tokio::test]
+    async fn cancellation_keeps_the_lease_until_the_deferred_delete_finishes() {
+        let (adapter, launcher) = scripted_adapter_with_delays(
+            vec![
+                ok(1, json!({})),
+                raw(202, ""),
+                ok(
+                    2,
+                    json!({"content": [{"type": "text", "text": "Your Serena session id is 'x'"}]}),
+                ),
+                ok(
+                    3,
+                    json!({"content": [{"type": "text", "text": "activated"}]}),
+                ),
+                ok(
+                    4,
+                    json!({"content": [{"type": "text", "text": "slow"}], "isError": false}),
+                ),
+            ],
+            1_000,
+            300,
+        )
+        .await;
+        let call = {
+            let adapter = Arc::clone(&adapter);
+            tokio::spawn(async move {
+                adapter
+                    .call_tool_with_workspace("find_symbol", json!({}), "/workspace/alpha")
+                    .await
+            })
+        };
+        for _ in 0..100 {
+            if launcher.state.posts.load(Ordering::SeqCst) >= 5 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        call.abort();
+        let _ = call.await;
+
+        for _ in 0..100 {
+            if launcher.state.delete_started.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(launcher.state.delete_started.load(Ordering::SeqCst), 1);
+        // DELETE is still in flight, so the cleanup-owned lease must keep the
+        // endpoint pinned and recycle must refuse.
+        assert!(!adapter.supervisor().recycle("/workspace/alpha").await);
+
+        for _ in 0..100 {
+            if launcher.state.deletes.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(launcher.state.deletes.load(Ordering::SeqCst), 1);
+        for _ in 0..100 {
+            if adapter.supervisor().recycle("/workspace/alpha").await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("endpoint stayed pinned after the deferred DELETE completed");
     }
 }

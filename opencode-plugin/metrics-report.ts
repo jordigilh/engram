@@ -12,11 +12,6 @@ const path =
   rawPath ||
   `${homedir()}/.engram/logs/opencode-nudges.jsonl`
 
-if (!existsSync(path)) {
-  console.log(`No metrics yet at ${path} (0 nudges logged).`)
-  process.exit(0)
-}
-
 const archive = /\.\d{8}T\d{6}Z(?:-\d+)?$/
 const sources = (existsSync(dirname(path)) ? readdirSync(dirname(path)) : [])
   .filter((name) => name.startsWith(`${basename(path)}.`) && archive.test(name))
@@ -30,6 +25,10 @@ const sources = (existsSync(dirname(path)) ? readdirSync(dirname(path)) : [])
     }
   })
 if (existsSync(path)) sources.push(path)
+if (sources.length === 0) {
+  console.log(`No metrics yet at ${path} (0 nudges logged).`)
+  process.exit(0)
+}
 
 const events: MetricEvent[] = []
 for (const source of sources) {

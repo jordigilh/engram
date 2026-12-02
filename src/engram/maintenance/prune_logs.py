@@ -120,12 +120,17 @@ def _truncate_to_tail(path: pathlib.Path, keep_bytes: int) -> None:
     size = path.stat().st_size
     if size <= keep_bytes:
         return
+    start = size - keep_bytes
+    at_boundary = start == 0
     with path.open("rb") as stream:
-        stream.seek(size - keep_bytes)
+        if not at_boundary:
+            stream.seek(start - 1)
+            at_boundary = stream.read(1) == b"\n"
+        stream.seek(start)
         tail = stream.read()
-    newline = tail.find(b"\n")
-    if newline >= 0:
-        tail = tail[newline + 1:]
+    if not at_boundary:
+        newline = tail.find(b"\n")
+        tail = tail[newline + 1:] if newline >= 0 else b""
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{path.name}.prune-", suffix=".tmp", dir=path.parent
     )
@@ -248,8 +253,15 @@ def build_plan(
     )
 
 
-def apply_plan(actions: list[PruneAction], *, policy: RetentionPolicy = RetentionPolicy()) -> None:
-    """Execute a previously rendered plan."""
+def apply_plan(actions: list[PruneAction], *, policy: RetentionPolicy = RetentionPolicy()) -> int:
+    """Execute a previously rendered plan; return completed action count.
+
+    Missing files are treated as already-completed (a concurrent cleanup won
+    them). Any other OSError is reported and makes the CLI exit nonzero
+    instead of claiming every planned action succeeded.
+    """
+    completed = 0
+    failures: list[str] = []
     for action in actions:
         path = pathlib.Path(action.path)
         if not _is_regular_file(path):
@@ -261,10 +273,14 @@ def apply_plan(actions: list[PruneAction], *, policy: RetentionPolicy = Retentio
                 _truncate_to_tail(path, policy.max_family_bytes)
             else:  # pragma: no cover - guarded by build_plan
                 raise ValueError(f"unknown prune action {action.action!r}")
-        except OSError:
-            # A concurrent writer/cleanup already removed or changed the file;
-            # continue with the rest of the reviewed plan.
+            completed += 1
+        except FileNotFoundError:
             continue
+        except OSError as exc:
+            failures.append(f"{action.action} {action.path}: {exc}")
+    if failures:
+        raise OSError("; ".join(failures))
+    return completed
 
 
 def _reclaimed_bytes(action: PruneAction, policy: RetentionPolicy) -> int:
@@ -369,8 +385,12 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(_format_human(actions, policy, applied=args.apply))
     if args.apply:
-        apply_plan(actions, policy=policy)
-        print(f"Applied {len(actions)} action(s).", file=sys.stderr)
+        try:
+            completed = apply_plan(actions, policy=policy)
+        except OSError as exc:
+            print(f"Cleanup failed: {exc}", file=sys.stderr)
+            return 1
+        print(f"Applied {completed} action(s).", file=sys.stderr)
     return 0
 
 

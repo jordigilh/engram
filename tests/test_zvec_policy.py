@@ -59,6 +59,8 @@ def test_query_secrets_cover_underscore_keys_basic_auth_and_uri_userinfo():
         "postgres://user:pass@host/db": "user:pass",
         '{"password": "hunter2secret"}': "hunter2secret",
         '{"password": "correct horse"}': "correct horse",
+        '{"password": "ab\'cd-ef"}': "ab'cd-ef",
+        '{"password": "ab\\"cd-ef"}': 'ab\\"cd-ef',
         'password="hunter2xyz"': "hunter2xyz",
         "token=abc12": "abc12",
         'Bearer "abcdefgh1234"': "abcdefgh1234",

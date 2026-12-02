@@ -192,9 +192,9 @@ describe("bounded JSONL rotation", () => {
     const path = join(directory, "calls.jsonl")
     const now = new Date("2026-01-01T00:00:00Z")
 
-    for (let index = 0; index < 20; index++) {
+    for (let index = 0; index < 600; index++) {
       await appendRotatedJsonl(path, JSON.stringify({ n: index, pad: "xxxxx" }), {
-        maxFamilyBytes: 60,
+        maxFamilyBytes: 10_000,
         retentionDays: 3650,
         now,
       })
@@ -202,6 +202,9 @@ describe("bounded JSONL rotation", () => {
 
     const names = await readdir(directory)
     expect(names.some((name) => name.startsWith("calls.jsonl.20260101T000000Z-"))).toBe(true)
+    const retained = (await records(path)) as Array<{ n: number }>
+    expect(retained.at(-1)?.n).toBe(599)
+    expect(retained.every((entry, index) => index === 0 || entry.n === retained[index - 1].n + 1)).toBe(true)
   })
 
   test("a single oversized record is written whole and may prune on the next append", async () => {

@@ -119,6 +119,27 @@ def test_archives_older_than_retention_are_removed(tmp_path):
     assert fresh.exists()
 
 
+def test_archive_spanning_the_cutoff_keeps_unexpired_records(tmp_path):
+    path = tmp_path / "calls.jsonl"
+    now = datetime(2026, 3, 1, tzinfo=timezone.utc)
+    archive = path.with_name("calls.jsonl.20260201T000000Z")
+    archive.write_text(
+        json.dumps({"ts": (now - timedelta(days=45)).isoformat(), "n": 0}) + "\n"
+        + json.dumps({"ts": (now - timedelta(days=2)).isoformat(), "n": 1}) + "\n"
+    )
+
+    log_rotation.append_jsonl(
+        path,
+        {"ts": now.isoformat(), "n": 2},
+        policy=log_rotation.RetentionPolicy(retention_days=30),
+        now=now,
+    )
+
+    archived = _read_records(archive)
+    assert [record["n"] for record in archived] == [1]
+    assert [record["n"] for record in _read_records(path)] == [2]
+
+
 def test_idle_active_file_is_dropped_when_older_than_retention(tmp_path):
     """AU-11: an idle family cannot retain records past the age bound."""
     path = tmp_path / "calls.jsonl"
@@ -323,6 +344,15 @@ def test_size_cap_deletes_oldest_archives_first(tmp_path):
     assert oldest.name not in remaining
     assert middle.name in remaining
     assert newest.name in remaining
+
+
+def test_archive_generation_is_monotonic_even_when_a_slot_is_free(tmp_path):
+    path = tmp_path / "calls.jsonl"
+    stamp = "20260101T000000Z"
+    (tmp_path / f"calls.jsonl.{stamp}-2").write_text("")
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    assert log_rotation._next_archive_path(path, now).name == f"calls.jsonl.{stamp}-3"
 
 
 def test_archive_name_collision_is_disambiguated(tmp_path):

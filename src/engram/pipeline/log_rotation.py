@@ -111,14 +111,29 @@ def _archive_timestamp(path: pathlib.Path, now: datetime) -> datetime:
         return now
 
 
+def _archive_generation(archive: pathlib.Path, base: pathlib.Path) -> tuple[str, int] | None:
+    prefix = f"{base.name}."
+    if not archive.name.startswith(prefix):
+        return None
+    match = _ARCHIVE_SUFFIX.match(archive.name[len(prefix):])
+    if match is None:
+        return None
+    return match.group(1), int(match.group(2) or 0)
+
+
 def _next_archive_path(path: pathlib.Path, now: datetime) -> pathlib.Path:
     stamp = now.strftime(ARCHIVE_TIMESTAMP_FORMAT)
-    candidate = path.with_name(f"{path.name}.{stamp}")
-    counter = 1
-    while candidate.exists():
-        candidate = path.with_name(f"{path.name}.{stamp}-{counter}")
-        counter += 1
-    return candidate
+    generations = [
+        generation
+        for archive in _archive_files(path)
+        if (parsed := _archive_generation(archive, path)) is not None
+        and parsed[0] == stamp
+        for generation in (parsed[1],)
+    ]
+    next_generation = max(generations, default=-1) + 1
+    if next_generation == 0:
+        return path.with_name(f"{path.name}.{stamp}")
+    return path.with_name(f"{path.name}.{stamp}-{next_generation}")
 
 
 @contextlib.contextmanager
@@ -140,9 +155,12 @@ def _family_lock(path: pathlib.Path):
 
 
 def _ensure_private_directory(directory: pathlib.Path) -> None:
+    existed = directory.exists()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with contextlib.suppress(OSError):
-        directory.chmod(0o700)
+    if not existed:
+        # Never change permissions on a directory the logger did not create.
+        with contextlib.suppress(OSError):
+            directory.chmod(0o700)
 
 
 def _secure_file(path: pathlib.Path) -> None:
@@ -238,6 +256,10 @@ def _drop_expired_records(path: pathlib.Path, cutoff: datetime) -> None:
                         continue
                     output.write(raw if raw.endswith(b"\n") else raw + b"\n")
                     keep = True
+    except BaseException:
+        with contextlib.suppress(OSError):
+            temporary.unlink()
+        raise
     finally:
         if descriptor >= 0:
             os.close(descriptor)
@@ -306,7 +328,12 @@ def _prune_expired(path: pathlib.Path, policy: RetentionPolicy, now: datetime) -
         except OSError:
             pass
     for archive in _archive_files(path):
-        if _archive_timestamp(archive, now) < cutoff:
+        oldest = _first_record_time(archive)
+        if oldest is not None:
+            if oldest < cutoff:
+                # An archive can span the cutoff; keep its unexpired records.
+                _drop_expired_records(archive, cutoff)
+        elif _archive_timestamp(archive, now) < cutoff:
             with contextlib.suppress(OSError):
                 archive.unlink()
 
@@ -354,7 +381,13 @@ def _make_room(path: pathlib.Path, policy: RetentionPolicy, now: datetime, incom
             continue
         if _family_size(path) + incoming <= policy.max_family_bytes:
             return
-        archives = sorted(_archive_files(path), key=lambda item: (_archive_timestamp(item, now), item.name))
+        archives = sorted(
+            _archive_files(path),
+            key=lambda item: (
+                _archive_generation(item, path) or ("", 0),
+                item.name,
+            ),
+        )
         if not archives:
             return
         removed = False

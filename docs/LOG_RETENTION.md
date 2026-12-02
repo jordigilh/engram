@@ -101,7 +101,7 @@ python3 -m engram.maintenance.prune_logs --dry-run --include-service-logs
 python3 -m engram.maintenance.prune_logs --include-service-logs --json > /tmp/engram-log-cut.json
 
 # Execute the reviewed list (stop writers for any truncate action first)
-python3 -m engram.maintenance.prune_logs --apply
+python3 -m engram.maintenance.prune_logs --apply --include-service-logs
 ```
 
 Only the four allowlisted families above are considered by default.
@@ -114,6 +114,14 @@ oldest-first; a single oversized active file is rewritten to its newest
 whole-line tail and the plan marks it `requires_writer_restart`. Symlinks
 are ignored. `--include`/`--exclude` widen or narrow the scope explicitly.
 Nothing is deleted or truncated before `--apply`.
+
+**Upgrade authorization.** Deploying a build that contains this change
+authorizes the writers to enforce the 300 MiB / 30 day bound on pre-existing
+records in their own families, because the alternative is leaving the
+unbounded backlog in place. The reviewed dry-run cut above is the rollback
+artifact for that decision. If pre-upgrade content must be preserved for
+forensics, copy or archive it before deploying; running the cleanup CLI first
+is optional for the writer path but required for service `*.log` files.
 
 ## Query cookbook
 

@@ -31,6 +31,7 @@ interface FamilyFile {
   path: string
   size: number
   timestamp: number
+  generation: number
 }
 
 const ARCHIVE_SUFFIX = /^(\d{8}T\d{6}Z)(?:-(\d+))?$/
@@ -85,7 +86,12 @@ async function familyFiles(file: string): Promise<FamilyFile[]> {
       const suffix = name.slice(base.length + 1)
       const match = ARCHIVE_SUFFIX.exec(suffix)
       if (!match) continue
-      files.push({ path, size: info.size, timestamp: parseStamp(match[1]) ?? info.mtimeMs })
+      files.push({
+        path,
+        size: info.size,
+        timestamp: parseStamp(match[1]) ?? info.mtimeMs,
+        generation: Number(match[2] ?? 0),
+      })
     } catch {
       continue
     }
@@ -95,13 +101,11 @@ async function familyFiles(file: string): Promise<FamilyFile[]> {
 
 async function nextArchivePath(file: string, now: Date): Promise<string> {
   const stamp = utcParts(now)
-  let candidate = `${file}.${stamp}`
-  let counter = 1
-  while (await exists(candidate)) {
-    candidate = `${file}.${stamp}-${counter}`
-    counter += 1
-  }
-  return candidate
+  const generations = (await familyFiles(file))
+    .filter((archive) => utcParts(new Date(archive.timestamp)) === stamp)
+    .map((archive) => archive.generation)
+  const generation = Math.max(-1, ...generations) + 1
+  return generation === 0 ? `${file}.${stamp}` : `${file}.${stamp}-${generation}`
 }
 
 async function secureFile(path: string): Promise<void> {
@@ -160,8 +164,15 @@ async function acquireFileLock(file: string): Promise<() => Promise<void>> {
   for (let attempt = 0; attempt < 500; attempt++) {
     try {
       const handle = await open(lockPath, "wx", 0o600)
-      await handle.writeFile(String(process.pid), "utf-8")
-      const owned = await handle.stat()
+      let owned: { ino: number; dev: number }
+      try {
+        await handle.writeFile(String(process.pid), "utf-8")
+        owned = await handle.stat()
+      } catch (error) {
+        await handle.close().catch(() => {})
+        await unlink(lockPath).catch(() => {})
+        throw error
+      }
       return async () => {
         await handle.close().catch(() => {})
         try {
@@ -240,8 +251,15 @@ async function dropExpiredRecords(file: string, cutoff: number): Promise<void> {
     }
     return
   }
-  await writeFile(temporary, `${kept.join("\n")}\n`, { encoding: "utf-8", mode: 0o600 })
-  await rename(temporary, file)
+  try {
+    // A crashed compaction may have left a stale temp file behind.
+    await unlink(temporary).catch(() => {})
+    await writeFile(temporary, `${kept.join("\n")}\n`, { encoding: "utf-8", mode: 0o600 })
+    await rename(temporary, file)
+  } catch (error) {
+    await unlink(temporary).catch(() => {})
+    throw error
+  }
   await secureFile(file)
 }
 
@@ -310,7 +328,10 @@ async function pruneExpired(file: string, retentionDays: number, now: Date): Pro
     /* no active file */
   }
   for (const archive of await familyFiles(file)) {
-    if (archive.timestamp < cutoff) {
+    const oldest = await firstRecordTime(archive.path)
+    if (oldest !== null) {
+      if (oldest < cutoff) await dropExpiredRecords(archive.path, cutoff)
+    } else if (archive.timestamp < cutoff) {
       try {
         await unlink(archive.path)
       } catch {
@@ -338,7 +359,12 @@ async function makeRoom(file: string, maxBytes: number, now: Date, incoming: num
     }
     if ((await familySize(file, archives)) + incoming <= maxBytes) return
     if (archives.length === 0) return
-    archives.sort((left, right) => left.timestamp - right.timestamp || left.path.localeCompare(right.path))
+    archives.sort(
+      (left, right) =>
+        left.timestamp - right.timestamp ||
+        left.generation - right.generation ||
+        left.path.localeCompare(right.path),
+    )
     let removed = false
     for (const archive of archives) {
       try {
@@ -378,11 +404,14 @@ async function appendUnderPolicy(file: string, line: string, policy: LogRotation
   if (maxBytes < 1) throw new Error("maxFamilyBytes must be positive")
   if (retentionDays < 1) throw new Error("retentionDays must be positive")
   const directory = dirname(file)
+  const directoryExisted = await exists(directory)
   await mkdir(directory, { recursive: true, mode: 0o700 })
-  try {
-    await chmod(directory, 0o700)
-  } catch {
-    /* best effort, matching the Python writer */
+  if (!directoryExisted) {
+    try {
+      await chmod(directory, 0o700)
+    } catch {
+      /* best effort, matching the Python writer */
+    }
   }
   const payload = line.endsWith("\n") ? line : `${line}\n`
   const incoming = Buffer.byteLength(payload, "utf-8")

@@ -204,7 +204,7 @@ def test_naive_clock_and_unparseable_archive_name_still_plan(tmp_path):
     assert [action.action for action in actions] == ["truncate"]
 
 
-def test_truncate_tail_without_newline_keeps_a_bounded_tail(tmp_path):
+def test_truncate_tail_without_a_record_boundary_drops_the_fragment(tmp_path):
     path = tmp_path / "effectiveness-report.jsonl"
     path.write_text("x" * 400)
     policy = RetentionPolicy(max_family_bytes=100, retention_days=3650)
@@ -212,7 +212,20 @@ def test_truncate_tail_without_newline_keeps_a_bounded_tail(tmp_path):
     actions = prune_logs.build_plan(tmp_path, policy=policy, now=datetime(2026, 1, 1, tzinfo=timezone.utc))
     prune_logs.apply_plan(actions, policy=policy)
 
-    assert path.stat().st_size == 100
+    assert path.stat().st_size == 0
+
+
+def test_truncate_keeps_a_complete_record_when_the_start_is_a_boundary(tmp_path):
+    path = tmp_path / "effectiveness-report.jsonl"
+    line = '{"n":1}\n'
+    path.write_text(line * 100)
+    policy = RetentionPolicy(max_family_bytes=len(line) * 3, retention_days=3650)
+
+    actions = prune_logs.build_plan(tmp_path, policy=policy, now=datetime(2026, 1, 1, tzinfo=timezone.utc))
+    prune_logs.apply_plan(actions, policy=policy)
+
+    assert path.stat().st_size == len(line) * 3
+    assert path.read_text().startswith("{")
 
 
 def test_cli_human_and_apply_paths(tmp_path, capsys):
@@ -281,6 +294,20 @@ def test_actions_are_ordered_oldest_first_within_a_family(tmp_path):
     actions = prune_logs.build_plan(tmp_path, policy=policy, now=datetime(2026, 1, 4, tzinfo=timezone.utc))
 
     assert [pathlib.Path(action.path).name for action in actions] == [older.name, middle.name]
+
+
+def test_cli_apply_returns_nonzero_when_an_action_fails(tmp_path, capsys, monkeypatch):
+    path = tmp_path / "gateway-calls.jsonl"
+    path.write_text("{}\n")
+    _set_mtime(path, datetime.now(timezone.utc) - timedelta(days=31))
+
+    def fail_unlink(self, *args, **kwargs):
+        raise PermissionError("read-only log")
+
+    monkeypatch.setattr(pathlib.Path, "unlink", fail_unlink)
+
+    assert prune_logs.main(["--log-dir", str(tmp_path), "--apply"]) == 1
+    assert "Cleanup failed" in capsys.readouterr().err
 
 
 def test_cli_empty_human_message(tmp_path, capsys):

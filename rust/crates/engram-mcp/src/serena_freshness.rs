@@ -645,7 +645,12 @@ impl WorkspaceRuntime {
         &self,
         transaction_id: Option<&str>,
         force: bool,
-    ) -> Result<Vec<String>, RecoveryError> {
+    ) -> Result<(Vec<String>, u64), RecoveryError> {
+        // Intentional parity with `serena_workspaces.py`: the probe runs
+        // outside the state lock. A begin completing in the gap is cleared and
+        // tombstoned by this recovery; operators use targeted recovery when
+        // that is not acceptable. Fixing only Rust would diverge from the
+        // differential oracle.
         let probe = self.probe_now().await;
         if !force && (probe.lock_held || probe.error.is_some()) {
             // Python refuses before touching state. A refused operator call on
@@ -665,6 +670,10 @@ impl WorkspaceRuntime {
             None => state.git_active.iter().cloned().collect(),
         };
         cleared.sort();
+        // Bounded exactly like Python's `deque(maxlen=DEDUP_WINDOW)`. A batch
+        // larger than the replay window evicts its oldest tombstones; operators
+        // should recover targeted transaction ids instead of clearing a very
+        // large batch. Changing only Rust would break the differential oracle.
         for item in &cleared {
             state.git_active.remove(item);
             remember(&mut state.terminal_transactions, item.clone());
@@ -688,7 +697,7 @@ impl WorkspaceRuntime {
                 self.workspace
             )));
         }
-        Ok(cleared)
+        Ok((cleared, state.epoch))
     }
 
     /// A lost/recycled upstream process clears readiness and fences the old
@@ -1327,7 +1336,7 @@ mod tests {
                 .unwrap();
         }
         let epoch = runtime.epoch();
-        let cleared = runtime.recover(None, false).await.unwrap();
+        let (cleared, _) = runtime.recover(None, false).await.unwrap();
         assert_eq!(cleared, vec!["t1".to_string(), "t2".to_string()]);
         assert_eq!(runtime.epoch(), epoch + 1);
         assert_eq!(runtime.phase(), WorkspacePhase::Flushing);
@@ -1364,7 +1373,7 @@ mod tests {
                 "phase": "begin"
             }))
             .unwrap();
-        let cleared = runtime.recover(Some("t1"), false).await.unwrap();
+        let (cleared, _) = runtime.recover(Some("t1"), false).await.unwrap();
         assert_eq!(cleared, vec!["t1".to_string()]);
         assert_eq!(runtime.active_transactions(), vec!["t2".to_string()]);
     }
@@ -1385,7 +1394,7 @@ mod tests {
         assert_eq!(runtime.phase(), WorkspacePhase::Flushing);
 
         // An explicit operator override is the documented recovery path.
-        let cleared = runtime.recover(None, true).await.unwrap();
+        let (cleared, _) = runtime.recover(None, true).await.unwrap();
         assert!(cleared.is_empty());
     }
 

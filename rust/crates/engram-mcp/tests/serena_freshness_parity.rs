@@ -257,7 +257,7 @@ async fn scenarios() -> HashMap<String, Value> {
             }))
             .unwrap();
     }
-    let cleared = recoverable.recover(None, false).await.unwrap();
+    let (cleared, recovery_epoch) = recoverable.recover(None, false).await.unwrap();
     let replay = recoverable
         .apply_event(&json!({
             "version": 1,
@@ -271,7 +271,7 @@ async fn scenarios() -> HashMap<String, Value> {
         "recover_stranded".into(),
         json!({
             "cleared": cleared,
-            "epoch": recoverable.epoch(),
+            "epoch": recovery_epoch,
             "state": recoverable.phase().as_str(),
             "replay_applied": replay.applied,
             "reason": replay.reason,

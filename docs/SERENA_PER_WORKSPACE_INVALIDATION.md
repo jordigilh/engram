@@ -340,7 +340,10 @@ Landed:
   authorized action (workspace, project, cleared transactions, force, reason,
   outcome, epoch). Token-denied requests are rejected before an audit row is
   written; an authorized action that resolves to a workspace without freshness
-  is audited with outcome `error`.
+  is audited with outcome `error`. Recovery intentionally keeps the Python
+  ordering (worktree probe outside the state lock) and the bounded 128-entry
+  tombstone window; operators should recover targeted transaction ids when a
+  batch is large or a `begin` may complete during the probe.
   Operator recovery clears a stranded `begin` and tombstones it. Call metrics
   add `workspace`, `upstream_generation`, `latency_ms`, and `outcome` to the
   existing Python fields. Startup prewarms configured workspaces after the

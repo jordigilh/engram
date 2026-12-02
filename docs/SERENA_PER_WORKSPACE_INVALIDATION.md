@@ -327,6 +327,25 @@ Landed:
   a settle margin (`ready_timeout_s + terminate grace + 5 s`) so a cold start
   cannot be cancelled and retried forever. Differential tests run the Python state machine and the Rust state machine
   over the same admission/settle/abort matrix.
+- **Rust liveness/observability slice (#288)**: the supervisor keeps the
+  bounded MCP `initialize` liveness probe and cache, recycles a hung
+  workspace upstream, and can run a deployment `recovery_command` argv
+  (`{workspace}`/`{port}`/`{pid}`) after retiring it and before a replacement
+  is used; the hook is kill/cleanup only, because the supervisor always starts
+  the replacement itself. A periodic watchdog retires an idle hung or exited
+  child, and shutdown awaits in-flight recovery before releasing its port.
+  Token-gated `/admin/invalidate`
+  and `/admin/recover` mirror the Python parameters, enforce exact-root or
+  registered-worktree authorization, and write one JSON audit row per
+  authorized action (workspace, project, cleared transactions, force, reason,
+  outcome, epoch). Token-denied requests are rejected before an audit row is
+  written; an authorized action that resolves to a workspace without freshness
+  is audited with outcome `error`.
+  Operator recovery clears a stranded `begin` and tombstones it. Call metrics
+  add `workspace`, `upstream_generation`, `latency_ms`, and `outcome` to the
+  existing Python fields. Startup prewarms configured workspaces after the
+  catalog; graceful shutdown flushes durable spool events and stops every
+  child process group, releasing its port.
 - `src/engram/pipeline/serena_workspaces.py`: per-workspace epoch state, FIFO
   admission gate, worktree probe (deadline + process-group cleanup), typed
   busy exceptions, read-only allowlist, spool drain, shared/exclusive write

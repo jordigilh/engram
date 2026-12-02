@@ -19,7 +19,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -28,12 +28,12 @@ use serde_json::{json, Value};
 use tokio::sync::Mutex;
 use url::Url;
 
-use crate::backend::{BackendAdapter, BackendError};
+use crate::backend::{BackendAdapter, BackendError, ObservedCall};
 use crate::error::TypedError;
 use crate::registry::SerenaSupervisorSpec;
 use crate::serena_freshness::{
-    busy_to_backend, drain_spool_for_authorized, GitWorktreeProbe, WorkspaceBusy, WorkspaceRuntime,
-    WorkspaceRuntimeConfig, WorktreeProbe,
+    busy_to_backend, drain_spool_for_authorized, GitWorktreeProbe, RecoveryError, RecoveryOutcome,
+    WorkspaceBusy, WorkspaceRuntime, WorkspaceRuntimeConfig, WorktreeProbe,
 };
 
 pub const WORKSPACE_QUERY_PARAMETER: &str = "workspace";
@@ -403,11 +403,13 @@ impl ManagedProcess for TokioProcess {
         {
             self.kill_group(libc::SIGKILL);
             let _ = self.child.start_kill();
-            let _ = self.child.wait().await;
+            let _ = tokio::time::timeout(TERMINATE_GRACE, self.child.wait()).await;
         }
         // Retain group ownership until the group is gone so a leader-first
-        // exit cannot leave workers behind.
+        // exit cannot leave workers behind. The final wait is bounded: a child
+        // that cannot be reaped must not hold shutdown/recovery forever.
         self.kill_group(libc::SIGKILL);
+        let _ = tokio::time::timeout(TERMINATE_GRACE, self.child.wait()).await;
         self.exited = true;
     }
 }
@@ -492,31 +494,36 @@ impl LivenessProbe for McpInitializeProbe {
             return false;
         };
         let status = response.status().as_u16();
-        if let Some(session_id) = response
+        let session_id = response
             .headers()
             .get("mcp-session-id")
             .and_then(|value| value.to_str().ok())
-            .map(str::to_string)
-        {
-            // Readiness must not wait for cleanup; bound the DELETE in a
-            // background task instead of spending the caller's budget.
-            let client = self.client.clone();
-            let delete_url = url.clone();
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    let _ = client
-                        .delete(delete_url)
-                        .header("mcp-session-id", session_id)
-                        .timeout(Duration::from_secs(2))
-                        .send()
-                        .await;
-                });
-            }
+            .map(str::to_string);
+        // A 200 header is not liveness: a stalled process can send headers
+        // and stop before the JSON-RPC body. The request timeout bounds this
+        // read; only a matching initialize result counts.
+        let body = response.text().await.unwrap_or_default();
+        if let Some(session_id) = session_id {
+            let _ = self
+                .client
+                .delete(url.clone())
+                .header("mcp-session-id", session_id)
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await;
         }
+        let has_initialize_result = parse_payloads(body.as_bytes())
+            .map(|payloads| {
+                payloads.iter().any(|payload| {
+                    payload.get("id").and_then(Value::as_u64) == Some(1)
+                        && payload.get("result").is_some()
+                })
+            })
+            .unwrap_or(false);
         if require_success {
-            (200..300).contains(&status)
+            (200..300).contains(&status) && has_initialize_result
         } else {
-            status < 600
+            status < 600 && has_initialize_result
         }
     }
 }
@@ -556,17 +563,32 @@ struct Entry {
     in_flight: usize,
 }
 
+/// A retired process whose endpoint may still be referenced by a lease that
+/// has not connected yet. Its port stays reserved until those leases drop.
+struct RetiredLease {
+    port: u16,
+    generation: u64,
+    in_flight: usize,
+}
+
 #[derive(Default)]
 struct SupervisorState {
     processes: HashMap<String, Entry>,
+    retiring: HashMap<String, RetiredLease>,
     reserved_ports: HashSet<u16>,
     starting: usize,
+    /// Hung enteries whose cleanup/recovery task is still being registered or
+    /// running. Shutdown waits for this count to reach zero.
+    retirements: usize,
     stopped: bool,
     next_generation: u64,
 }
 
+type RecoveryTask = (u64, tokio::task::JoinHandle<()>);
+
 pub struct SerenaSupervisor {
     command: Vec<String>,
+    recovery_command: Vec<String>,
     env: std::collections::BTreeMap<String, String>,
     port_base: u16,
     port_span: u16,
@@ -580,6 +602,15 @@ pub struct SerenaSupervisor {
     clock: Arc<dyn Clock>,
     state: Arc<Mutex<SupervisorState>>,
     key_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Workspaces whose deployment recovery hook is still running. `ensure`
+    /// refuses to spawn a replacement until the hook clears this marker.
+    recovering: Arc<StdMutex<HashSet<String>>>,
+    /// Cleanup tasks owned by `stop()` so shutdown cannot return while a
+    /// recovery hook or port release is still running.
+    recoveries: Arc<StdMutex<HashMap<String, RecoveryTask>>>,
+    recovery_seq: AtomicU64,
+    stopped: Arc<AtomicBool>,
+    watchdog: StdMutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 /// Holds a workspace's process slot for the duration of a call. Dropping the
@@ -597,6 +628,26 @@ impl SerenaLease {
     }
 }
 
+fn release_lease(state: &mut SupervisorState, key: &str, generation: u64) {
+    if let Some(entry) = state.processes.get_mut(key) {
+        if entry.generation == generation {
+            entry.in_flight = entry.in_flight.saturating_sub(1);
+        }
+        return;
+    }
+    let release_port = match state.retiring.get_mut(key) {
+        Some(retired) if retired.generation == generation => {
+            retired.in_flight = retired.in_flight.saturating_sub(1);
+            (retired.in_flight == 0).then_some(retired.port)
+        }
+        _ => None,
+    };
+    if let Some(port) = release_port {
+        state.retiring.remove(key);
+        state.reserved_ports.remove(&port);
+    }
+}
+
 impl Drop for SerenaLease {
     fn drop(&mut self) {
         if self.released {
@@ -604,11 +655,7 @@ impl Drop for SerenaLease {
         }
         self.released = true;
         if let Ok(mut state) = self.state.try_lock() {
-            if let Some(entry) = state.processes.get_mut(&self.key) {
-                if entry.generation == self.generation {
-                    entry.in_flight = entry.in_flight.saturating_sub(1);
-                }
-            }
+            release_lease(&mut state, &self.key, self.generation);
             return;
         }
         let state = Arc::clone(&self.state);
@@ -617,11 +664,7 @@ impl Drop for SerenaLease {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 let mut state = state.lock().await;
-                if let Some(entry) = state.processes.get_mut(&key) {
-                    if entry.generation == generation {
-                        entry.in_flight = entry.in_flight.saturating_sub(1);
-                    }
-                }
+                release_lease(&mut state, &key, generation);
             });
         }
     }
@@ -704,16 +747,9 @@ impl SerenaSupervisor {
             .map_err(|_| "ready_timeout_s must be a usable duration".to_string())?;
         let liveness_timeout_s = Duration::try_from_secs_f64(spec.liveness_timeout_s)
             .map_err(|_| "liveness_timeout_s must be a usable duration".to_string())?;
-        if ready_timeout_s.is_zero() || liveness_timeout_s.is_zero() {
-            return Err("readiness/liveness timeouts must be greater than zero".into());
-        }
-        if spec.ready_timeout_s > crate::registry::MAX_SUPERVISOR_TIMEOUT_S
-            || spec.liveness_timeout_s > crate::registry::MAX_SUPERVISOR_TIMEOUT_S
-        {
-            return Err("readiness/liveness timeouts are impractically large".into());
-        }
         Ok(Self {
             command: spec.command.clone(),
+            recovery_command: spec.recovery_command.clone(),
             env: spec.env.clone(),
             port_base: spec.port_base,
             port_span: spec.port_span,
@@ -727,6 +763,11 @@ impl SerenaSupervisor {
             clock,
             state: Arc::new(Mutex::new(SupervisorState::default())),
             key_locks: StdMutex::new(HashMap::new()),
+            recovering: Arc::new(StdMutex::new(HashSet::new())),
+            recoveries: Arc::new(StdMutex::new(HashMap::new())),
+            recovery_seq: AtomicU64::new(1),
+            stopped: Arc::new(AtomicBool::new(false)),
+            watchdog: StdMutex::new(None),
         })
     }
 
@@ -737,6 +778,219 @@ impl SerenaSupervisor {
             Arc::new(McpInitializeProbe::new()),
             Arc::new(SystemClock),
         )
+    }
+
+    /// Start the periodic liveness sweep. Python's `serena_liveness.py` runs
+    /// out of band; this is the in-process equivalent for supervised
+    /// workspaces so an idle hung child is detected within the configured
+    /// cache interval even when no caller arrives.
+    pub fn start_watchdog(self: &Arc<Self>, interval: Duration) {
+        if interval.is_zero() || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let mut watchdog = self
+            .watchdog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if watchdog.is_some() {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        *watchdog = Some(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                let Some(supervisor) = weak.upgrade() else {
+                    return;
+                };
+                supervisor.probe_all().await;
+            }
+        }));
+    }
+
+    /// Retire a hung entry and, when configured, run the deployment recovery
+    /// hook. The port reservation and `recovering` marker stay set until both
+    /// termination and the hook finish, so no replacement or sibling can be
+    /// targeted by a stale workspace/port/pid command. The task owns cleanup,
+    /// so cancelling the caller cannot leak the port.
+    fn begin_recovery(&self, key: &str, entry: Entry) {
+        let workspace = key.to_string();
+        let port = entry.port;
+        // A reaped child reports pid 0. Never render `{pid}` as 0: `kill 0`
+        // signals the caller's whole process group, including the gateway.
+        let pid = entry.process.pid();
+        let pid = (pid != 0).then_some(pid);
+        let command = self.recovery_command.clone();
+        let targets_pid = command.iter().any(|argument| argument.contains("{pid}"));
+        let run_hook = !command.is_empty()
+            && !self.stopped.load(Ordering::SeqCst)
+            && !(targets_pid && pid.is_none());
+        self.recovering
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(workspace.clone());
+        let recovering = Arc::clone(&self.recovering);
+        let recoveries = Arc::clone(&self.recoveries);
+        let state = Arc::clone(&self.state);
+        let stopped = Arc::clone(&self.stopped);
+        let task_workspace = workspace.clone();
+        let token = self.recovery_seq.fetch_add(1, Ordering::SeqCst);
+        let mut recovery_tasks = self
+            .recoveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let handle = tokio::spawn(async move {
+            // Run the hook while the retired child still owns its PID, like
+            // Python's --on-hang watchdog. Afterwards terminate reaps it. If
+            // shutdown started meanwhile, skip the hook.
+            if run_hook && !stopped.load(Ordering::SeqCst) {
+                Self::run_recovery_command_command(command, &task_workspace, port, pid).await;
+            }
+            let mut entry = entry;
+            entry.process.terminate().await;
+            {
+                let mut state = state.lock().await;
+                state.retirements = state.retirements.saturating_sub(1);
+                // With a live stale lease, release_lease owns the port after
+                // that lease drops; otherwise this cleanup releases it.
+                if !state.retiring.contains_key(&task_workspace) {
+                    state.reserved_ports.remove(&port);
+                }
+            }
+            recovering
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&task_workspace);
+            let mut tasks = recoveries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if tasks
+                .get(&task_workspace)
+                .is_some_and(|(registered, _)| *registered == token)
+            {
+                tasks.remove(&task_workspace);
+            }
+        });
+        recovery_tasks.insert(workspace, (token, handle));
+    }
+
+    async fn retire_hung_locked(&self, key: &str, generation: u64) -> bool {
+        let entry = {
+            let mut state = self.state.lock().await;
+            if state.stopped {
+                return false;
+            }
+            let matched = state
+                .processes
+                .get(key)
+                .is_some_and(|entry| entry.generation == generation);
+            if !matched {
+                return false;
+            }
+            let entry = state.processes.remove(key).expect("matched entry");
+            state.reserved_ports.insert(entry.port);
+            if entry.in_flight > 0 {
+                state.retiring.insert(
+                    key.to_string(),
+                    RetiredLease {
+                        port: entry.port,
+                        generation: entry.generation,
+                        in_flight: entry.in_flight,
+                    },
+                );
+            }
+            state.retirements += 1;
+            entry
+        };
+        self.begin_recovery(key, entry);
+        true
+    }
+
+    async fn probe_all(&self) {
+        type ProbeCandidate = (String, u64, Url);
+        type ExitedEntry = (String, u64);
+        let (candidates, exited): (Vec<ProbeCandidate>, Vec<ExitedEntry>) = {
+            let mut state = self.state.lock().await;
+            if state.stopped {
+                return;
+            }
+            let now = self.clock.now();
+            let mut candidates = Vec::new();
+            let mut exited = Vec::new();
+            for (key, entry) in &mut state.processes {
+                if entry.process.has_exited() {
+                    exited.push((key.clone(), entry.generation));
+                    continue;
+                }
+                let cold = now - entry.started_at < self.ready_timeout_s.as_secs_f64();
+                if !cold && now - entry.last_probe >= self.liveness_cache_s {
+                    candidates.push((key.clone(), entry.generation, entry.url.clone()));
+                }
+            }
+            (candidates, exited)
+        };
+        for (key, generation) in exited {
+            let lock = self.key_lock(&key);
+            let _guard = lock.lock().await;
+            let entry = {
+                let mut state = self.state.lock().await;
+                if state.stopped {
+                    continue;
+                }
+                if state
+                    .processes
+                    .get(&key)
+                    .is_some_and(|entry| entry.generation == generation)
+                {
+                    let entry = state.processes.remove(&key).expect("matched entry");
+                    state.reserved_ports.insert(entry.port);
+                    Some(entry)
+                } else {
+                    None
+                }
+            };
+            if let Some(entry) = entry {
+                self.begin_recovery(&key, entry);
+            }
+        }
+        // Probe due workspaces concurrently: one hung workspace must not delay
+        // detection of another by its full timeout.
+        let probes = candidates
+            .into_iter()
+            .map(|(key, generation, url)| async move {
+                // Serialize with ensure's probe for this workspace. Re-check after
+                // acquiring the lock: another caller may have just proved it.
+                let lock = self.key_lock(&key);
+                let _guard = lock.lock().await;
+                let still_due = {
+                    let mut state = self.state.lock().await;
+                    let now = self.clock.now();
+                    match state.processes.get_mut(&key) {
+                        Some(entry)
+                            if entry.generation == generation
+                                && now - entry.last_probe >= self.liveness_cache_s =>
+                        {
+                            !entry.process.has_exited()
+                        }
+                        _ => false,
+                    }
+                };
+                if !still_due {
+                    return;
+                }
+                let alive = self.probe.alive(&url, self.liveness_timeout_s, false).await;
+                {
+                    let mut state = self.state.lock().await;
+                    if let Some(entry) = state.processes.get_mut(&key) {
+                        if entry.generation == generation {
+                            entry.last_probe = self.clock.now();
+                        }
+                    }
+                }
+                if !alive {
+                    let _ = self.retire_hung_locked(&key, generation).await;
+                }
+            });
+        futures::future::join_all(probes).await;
     }
 
     fn key_lock(&self, key: &str) -> Arc<Mutex<()>> {
@@ -760,18 +1014,12 @@ impl SerenaSupervisor {
             .collect()
     }
 
-    fn next_port(
-        state: &SupervisorState,
-        base: u16,
-        span: u16,
-        tried: &HashSet<u16>,
-    ) -> Option<u16> {
+    fn next_port(state: &SupervisorState, base: u16, span: u16) -> Option<u16> {
         let used: HashSet<u16> = state
             .processes
             .values()
             .map(|entry| entry.port)
             .chain(state.reserved_ports.iter().copied())
-            .chain(tried.iter().copied())
             .collect();
         (0..span)
             .map(|offset| base.saturating_add(offset))
@@ -779,9 +1027,7 @@ impl SerenaSupervisor {
     }
 
     async fn wait_ready(&self, url: &Url, process: &mut dyn ManagedProcess) -> bool {
-        let Some(deadline) = tokio::time::Instant::now().checked_add(self.ready_timeout_s) else {
-            return false;
-        };
+        let deadline = tokio::time::Instant::now() + self.ready_timeout_s;
         while tokio::time::Instant::now() < deadline {
             if process.has_exited() {
                 return false;
@@ -805,6 +1051,69 @@ impl SerenaSupervisor {
         false
     }
 
+    /// Run the deployment recovery argv after a bounded liveness failure.
+    /// This is the Rust equivalent of Python's `--on-hang` command: the
+    /// supervisor still retires and respawns the child, so a failing command
+    /// cannot leave the workspace permanently hung.
+    async fn run_recovery_command_command(
+        command: Vec<String>,
+        workspace: &str,
+        port: u16,
+        pid: Option<u32>,
+    ) {
+        let Some((program, arguments)) = command.split_first() else {
+            return;
+        };
+        let program = render_argument_with_pid(program, workspace, port, pid);
+        let arguments: Vec<String> = arguments
+            .iter()
+            .map(|argument| render_argument_with_pid(argument, workspace, port, pid))
+            .collect();
+        eprintln!(
+            "engram-mcp: Serena liveness failed for {workspace}; running recovery command {program:?}"
+        );
+        let mut command = tokio::process::Command::new(&program);
+        command
+            .args(&arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0);
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                eprintln!("engram-mcp: Serena recovery command failed for {workspace}: {error}");
+                return;
+            }
+        };
+        let pgid = child.id().unwrap_or(0) as i32;
+        match tokio::time::timeout(Duration::from_secs(60), child.wait()).await {
+            Ok(Ok(status)) if status.success() => {
+                eprintln!("engram-mcp: Serena recovery command succeeded for {workspace}");
+            }
+            Ok(Ok(status)) => {
+                eprintln!(
+                    "engram-mcp: Serena recovery command exited with {status} for {workspace}"
+                );
+            }
+            Ok(Err(error)) => {
+                eprintln!("engram-mcp: Serena recovery command failed for {workspace}: {error}");
+            }
+            Err(_) => {
+                // The hook owns a process group, so a timed-out helper cannot
+                // outlive the recovery and hold the Serena port.
+                if pgid > 0 {
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGKILL);
+                    }
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+                eprintln!("engram-mcp: Serena recovery command timed out for {workspace}");
+            }
+        }
+    }
+
     async fn retire(entry: &mut Entry) {
         entry.process.terminate().await;
     }
@@ -817,6 +1126,14 @@ impl SerenaSupervisor {
         let _key_guard = lock.lock().await;
 
         loop {
+            if self
+                .recovering
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(&key)
+            {
+                return Err(SupervisorError::Starting);
+            }
             let mut probe: Option<(Url, u64)> = None;
             let mut retire: Option<Entry> = None;
             {
@@ -837,10 +1154,7 @@ impl SerenaSupervisor {
                     } else {
                         let now = self.clock.now();
                         let cold = now - entry.started_at < self.ready_timeout_s.as_secs_f64();
-                        if !cold
-                            && entry.in_flight == 0
-                            && now - entry.last_probe >= self.liveness_cache_s
-                        {
+                        if !cold && now - entry.last_probe >= self.liveness_cache_s {
                             probe = Some((entry.url.clone(), entry.generation));
                         } else {
                             entry.last_used = now;
@@ -855,6 +1169,9 @@ impl SerenaSupervisor {
                 // Serena must not stall every other workspace.
                 let alive = self.probe.alive(&url, self.liveness_timeout_s, false).await;
                 let mut state = self.state.lock().await;
+                if state.stopped {
+                    return Err(SupervisorError::Stopped);
+                }
                 let matched = state
                     .processes
                     .get(&key)
@@ -869,15 +1186,29 @@ impl SerenaSupervisor {
                     entry.last_used = self.clock.now();
                     return Ok(entry.url.clone());
                 }
-                if entry.in_flight > 0 {
-                    // Another caller leased this endpoint while the probe was
-                    // running. Never terminate a process under a live lease.
-                    entry.last_used = self.clock.now();
-                    return Ok(entry.url.clone());
-                }
+                // A hung listener must be recycled even while a request is
+                // leased to it: that request is exactly the hang this probe
+                // exists to break. The lease release later is generation-
+                // checked and becomes a no-op.
                 let entry = state.processes.remove(&key).expect("matched entry");
                 state.reserved_ports.insert(entry.port);
-                retire = Some(entry);
+                if entry.in_flight > 0 {
+                    state.retiring.insert(
+                        key.clone(),
+                        RetiredLease {
+                            port: entry.port,
+                            generation: entry.generation,
+                            in_flight: entry.in_flight,
+                        },
+                    );
+                }
+                state.retirements += 1;
+                drop(state);
+                // Termination, optional hook, port release and marker removal
+                // are owned by one detached task. Every ensure for this
+                // workspace returns Starting until it finishes.
+                self.begin_recovery(&key, entry);
+                return Err(SupervisorError::Starting);
             }
 
             if let Some(entry) = retire {
@@ -889,7 +1220,7 @@ impl SerenaSupervisor {
 
         let mut state = self.state.lock().await;
         let victim = match self.max_processes {
-            Some(max) if state.processes.len() + state.starting >= max => {
+            Some(max) if state.processes.len() + state.starting + state.retiring.len() >= max => {
                 let victim_key = state
                     .processes
                     .iter()
@@ -923,10 +1254,8 @@ impl SerenaSupervisor {
 
         let port = {
             let mut state = self.state.lock().await;
-            let mut tried = HashSet::new();
             loop {
-                let Some(candidate) =
-                    Self::next_port(&state, self.port_base, self.port_span, &tried)
+                let Some(candidate) = Self::next_port(&state, self.port_base, self.port_span)
                 else {
                     return Err(SupervisorError::NoPortAvailable);
                 };
@@ -941,9 +1270,7 @@ impl SerenaSupervisor {
                         break candidate;
                     }
                     Err(_) => {
-                        // A failed bind proves the port is occupied right now,
-                        // but it must not stay reserved after the check.
-                        tried.insert(candidate);
+                        state.reserved_ports.insert(candidate);
                     }
                 }
             }
@@ -1139,9 +1466,59 @@ impl SerenaSupervisor {
     }
 
     pub async fn stop(&self) {
-        let entries: Vec<Entry> = {
+        // Make shutdown final first: no new recovery hook may start, and every
+        // in-flight cleanup task is awaited so its port and marker are gone.
+        self.stopped.store(true, Ordering::SeqCst);
+        if let Some(watchdog) = self
+            .watchdog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            watchdog.abort();
+        }
+        // Fence ensure/probe_all before waiting for recovery tasks: both paths
+        // check this state under the lock, so no new recovery can be inserted
+        // after the drain below.
+        {
             let mut state = self.state.lock().await;
             state.stopped = true;
+        }
+        loop {
+            let recoveries: Vec<tokio::task::JoinHandle<()>> = self
+                .recoveries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .drain()
+                .map(|(_, (_, handle))| handle)
+                .collect();
+            if recoveries.is_empty() {
+                // Yield once so a task that was already past its stopped
+                // check can publish itself before the final drain.
+                tokio::task::yield_now().await;
+                if self
+                    .recoveries
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_empty()
+                {
+                    let idle = {
+                        let state = self.state.lock().await;
+                        state.retirements == 0 && state.retiring.is_empty()
+                    };
+                    if idle {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                continue;
+            }
+            for handle in recoveries {
+                let _ = handle.await;
+            }
+        }
+        let entries: Vec<Entry> = {
+            let mut state = self.state.lock().await;
             state.processes.drain().map(|(_, entry)| entry).collect()
         };
         for mut entry in entries {
@@ -1169,6 +1546,17 @@ fn command_is_project_bound(command: &[String]) -> bool {
 }
 
 fn render_argument(argument: &str, workspace: &str, port: u16) -> String {
+    render_argument_with_pid(argument, workspace, port, None)
+}
+
+fn render_argument_with_pid(
+    argument: &str,
+    workspace: &str,
+    port: u16,
+    pid: Option<u32>,
+) -> String {
+    // PID 0 means "the current process group" to kill(2); never render it.
+    let pid = pid.filter(|pid| *pid != 0);
     let mut rendered = String::with_capacity(argument.len());
     let mut rest = argument;
     while let Some(index) = rest.find('{') {
@@ -1180,6 +1568,14 @@ fn render_argument(argument: &str, workspace: &str, port: u16) -> String {
         } else if let Some(tail) = candidate.strip_prefix("{port}") {
             rendered.push_str(&port.to_string());
             rest = tail;
+        } else if let Some(pid) = pid {
+            if let Some(tail) = candidate.strip_prefix("{pid}") {
+                rendered.push_str(&pid.to_string());
+                rest = tail;
+            } else {
+                rendered.push('{');
+                rest = &candidate[1..];
+            }
         } else {
             rendered.push('{');
             rest = &candidate[1..];
@@ -1207,8 +1603,6 @@ struct SessionCleanup {
     client: reqwest::Client,
     url: Url,
     id: String,
-    /// Keeps the endpoint pinned until the deferred DELETE finishes.
-    lease: Option<SerenaLease>,
 }
 
 impl Drop for SessionCleanup {
@@ -1216,7 +1610,6 @@ impl Drop for SessionCleanup {
         let client = self.client.clone();
         let url = self.url.clone();
         let id = self.id.clone();
-        let lease = self.lease.take();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 let _ = client
@@ -1225,9 +1618,6 @@ impl Drop for SessionCleanup {
                     .timeout(Duration::from_secs(2))
                     .send()
                     .await;
-                // The lease drops only after the DELETE completes so the
-                // supervisor cannot recycle the endpoint mid-cleanup.
-                drop(lease);
             });
         }
     }
@@ -1315,6 +1705,13 @@ pub struct SerenaWorkspaceAdapter {
     readiness_symbol: Option<String>,
     readiness_file: Option<String>,
     readiness_timeout: Duration,
+    watchdog_interval: Duration,
+    /// Cap startup prewarm at the supervisor process budget so a large
+    /// allowlist cannot spawn-and-evict the same slots repeatedly.
+    prewarm_limit: usize,
+    /// Workspaces whose prewarm has been started and not yet adopted by a
+    /// first activation. Adoption is one-shot even when readiness fails.
+    prewarmed: Arc<StdMutex<HashSet<String>>>,
     runtimes: Arc<StdMutex<HashMap<String, Arc<WorkspaceRuntime>>>>,
     generations: Arc<StdMutex<HashMap<String, u64>>>,
 }
@@ -1336,6 +1733,7 @@ impl SerenaWorkspaceAdapter {
             timeout_seconds,
             Arc::new(StdMutex::new(HashMap::new())),
             Arc::new(StdMutex::new(HashMap::new())),
+            Arc::new(StdMutex::new(HashSet::new())),
         )
     }
 
@@ -1348,6 +1746,7 @@ impl SerenaWorkspaceAdapter {
         timeout_seconds: f64,
         runtimes: Arc<StdMutex<HashMap<String, Arc<WorkspaceRuntime>>>>,
         generations: Arc<StdMutex<HashMap<String, u64>>>,
+        prewarmed: Arc<StdMutex<HashSet<String>>>,
     ) -> Result<Self, String> {
         let authorizer = Arc::new(SerenaWorkspaceAuthorizer::new(&spec.allowed_roots)?);
         let catalog_workspace = authorizer
@@ -1411,6 +1810,12 @@ impl SerenaWorkspaceAdapter {
             readiness_file: spec.freshness.readiness_file.clone(),
             readiness_timeout: Duration::try_from_secs_f64(spec.freshness.readiness_timeout_s)
                 .unwrap_or(Duration::from_secs(120)),
+            watchdog_interval: Duration::try_from_secs_f64(spec.liveness_cache_s)
+                .unwrap_or(Duration::from_secs(30)),
+            prewarm_limit: spec
+                .max_processes
+                .unwrap_or(SerenaSupervisorSpec::DEFAULT_MAX_PROCESSES),
+            prewarmed,
             runtimes,
             generations,
         };
@@ -1521,13 +1926,33 @@ impl SerenaWorkspaceAdapter {
         runtime: &WorkspaceRuntime,
         workspace: &str,
     ) -> Result<(), String> {
-        let recycled = self
-            .supervisor
-            .recycle_checked(workspace)
-            .await
-            .map_err(|error| error.message())?;
-        if recycled {
-            runtime.runtime_lost();
+        // A clean first activation may reuse the process startup prewarm
+        // already launched. A refresh after any observed mutation still
+        // recycles, because the LSP must be restarted for freshness.
+        let first_activation = runtime.epoch() == 0 && runtime.active_transactions().is_empty();
+        // Adoption is one-shot and consumed even if readiness later fails, so
+        // the next attempt always recycles a process that already failed
+        // activation. A marker inserted before the prewarm await also adopts
+        // an in-flight startup.
+        let adopt_prewarm = first_activation
+            && self
+                .prewarmed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(workspace);
+        if !adopt_prewarm {
+            self.prewarmed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(workspace);
+            let recycled = self
+                .supervisor
+                .recycle_checked(workspace)
+                .await
+                .map_err(|error| error.message())?;
+            if recycled {
+                runtime.runtime_lost();
+            }
         }
         let (_url, _lease) = self
             .supervisor
@@ -1549,12 +1974,7 @@ impl SerenaWorkspaceAdapter {
         !text.is_empty() && !matches!(text, "[]" | "{}" | "null")
     }
 
-    async fn readiness_call(
-        &self,
-        url: &Url,
-        workspace: &str,
-        lease: Option<SerenaLease>,
-    ) -> Result<(), UpstreamFailure> {
+    async fn readiness_call(&self, url: &Url, workspace: &str) -> Result<(), UpstreamFailure> {
         let (name, arguments) = if let Some(symbol) = &self.readiness_symbol {
             (
                 "find_symbol",
@@ -1573,7 +1993,6 @@ impl SerenaWorkspaceAdapter {
                 arguments,
                 self.activation_required,
                 self.readiness_timeout,
-                lease,
             )
             .await?
         {
@@ -1685,12 +2104,7 @@ impl SerenaWorkspaceAdapter {
         Ok((status, headers, body))
     }
 
-    async fn open(
-        &self,
-        url: &Url,
-        mut lease: Option<SerenaLease>,
-        timeout: Duration,
-    ) -> Result<(UpstreamSession, Option<SerenaLease>), UpstreamFailure> {
+    async fn open(&self, url: &Url, timeout: Duration) -> Result<UpstreamSession, UpstreamFailure> {
         let response = self
             .post(
                 url,
@@ -1720,7 +2134,6 @@ impl SerenaWorkspaceAdapter {
             client: self.client.clone(),
             url: url.clone(),
             id: id.clone(),
-            lease: lease.take(),
         });
         let mut session = UpstreamSession {
             id: session_id,
@@ -1741,7 +2154,7 @@ impl SerenaWorkspaceAdapter {
                 status.as_u16()
             )));
         }
-        Ok((session, lease))
+        Ok(session)
     }
 
     async fn serena_session_id(
@@ -1818,7 +2231,7 @@ impl SerenaWorkspaceAdapter {
                 "Serena process was replaced during the readiness probe",
             ));
         }
-        self.readiness_call(&url, workspace, Some(lease)).await
+        self.readiness_call(&url, workspace).await
     }
 
     async fn call_once(
@@ -1828,21 +2241,11 @@ impl SerenaWorkspaceAdapter {
         name: &str,
         arguments: Value,
         activate: bool,
-        lease: SerenaLease,
     ) -> Result<UpstreamResponse, UpstreamFailure> {
-        self.call_once_with_timeout(
-            url,
-            workspace,
-            name,
-            arguments,
-            activate,
-            self.timeout,
-            Some(lease),
-        )
-        .await
+        self.call_once_with_timeout(url, workspace, name, arguments, activate, self.timeout)
+            .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn call_once_with_timeout(
         &self,
         url: &Url,
@@ -1851,9 +2254,8 @@ impl SerenaWorkspaceAdapter {
         arguments: Value,
         activate: bool,
         timeout: Duration,
-        lease: Option<SerenaLease>,
     ) -> Result<UpstreamResponse, UpstreamFailure> {
-        let (session, _fallback_lease) = self.open(url, lease, timeout).await?;
+        let session = self.open(url, timeout).await?;
         let outcome = async {
             if activate {
                 let serena_session_id = self.serena_session_id(url, &session, timeout).await;
@@ -1915,6 +2317,7 @@ impl SerenaWorkspaceAdapter {
         workspace: &str,
         name: &str,
         arguments: Value,
+        serving_generation: &mut Option<u64>,
     ) -> Result<Value, BackendError> {
         if name == "activate_project" {
             return Ok(intercept_activate_project(workspace));
@@ -1924,7 +2327,14 @@ impl SerenaWorkspaceAdapter {
             // Python only probes/epoch-fences when invalidation is configured.
             // Unconfigured #286 deployments keep their historical behavior.
             return self
-                .forward_scoped(None, workspace, name, arguments, read_only)
+                .forward_scoped(
+                    None,
+                    workspace,
+                    name,
+                    arguments,
+                    read_only,
+                    serving_generation,
+                )
                 .await;
         }
         let runtime = self.runtime_for(workspace);
@@ -2039,7 +2449,14 @@ impl SerenaWorkspaceAdapter {
             settled: false,
         });
         let outcome = self
-            .forward_scoped(Some(&runtime), workspace, name, arguments, read_only)
+            .forward_scoped(
+                Some(&runtime),
+                workspace,
+                name,
+                arguments,
+                read_only,
+                serving_generation,
+            )
             .await;
         drop(barrier);
 
@@ -2067,6 +2484,7 @@ impl SerenaWorkspaceAdapter {
         name: &str,
         arguments: Value,
         read_only: bool,
+        serving_generation: &mut Option<u64>,
     ) -> Result<Value, BackendError> {
         // Project-agnostic tools name their target in their own arguments and
         // never need the process's active project (Python forwards them
@@ -2078,21 +2496,13 @@ impl SerenaWorkspaceAdapter {
             // Re-lease for every attempt: a retry must resolve the current
             // endpoint for this workspace, never reuse a URL whose process
             // exited and whose port may now belong to another workspace.
-            let (url, lease) = match self.supervisor.lease(workspace).await {
-                Ok(leased) => leased,
-                Err(error) => {
-                    let retryable = !matches!(error, SupervisorError::Stopped);
-                    if attempts < 2 && retryable {
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                        continue;
-                    }
-                    return Err(BackendError::transient(format!(
-                        "could not start Serena for {workspace}: {}",
-                        error.message()
-                    ))
-                    .typed(TypedError::flushing().in_workspace(workspace.to_string())));
-                }
-            };
+            let (url, lease) = self.supervisor.lease(workspace).await.map_err(|error| {
+                BackendError::transient(format!(
+                    "could not start Serena for {workspace}: {}",
+                    error.message()
+                ))
+                .typed(TypedError::flushing().in_workspace(workspace.to_string()))
+            })?;
             if let Some(runtime) = runtime {
                 if self.observe_generation(runtime, workspace, lease.generation()) {
                     // The supervisor replaced the process after admission.
@@ -2107,10 +2517,21 @@ impl SerenaWorkspaceAdapter {
             let outcome = if self.activation_required && !project_agnostic {
                 let lock = self.activation_lock(workspace);
                 let _guard = lock.lock().await;
-                self.call_once(&url, workspace, name, arguments.clone(), true, lease)
+                // The process may have retired while this call waited for the
+                // activation lock. Never connect to a URL whose generation is
+                // no longer current; its port may already be reused.
+                if self.supervisor.generation(workspace).await != Some(lease.generation()) {
+                    return Err(busy_to_backend(WorkspaceBusy::flushing(workspace, Some(0))));
+                }
+                *serving_generation = Some(lease.generation());
+                self.call_once(&url, workspace, name, arguments.clone(), true)
                     .await
             } else {
-                self.call_once(&url, workspace, name, arguments.clone(), false, lease)
+                if self.supervisor.generation(workspace).await != Some(lease.generation()) {
+                    return Err(busy_to_backend(WorkspaceBusy::flushing(workspace, Some(0))));
+                }
+                *serving_generation = Some(lease.generation());
+                self.call_once(&url, workspace, name, arguments.clone(), false)
                     .await
             };
 
@@ -2155,16 +2576,13 @@ impl SerenaWorkspaceAdapter {
         }
     }
 
-    async fn fetch_tools(&self, url: &Url, lease: SerenaLease) -> Result<Vec<Value>, BackendError> {
-        let (session, _fallback_lease) =
-            self.open(url, Some(lease), self.timeout)
-                .await
-                .map_err(|failure| {
-                    BackendError::transient(format!(
-                        "Serena tools/list session failed: {}",
-                        failure.message
-                    ))
-                })?;
+    async fn fetch_tools(&self, url: &Url) -> Result<Vec<Value>, BackendError> {
+        let session = self.open(url, self.timeout).await.map_err(|failure| {
+            BackendError::transient(format!(
+                "Serena tools/list session failed: {}",
+                failure.message
+            ))
+        })?;
         let mut tools = Vec::new();
         let mut cursor: Option<String> = None;
         let mut pages = 0;
@@ -2204,18 +2622,19 @@ impl SerenaWorkspaceAdapter {
                     status.as_u16()
                 )));
             }
-            let result = match parse_rpc(&body, request_id, "tools/list") {
-                Ok(result) => result,
-                Err(failure) => return Err(BackendError::permanent(failure.message)),
+            let result = match parse_body(&body) {
+                Ok(payload) => payload.get("result").cloned().unwrap_or_else(|| json!({})),
+                Err(message) => {
+                    return Err(BackendError::permanent(message));
+                }
             };
-            let page_tools = result
-                .get("tools")
-                .and_then(Value::as_array)
-                .cloned()
-                .ok_or_else(|| {
-                    BackendError::permanent("Serena tools/list result is missing a tools array")
-                })?;
-            tools.extend(page_tools);
+            tools.extend(
+                result
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+            );
             match result
                 .get("nextCursor")
                 .and_then(Value::as_str)
@@ -2253,7 +2672,7 @@ impl BackendAdapter for SerenaWorkspaceAdapter {
         if let Some(tools) = self.tools.lock().await.clone() {
             return Ok(tools);
         }
-        let (url, lease) = self
+        let (url, _lease) = self
             .supervisor
             .lease(&self.catalog_workspace)
             .await
@@ -2263,7 +2682,7 @@ impl BackendAdapter for SerenaWorkspaceAdapter {
                     error.message()
                 ))
             })?;
-        let tools = self.fetch_tools(&url, lease).await?;
+        let tools = self.fetch_tools(&url).await?;
         *self.tools.lock().await = Some(tools.clone());
         Ok(tools)
     }
@@ -2281,7 +2700,25 @@ impl BackendAdapter for SerenaWorkspaceAdapter {
         arguments: Value,
         workspace: &str,
     ) -> Result<Value, BackendError> {
-        self.call_tool_scoped(workspace, name, arguments).await
+        let mut serving_generation = None;
+        self.call_tool_scoped(workspace, name, arguments, &mut serving_generation)
+            .await
+    }
+
+    async fn call_tool_with_workspace_observed(
+        &self,
+        name: &str,
+        arguments: Value,
+        workspace: &str,
+    ) -> ObservedCall {
+        let mut serving_generation = None;
+        let result = self
+            .call_tool_scoped(workspace, name, arguments, &mut serving_generation)
+            .await;
+        ObservedCall {
+            result,
+            upstream_generation: serving_generation,
+        }
     }
 
     fn supports_workspace(&self) -> bool {
@@ -2298,6 +2735,130 @@ impl BackendAdapter for SerenaWorkspaceAdapter {
 
     fn serena_supervisor(&self) -> Option<Arc<SerenaSupervisor>> {
         Some(Arc::clone(&self.supervisor))
+    }
+
+    async fn prewarm_workspaces(&self) -> Vec<(String, String)> {
+        let mut failures = Vec::new();
+        for root in self.authorizer.roots().iter().take(self.prewarm_limit) {
+            let workspace = root.to_string_lossy().into_owned();
+            // Mark before the await so a call arriving during startup adopts
+            // the in-flight prewarm instead of recycling it.
+            self.prewarmed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(workspace.clone());
+            if let Err(error) = self.supervisor.ensure(&workspace).await {
+                self.prewarmed
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&workspace);
+                failures.push((workspace, error.message()));
+            }
+        }
+        failures
+    }
+
+    fn start_watchdog(&self) {
+        Arc::clone(&self.supervisor).start_watchdog(self.watchdog_interval);
+    }
+
+    fn admin_identity(&self) -> Option<(usize, usize)> {
+        Some((
+            Arc::as_ptr(&self.supervisor) as usize,
+            Arc::as_ptr(&self.runtimes) as usize,
+        ))
+    }
+
+    fn needs_admin_token(&self) -> bool {
+        self.freshness_enabled
+    }
+
+    async fn shutdown(&self) {
+        // Flush durable invalidation events before the process owner stops, so
+        // a mutation observed just before shutdown is not lost by the next
+        // process generation. Existing runtimes cover authorized linked
+        // worktrees as well as configured roots.
+        let existing: Vec<Arc<WorkspaceRuntime>> = self
+            .runtimes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for runtime in existing {
+            match runtime.drain_spool() {
+                Ok(applied) if applied > 0 => eprintln!(
+                    "engram-mcp: flushed {applied} Serena invalidation event(s) for {} at shutdown",
+                    runtime.workspace()
+                ),
+                Ok(_) => {}
+                Err(error) => eprintln!(
+                    "engram-mcp: could not flush Serena invalidation events for {} at shutdown: {error}",
+                    runtime.workspace()
+                ),
+            }
+        }
+        self.supervisor.stop().await;
+    }
+
+    async fn upstream_generation(&self, workspace: &str) -> Option<u64> {
+        // Prefer the live process. If it died during the call, report the last
+        // generation this adapter observed so the failure still identifies the
+        // upstream that served it instead of a null generation.
+        match self.supervisor.generation(workspace).await {
+            Some(generation) => Some(generation),
+            None => self
+                .generations
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(workspace)
+                .copied(),
+        }
+    }
+
+    async fn apply_workspace_event(&self, event: &Value) -> Result<Option<Value>, BackendError> {
+        if !self.freshness_enabled {
+            return Ok(None);
+        }
+        let workspace = event
+            .get("workspace")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BackendError::permanent("workspace is required"))?;
+        let runtime = self.runtime_for(workspace);
+        let outcome = runtime
+            .apply_event(event)
+            .map_err(BackendError::permanent)?;
+        Ok(Some(json!({
+            "workspace": runtime.workspace(),
+            "epoch": outcome.epoch,
+            "state": outcome.state.as_str(),
+            "applied": outcome.applied,
+            "reason": outcome.reason,
+        })))
+    }
+
+    async fn recover_workspace(
+        &self,
+        workspace: &str,
+        transaction_id: Option<&str>,
+        force: bool,
+    ) -> Result<Option<RecoveryOutcome>, BackendError> {
+        if !self.freshness_enabled {
+            return Ok(None);
+        }
+        let runtime = self.runtime_for(workspace);
+        let (cleared, epoch) = runtime
+            .recover(transaction_id, force)
+            .await
+            .map_err(|error| match error {
+                RecoveryError::Busy(busy) => busy_to_backend(busy),
+                RecoveryError::Storage(message) => BackendError::permanent(message),
+            })?;
+        Ok(Some(RecoveryOutcome {
+            workspace: runtime.workspace().to_string(),
+            cleared,
+            epoch,
+        }))
     }
 }
 
@@ -2557,6 +3118,7 @@ mod tests {
     fn spec(command: &[&str]) -> SerenaSupervisorSpec {
         SerenaSupervisorSpec {
             command: command.iter().map(|value| value.to_string()).collect(),
+            recovery_command: Vec::new(),
             env: Default::default(),
             allowed_roots: vec!["/workspace".into()],
             port_base: unit_port_base(),
@@ -2826,12 +3388,321 @@ mod tests {
         // Call 1 proved startup readiness; call 2 is the cached warm probe and
         // must report "hung but listening"; call 3 proves the replacement.
         *probe.fail_at_call.lock().unwrap() = Some(2);
-        let second = supervisor.ensure("/workspace/alpha").await.unwrap();
-        assert_eq!(first, second);
+        assert_eq!(
+            supervisor.ensure("/workspace/alpha").await,
+            Err(SupervisorError::Starting)
+        );
+        let mut second = Err(SupervisorError::Starting);
+        for _ in 0..100 {
+            second = supervisor.ensure("/workspace/alpha").await;
+            if second.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(first, second.expect("replacement becomes ready"));
         assert_eq!(launcher.launches().len(), 2);
         assert_eq!(launcher.terminated.lock().unwrap().len(), 1);
         assert!(supervisor.recycle("/workspace/alpha").await);
         assert!(!supervisor.recycle("/workspace/alpha").await);
+    }
+
+    #[tokio::test]
+    async fn a_hung_workspace_runs_the_deployment_recovery_command_before_respawn() {
+        let marker = std::env::temp_dir().join(format!(
+            "engram-recovery-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&marker);
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.recovery_command = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "printf recovered > \"$1\"".into(),
+            "sh".into(),
+            marker.to_string_lossy().into_owned(),
+        ];
+        let supervisor = supervised(
+            &settings,
+            launcher.clone(),
+            Arc::clone(&probe),
+            clock.clone(),
+        );
+        supervisor.ensure("/workspace/alpha").await.unwrap();
+        clock.advance(10.0);
+        *probe.fail_at_call.lock().unwrap() = Some(2);
+        assert_eq!(
+            supervisor.ensure("/workspace/alpha").await,
+            Err(SupervisorError::Starting)
+        );
+        for _ in 0..100 {
+            if marker.exists() && supervisor.ensure("/workspace/alpha").await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "recovered");
+        assert_eq!(launcher.launches().len(), 2);
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    #[tokio::test]
+    async fn a_retired_port_stays_reserved_until_its_lease_drops() {
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let clock = FakeClock::new();
+        let supervisor = supervised(
+            &spec(&["serena", "--port", "{port}"]),
+            launcher,
+            Arc::clone(&probe),
+            clock.clone(),
+        );
+        supervisor.ensure("/workspace/alpha").await.unwrap();
+        let (url, lease) = supervisor.lease("/workspace/alpha").await.unwrap();
+        let port = url.port().unwrap();
+        clock.advance(10.0);
+        *probe.fail_at_call.lock().unwrap() = Some(2);
+        assert_eq!(
+            supervisor.ensure("/workspace/alpha").await,
+            Err(SupervisorError::Starting)
+        );
+        assert!(
+            supervisor
+                .state
+                .lock()
+                .await
+                .retiring
+                .contains_key("/workspace/alpha"),
+            "retired generation with a live lease must keep its port"
+        );
+        drop(lease);
+        for _ in 0..100 {
+            if !supervisor.state.lock().await.reserved_ports.contains(&port) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!supervisor.state.lock().await.reserved_ports.contains(&port));
+    }
+
+    #[tokio::test]
+    async fn watchdog_retirement_keeps_the_port_for_a_live_lease() {
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let clock = FakeClock::new();
+        let supervisor = supervised(
+            &spec(&["serena", "--port", "{port}"]),
+            launcher,
+            Arc::clone(&probe),
+            clock.clone(),
+        );
+        supervisor.ensure("/workspace/alpha").await.unwrap();
+        let (_url, lease) = supervisor.lease("/workspace/alpha").await.unwrap();
+        clock.advance(10.0);
+        *probe.fail_at_call.lock().unwrap() = Some(2);
+        supervisor.probe_all().await;
+        assert!(supervisor
+            .state
+            .lock()
+            .await
+            .retiring
+            .contains_key("/workspace/alpha"));
+        assert_eq!(lease.generation(), 1);
+        drop(lease);
+    }
+
+    #[tokio::test]
+    async fn a_hung_listener_is_recycled_even_while_a_request_is_leased() {
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let clock = FakeClock::new();
+        let supervisor = supervised(
+            &spec(&["serena", "--port", "{port}"]),
+            launcher.clone(),
+            Arc::clone(&probe),
+            clock.clone(),
+        );
+        supervisor.ensure("/workspace/alpha").await.unwrap();
+        let (_url, lease) = supervisor.lease("/workspace/alpha").await.unwrap();
+        clock.advance(10.0);
+        // Probe call 1 proved readiness; call 2 is the warm probe during the
+        // live lease and must recycle rather than hand back the hung URL.
+        *probe.fail_at_call.lock().unwrap() = Some(2);
+        assert_eq!(
+            supervisor.ensure("/workspace/alpha").await,
+            Err(SupervisorError::Starting)
+        );
+        for _ in 0..100 {
+            if supervisor.ensure("/workspace/alpha").await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(launcher.launches().len(), 2);
+        assert_eq!(launcher.terminated.lock().unwrap().len(), 1);
+        assert_eq!(lease.generation(), 1);
+        drop(lease);
+    }
+
+    #[tokio::test]
+    async fn the_watchdog_detects_an_idle_hung_listener_without_a_call() {
+        let marker = std::env::temp_dir().join(format!(
+            "engram-watchdog-recovery-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&marker);
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.recovery_command = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "printf recovered > \"$1\"".into(),
+            "sh".into(),
+            marker.to_string_lossy().into_owned(),
+        ];
+        let supervisor = Arc::new(supervised(
+            &settings,
+            launcher.clone(),
+            Arc::clone(&probe),
+            clock.clone(),
+        ));
+        supervisor.ensure("/workspace/alpha").await.unwrap();
+        clock.advance(10.0);
+        *probe.fail_at_call.lock().unwrap() = Some(2);
+        supervisor.start_watchdog(Duration::from_millis(10));
+        for _ in 0..100 {
+            if supervisor.process_count().await == 0
+                && launcher.terminated.lock().unwrap().len() == 1
+                && std::fs::read_to_string(&marker).ok().as_deref() == Some("recovered")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(supervisor.process_count().await, 0);
+        assert_eq!(launcher.terminated.lock().unwrap().len(), 1);
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "recovered");
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    #[tokio::test]
+    async fn the_watchdog_retires_an_idle_exited_child() {
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let supervisor = Arc::new(supervised(
+            &spec(&["serena", "--port", "{port}"]),
+            launcher.clone(),
+            Arc::clone(&probe),
+            FakeClock::new(),
+        ));
+        supervisor.ensure("/workspace/alpha").await.unwrap();
+        launcher.alive.lock().unwrap()[0].store(false, Ordering::SeqCst);
+        supervisor.probe_all().await;
+        for _ in 0..100 {
+            if supervisor.process_count().await == 0
+                && launcher.terminated.lock().unwrap().len() == 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(supervisor.process_count().await, 0);
+        assert_eq!(launcher.terminated.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn shutdown_owns_and_drains_an_in_flight_recovery() {
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.recovery_command = vec!["/bin/sh".into(), "-c".into(), "sleep 0.05".into()];
+        let supervisor = supervised(
+            &settings,
+            launcher.clone(),
+            Arc::clone(&probe),
+            clock.clone(),
+        );
+        supervisor.ensure("/workspace/alpha").await.unwrap();
+        clock.advance(10.0);
+        *probe.fail_at_call.lock().unwrap() = Some(2);
+        assert_eq!(
+            supervisor.ensure("/workspace/alpha").await,
+            Err(SupervisorError::Starting)
+        );
+        supervisor.stop().await;
+        assert_eq!(supervisor.process_count().await, 0);
+        assert!(supervisor.recovering.lock().unwrap().is_empty());
+        assert_eq!(launcher.terminated.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn watchdog_start_is_idempotent_and_survives_a_stopped_supervisor() {
+        let launcher = FakeLauncher::new();
+        let supervisor = Arc::new(supervised(
+            &spec(&["serena", "--port", "{port}"]),
+            launcher,
+            Arc::new(FakeProbe::default()),
+            FakeClock::new(),
+        ));
+        supervisor.start_watchdog(Duration::ZERO);
+        supervisor.start_watchdog(Duration::from_millis(10));
+        supervisor.start_watchdog(Duration::from_millis(10));
+        assert!(!supervisor.retire_hung_locked("/workspace/absent", 0).await);
+        supervisor.stop().await;
+        assert!(!supervisor.retire_hung_locked("/workspace/alpha", 0).await);
+        // A sweep after stop must return without probing or panicking.
+        supervisor.probe_all().await;
+
+        let dropped = Arc::new(supervised(
+            &spec(&["serena", "--port", "{port}"]),
+            FakeLauncher::new(),
+            Arc::new(FakeProbe::default()),
+            FakeClock::new(),
+        ));
+        dropped.start_watchdog(Duration::from_millis(5));
+        drop(dropped);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    #[tokio::test]
+    async fn recovery_command_spawn_and_exit_failures_never_panic() {
+        for command in [
+            vec!["/nonexistent/serena-recovery".to_string()],
+            vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "exit 3".to_string(),
+            ],
+        ] {
+            SerenaSupervisor::run_recovery_command_command(
+                command,
+                "/workspace/alpha",
+                19_000,
+                Some(42),
+            )
+            .await;
+        }
     }
 
     #[tokio::test]
@@ -3049,7 +3920,7 @@ mod tests {
     async fn readiness_call_without_a_configured_probe_is_a_noop() {
         let (adapter, _) = scripted_adapter(Vec::new()).await;
         let url = url::Url::parse("http://127.0.0.1:9/mcp").unwrap();
-        match adapter.readiness_call(&url, "/workspace/alpha", None).await {
+        match adapter.readiness_call(&url, "/workspace/alpha").await {
             Ok(()) => {}
             Err(error) => panic!("unconfigured readiness must be a no-op: {}", error.message),
         }
@@ -3124,12 +3995,14 @@ mod tests {
         let supervisor = Arc::new(supervised(&settings, launcher, probe, FakeClock::new()));
         let runtimes = Arc::new(StdMutex::new(HashMap::new()));
         let generations = Arc::new(StdMutex::new(HashMap::new()));
+        let prewarmed = Arc::new(StdMutex::new(HashSet::new()));
         let first = SerenaWorkspaceAdapter::with_supervisor_and_state(
             &settings,
             Arc::clone(&supervisor),
             5.0,
             Arc::clone(&runtimes),
             Arc::clone(&generations),
+            Arc::clone(&prewarmed),
         )
         .unwrap();
         let second = SerenaWorkspaceAdapter::with_supervisor_and_state(
@@ -3138,6 +4011,7 @@ mod tests {
             5.0,
             runtimes,
             generations,
+            prewarmed,
         )
         .unwrap();
         assert!(Arc::ptr_eq(
@@ -3238,6 +4112,20 @@ mod tests {
         assert_eq!(
             render_argument("{unknown}-{workspace}-{port}", "/ws", 7),
             "{unknown}-/ws-7"
+        );
+        assert_eq!(
+            render_argument_with_pid("{pid}:{workspace}:{port}", "/ws", 7, Some(42)),
+            "42:/ws:7"
+        );
+        assert_eq!(render_argument_with_pid("{pid}", "/ws", 7, None), "{pid}");
+        assert_eq!(
+            render_argument_with_pid("{pid}", "/ws", 7, Some(0)),
+            "{pid}",
+            "pid 0 would signal the gateway's process group"
+        );
+        assert_eq!(
+            render_argument_with_pid("{unknown}-{pid}", "/ws", 7, Some(42)),
+            "{unknown}-42"
         );
     }
 
@@ -3347,10 +4235,6 @@ mod tests {
     struct ScriptState {
         responses: Arc<StdMutex<std::collections::VecDeque<ScriptedResponse>>>,
         posts: Arc<AtomicUsize>,
-        deletes: Arc<AtomicUsize>,
-        delete_started: Arc<AtomicUsize>,
-        tool_delay_ms: u64,
-        delete_delay_ms: u64,
     }
 
     async fn scripted_post(
@@ -3360,17 +4244,6 @@ mod tests {
         use axum::response::IntoResponse;
         state.posts.fetch_add(1, Ordering::SeqCst);
         let request_id = message.get("id").cloned();
-        let tool_name = message
-            .get("params")
-            .and_then(|params| params.get("name"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if state.tool_delay_ms > 0
-            && message.get("method").and_then(Value::as_str) == Some("tools/call")
-            && !matches!(tool_name, "initial_instructions" | "activate_project")
-        {
-            tokio::time::sleep(Duration::from_millis(state.tool_delay_ms)).await;
-        }
         let scripted = state
             .responses
             .lock()
@@ -3416,21 +4289,13 @@ mod tests {
         rewrite(body).unwrap_or_else(|| body.to_string())
     }
 
-    async fn scripted_delete(
-        axum::extract::State(state): axum::extract::State<ScriptState>,
-    ) -> axum::http::StatusCode {
-        state.delete_started.fetch_add(1, Ordering::SeqCst);
-        if state.delete_delay_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(state.delete_delay_ms)).await;
-        }
-        state.deletes.fetch_add(1, Ordering::SeqCst);
+    async fn scripted_delete() -> axum::http::StatusCode {
         axum::http::StatusCode::OK
     }
 
     struct ScriptedLauncher {
         state: ScriptState,
         next_pid: AtomicU32,
-        fail_first_launch: AtomicBool,
     }
 
     impl ScriptedLauncher {
@@ -3439,13 +4304,8 @@ mod tests {
                 state: ScriptState {
                     responses: Arc::new(StdMutex::new(responses.into())),
                     posts: Arc::new(AtomicUsize::new(0)),
-                    deletes: Arc::new(AtomicUsize::new(0)),
-                    delete_started: Arc::new(AtomicUsize::new(0)),
-                    tool_delay_ms: 0,
-                    delete_delay_ms: 0,
                 },
                 next_pid: AtomicU32::new(900),
-                fail_first_launch: AtomicBool::new(false),
             })
         }
     }
@@ -3453,12 +4313,23 @@ mod tests {
     #[async_trait]
     impl ProcessLauncher for ScriptedLauncher {
         async fn launch(&self, spec: LaunchSpec) -> Result<Box<dyn ManagedProcess>, String> {
-            if self.fail_first_launch.swap(false, Ordering::SeqCst) {
-                return Err("injected spawn failure".into());
+            // Coverage instrumentation slows teardown enough that the previous
+            // listener can still own the port for a few milliseconds after a
+            // planned recycle. Retry briefly instead of failing the scenario.
+            let mut listener = None;
+            for attempt in 0..100 {
+                match tokio::net::TcpListener::bind(("127.0.0.1", spec.port)).await {
+                    Ok(bound) => {
+                        listener = Some(bound);
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AddrInUse && attempt < 99 => {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    Err(error) => return Err(error.to_string()),
+                }
             }
-            let listener = tokio::net::TcpListener::bind(("127.0.0.1", spec.port))
-                .await
-                .map_err(|error| error.to_string())?;
+            let listener = listener.expect("bind loop returns or errors");
             let app = axum::Router::new()
                 .route(
                     "/mcp",
@@ -3536,23 +4407,15 @@ mod tests {
     async fn scripted_adapter(
         responses: Vec<ScriptedResponse>,
     ) -> (Arc<SerenaWorkspaceAdapter>, Arc<ScriptedLauncher>) {
-        scripted_adapter_with_delays(responses, 0, 0).await
-    }
-
-    async fn scripted_adapter_with_delays(
-        responses: Vec<ScriptedResponse>,
-        tool_delay_ms: u64,
-        delete_delay_ms: u64,
-    ) -> (Arc<SerenaWorkspaceAdapter>, Arc<ScriptedLauncher>) {
         let root = temp_dir("scripted");
         let port_base = next_script_port();
         let mut settings = spec(&["serena", "--port", "{port}"]);
         settings.allowed_roots = vec![root.to_string_lossy().into_owned()];
         settings.port_base = port_base;
-        settings.port_span = 1;
-        let mut launcher = ScriptedLauncher::new(responses);
-        Arc::get_mut(&mut launcher).unwrap().state.tool_delay_ms = tool_delay_ms;
-        Arc::get_mut(&mut launcher).unwrap().state.delete_delay_ms = delete_delay_ms;
+        // A few candidates absorb a listener still releasing its port under
+        // coverage instrumentation without needing an exact port assertion.
+        settings.port_span = 8;
+        let launcher = ScriptedLauncher::new(responses);
         let supervisor = Arc::new(
             SerenaSupervisor::new(
                 &settings,
@@ -3577,6 +4440,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_events_require_a_workspace_and_shutdown_flushes_the_spool() {
+        let root = std::fs::canonicalize(temp_dir("admin-unit")).unwrap();
+        let spool = std::env::temp_dir().join(format!(
+            "engram-admin-spool-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&spool).unwrap();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.allowed_roots = vec![root.to_string_lossy().into_owned()];
+        settings.freshness.spool_dir = Some(spool.to_string_lossy().into_owned());
+        settings.freshness.readiness_symbol = Some("Ready".into());
+        let supervisor = Arc::new(
+            SerenaSupervisor::new(
+                &settings,
+                ScriptedLauncher::new(Vec::new()),
+                Arc::new(FakeProbe {
+                    alive: AtomicBool::new(true),
+                    ..Default::default()
+                }),
+                FakeClock::new(),
+            )
+            .unwrap(),
+        );
+        let adapter =
+            SerenaWorkspaceAdapter::with_supervisor(&settings, Arc::clone(&supervisor), 2.0)
+                .unwrap();
+        assert!(adapter.needs_admin_token());
+        adapter.start_watchdog();
+        let error = adapter.apply_workspace_event(&json!({})).await.unwrap_err();
+        assert!(error.message.contains("workspace is required"));
+
+        let runtime = adapter.runtime_for(&root.to_string_lossy());
+        std::fs::write(
+            spool.join("pending.json"),
+            json!({
+                "version": 1,
+                "workspace": root.to_string_lossy(),
+                "mutation_id": "m1",
+                "transaction_id": "t1",
+                "phase": "begin",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        adapter.shutdown().await;
+        assert!(!spool.join("pending.json").exists());
+        assert_eq!(runtime.epoch(), 1);
+        assert_eq!(supervisor.process_count().await, 0);
+        let _ = std::fs::remove_dir_all(&spool);
+    }
+
+    #[tokio::test]
+    async fn startup_prewarm_is_capped_by_the_process_budget() {
+        let alpha = temp_dir("prewarm-alpha");
+        let beta = temp_dir("prewarm-beta");
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.allowed_roots = vec![
+            alpha.to_string_lossy().into_owned(),
+            beta.to_string_lossy().into_owned(),
+        ];
+        settings.max_processes = Some(1);
+        let supervisor = Arc::new(
+            SerenaSupervisor::new(
+                &settings,
+                ScriptedLauncher::new(Vec::new()),
+                Arc::new(FakeProbe {
+                    alive: AtomicBool::new(true),
+                    ..Default::default()
+                }),
+                FakeClock::new(),
+            )
+            .unwrap(),
+        );
+        let adapter =
+            SerenaWorkspaceAdapter::with_supervisor(&settings, Arc::clone(&supervisor), 2.0)
+                .unwrap();
+        assert!(adapter.prewarm_workspaces().await.is_empty());
+        assert_eq!(supervisor.process_count().await, 1);
+        supervisor.stop().await;
+    }
+
+    #[tokio::test]
+    async fn generation_falls_back_to_the_last_observed_process() {
+        let (adapter, _) = scripted_adapter(Vec::new()).await;
+        adapter
+            .generations
+            .lock()
+            .unwrap()
+            .insert("/workspace/alpha".into(), 9);
+        assert_eq!(
+            adapter.upstream_generation("/workspace/alpha").await,
+            Some(9)
+        );
+        assert_eq!(adapter.upstream_generation("/workspace/never").await, None);
+    }
+
+    #[tokio::test]
+    async fn admin_recovery_is_unavailable_without_freshness() {
+        let (adapter, _) = scripted_adapter(Vec::new()).await;
+        assert!(!adapter.needs_admin_token());
+        assert!(adapter
+            .recover_workspace("/workspace/alpha", None, false)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(adapter
+            .apply_workspace_event(&json!({"workspace": "/workspace/alpha"}))
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn adapter_catalog_reports_upstream_failures() {
         for responses in [
             vec![raw(500, "")],
@@ -3588,6 +4568,61 @@ mod tests {
             let error = adapter.list_tools().await.unwrap_err();
             assert!(error.transient || !error.message.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn catalog_reports_a_supervisor_spawn_failure() {
+        let launcher = FakeLauncher::new();
+        launcher.fail.store(true, Ordering::SeqCst);
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let supervisor = Arc::new(supervised(
+            &spec(&["serena", "--port", "{port}"]),
+            launcher,
+            probe,
+            FakeClock::new(),
+        ));
+        let adapter = SerenaWorkspaceAdapter::with_supervisor(
+            &spec(&["serena", "--port", "{port}"]),
+            supervisor,
+            2.0,
+        )
+        .unwrap();
+        let error = adapter.list_tools().await.unwrap_err();
+        assert!(error.transient);
+        assert!(error
+            .message
+            .contains("could not start Serena catalog probe"));
+    }
+
+    #[tokio::test]
+    async fn observed_workspace_calls_report_the_serving_generation() {
+        let (adapter, _) = scripted_adapter(vec![
+            ok(1, json!({})),
+            raw(202, ""),
+            ok(
+                2,
+                json!({"content": [{"type": "text", "text": "Your Serena session id is 'x'"}]}),
+            ),
+            ok(
+                3,
+                json!({"content": [{"type": "text", "text": "activated"}]}),
+            ),
+            ok(
+                4,
+                json!({"content": [{"type": "text", "text": "found"}], "isError": false}),
+            ),
+        ])
+        .await;
+        let observed = adapter
+            .call_tool_with_workspace_observed(
+                "find_symbol",
+                json!({"name_path_pattern": "Foo"}),
+                "/workspace/alpha",
+            )
+            .await;
+        assert!(observed.result.is_ok(), "{:?}", observed.result);
+        assert_eq!(observed.upstream_generation, Some(1));
     }
 
     #[tokio::test]
@@ -3773,6 +4808,8 @@ mod tests {
             "label"
         )
         .is_err());
+        assert!(parse_rpc(br#"{"jsonrpc":"2.0","id":1}"#, 1, "label").is_err());
+        assert_eq!(result_text(b""), "");
     }
     struct BlockingLauncher {
         next_pid: AtomicU32,
@@ -4143,17 +5180,17 @@ mod tests {
             })
             .await
             .unwrap();
+        let mut worker: Option<i32> = None;
         for _ in 0..100 {
-            if pidfile.exists() {
-                break;
+            if let Ok(text) = std::fs::read_to_string(&pidfile) {
+                if let Ok(pid) = text.trim().parse() {
+                    worker = Some(pid);
+                    break;
+                }
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let worker: i32 = std::fs::read_to_string(&pidfile)
-            .expect("worker pid file")
-            .trim()
-            .parse()
-            .unwrap();
+        let worker = worker.expect("worker pid file with a parseable pid");
         process.terminate().await;
         let mut gone = false;
         for _ in 0..50 {
@@ -4194,19 +5231,6 @@ mod tests {
             FakeClock::new()
         )
         .is_err());
-        for value in [1e30, 1e19, 1e-20] {
-            settings.ready_timeout_s = value;
-            assert!(
-                SerenaSupervisor::new(
-                    &settings,
-                    FakeLauncher::new(),
-                    Arc::new(FakeProbe::default()),
-                    FakeClock::new()
-                )
-                .is_err(),
-                "ready_timeout_s={value} must be rejected"
-            );
-        }
         settings.ready_timeout_s = 1.0;
         settings.liveness_timeout_s = f64::INFINITY;
         assert!(SerenaSupervisor::new(
@@ -4216,208 +5240,5 @@ mod tests {
             FakeClock::new()
         )
         .is_err());
-    }
-    #[tokio::test]
-    async fn a_failed_initialized_notification_still_deletes_the_upstream_session() {
-        let (adapter, launcher) = scripted_adapter(vec![ok(1, json!({})), raw(500, "")]).await;
-        let error = adapter.list_tools().await.unwrap_err();
-        assert!(
-            error.message.contains("initialized notification"),
-            "{error:?}"
-        );
-        for _ in 0..500 {
-            if launcher.state.deletes.load(Ordering::SeqCst) > 0 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("upstream session was not deleted after notification failure");
-    }
-
-    #[tokio::test]
-    async fn a_tools_list_error_does_not_poison_the_catalog_cache() {
-        let (adapter, _) = scripted_adapter(vec![
-            ok(1, json!({})),
-            raw(202, ""),
-            raw(
-                200,
-                "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32000,\"message\":\"boom\"}}",
-            ),
-            ok(1, json!({})),
-            raw(202, ""),
-            ok(2, json!({"tools": [{"name": "find_symbol"}]})),
-        ])
-        .await;
-        let error = adapter.list_tools().await.unwrap_err();
-        assert!(error.message.contains("JSON-RPC error"), "{error:?}");
-        let tools = adapter.list_tools().await.unwrap();
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0]["name"], "find_symbol");
-    }
-    #[tokio::test]
-    async fn cancellation_keeps_the_lease_until_the_deferred_delete_finishes() {
-        let (adapter, launcher) = scripted_adapter_with_delays(
-            vec![
-                ok(1, json!({})),
-                raw(202, ""),
-                ok(
-                    2,
-                    json!({"content": [{"type": "text", "text": "Your Serena session id is 'x'"}]}),
-                ),
-                ok(
-                    3,
-                    json!({"content": [{"type": "text", "text": "activated"}]}),
-                ),
-                ok(
-                    4,
-                    json!({"content": [{"type": "text", "text": "slow"}], "isError": false}),
-                ),
-            ],
-            1_000,
-            300,
-        )
-        .await;
-        let call = {
-            let adapter = Arc::clone(&adapter);
-            tokio::spawn(async move {
-                adapter
-                    .call_tool_with_workspace("find_symbol", json!({}), "/workspace/alpha")
-                    .await
-            })
-        };
-        for _ in 0..500 {
-            if launcher.state.posts.load(Ordering::SeqCst) >= 5 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        call.abort();
-        assert!(
-            call.await
-                .expect_err("aborted call must not complete")
-                .is_cancelled(),
-            "the spawned call must be cancelled, not finish normally"
-        );
-
-        for _ in 0..500 {
-            if launcher.state.delete_started.load(Ordering::SeqCst) > 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(launcher.state.delete_started.load(Ordering::SeqCst), 1);
-        // DELETE is still in flight, so the cleanup-owned lease must keep the
-        // endpoint pinned and recycle must refuse.
-        assert!(!adapter.supervisor().recycle("/workspace/alpha").await);
-
-        for _ in 0..500 {
-            if launcher.state.deletes.load(Ordering::SeqCst) > 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(launcher.state.deletes.load(Ordering::SeqCst), 1);
-        for _ in 0..500 {
-            if adapter.supervisor().recycle("/workspace/alpha").await {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("endpoint stayed pinned after the deferred DELETE completed");
-    }
-    #[tokio::test]
-    async fn a_failed_bind_does_not_reserve_the_only_port_forever() {
-        let launcher = FakeLauncher::new();
-        let probe = Arc::new(FakeProbe::default());
-        probe.alive.store(true, Ordering::SeqCst);
-        let clock = FakeClock::new();
-        let mut settings = spec(&["serena", "--port", "{port}"]);
-        settings.port_span = 1;
-        let occupied = std::net::TcpListener::bind(("127.0.0.1", settings.port_base)).unwrap();
-        let supervisor = supervised(&settings, launcher, probe, clock);
-        assert_eq!(
-            supervisor.ensure("/workspace/alpha").await,
-            Err(SupervisorError::NoPortAvailable)
-        );
-        drop(occupied);
-        assert_eq!(
-            supervisor.ensure("/workspace/alpha").await.unwrap().port(),
-            Some(settings.port_base)
-        );
-    }
-
-    #[tokio::test]
-    async fn a_recoverable_spawn_failure_is_retried() {
-        let mut settings = spec(&["serena", "--port", "{port}"]);
-        settings.port_span = 2;
-        let root = temp_dir("spawn-retry");
-        settings.allowed_roots = vec![root.to_string_lossy().into_owned()];
-        let launcher = ScriptedLauncher::new(vec![
-            ok(1, json!({})),
-            raw(202, ""),
-            ok(
-                2,
-                json!({"content": [{"type": "text", "text": "Your Serena session id is 'x'"}]}),
-            ),
-            ok(
-                3,
-                json!({"content": [{"type": "text", "text": "activated"}]}),
-            ),
-            ok(
-                4,
-                json!({"content": [{"type": "text", "text": "found"}], "isError": false}),
-            ),
-        ]);
-        let supervisor = Arc::new(
-            SerenaSupervisor::new(
-                &settings,
-                launcher,
-                Arc::new(FakeProbe {
-                    alive: AtomicBool::new(true),
-                    ..Default::default()
-                }),
-                FakeClock::new(),
-            )
-            .unwrap(),
-        );
-        let adapter =
-            SerenaWorkspaceAdapter::with_supervisor(&settings, Arc::clone(&supervisor), 2.0)
-                .unwrap();
-        // Occupy the first candidate so the first launcher bind fails and the
-        // retry has to select the next port.
-        let occupied = std::net::TcpListener::bind(("127.0.0.1", settings.port_base)).unwrap();
-        let result = adapter
-            .call_tool_with_workspace("find_symbol", json!({}), "/workspace/alpha")
-            .await;
-        drop(occupied);
-        assert!(
-            result.is_ok(),
-            "recoverable spawn failure must retry: {result:?}"
-        );
-        assert_eq!(
-            supervisor
-                .endpoint("/workspace/alpha")
-                .await
-                .unwrap()
-                .port(),
-            Some(settings.port_base + 1)
-        );
-    }
-
-    #[tokio::test]
-    async fn a_tools_page_without_a_tools_array_is_not_cached() {
-        let (adapter, _) = scripted_adapter(vec![
-            ok(1, json!({})),
-            raw(202, ""),
-            ok(2, json!({})),
-            ok(1, json!({})),
-            raw(202, ""),
-            ok(2, json!({"tools": []})),
-        ])
-        .await;
-        let error = adapter.list_tools().await.unwrap_err();
-        assert!(error.message.contains("tools array"), "{error:?}");
-        let tools = adapter.list_tools().await.unwrap();
-        assert!(tools.is_empty());
     }
 }

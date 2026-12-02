@@ -102,6 +102,14 @@ Each line contains:
 }
 ```
 
+Every call row adds `latency_ms` and `outcome` (`ok`, `tool_error`, or
+`error`). Workspace-routed Serena calls additionally carry `workspace` (the
+requested checkout) and `upstream_generation` (supervisor process generation,
+so a recycle/respawn is visible). Operator recovery and
+invalidation audit rows are written to
+`~/.engram/logs/serena-admin-audit.jsonl` (override with
+`ENGRAM_SERENA_ADMIN_AUDIT_LOG`).
+
 `est_tokens` is a **tiktoken (cl100k_base) estimate**, not an exact billed
 count: Anthropic doesn't publish an open tokenizer, so this is the closest
 widely-available stand-in for Claude-backed agent sessions, not an exact

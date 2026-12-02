@@ -208,9 +208,52 @@ async def tombstone():
     }
 
 
+async def recover_stranded():
+    rt, _ = runtime()
+    for mutation, transaction in (("m1", "t1"), ("m2", "t2")):
+        await rt.apply_event(
+            {
+                "version": 1,
+                "workspace": "/tmp/ws",
+                "mutation_id": mutation,
+                "transaction_id": transaction,
+                "phase": "begin",
+            }
+        )
+    cleared = await rt.recover(None, force=False)
+    replay = await rt.apply_event(
+        {
+            "version": 1,
+            "workspace": "/tmp/ws",
+            "mutation_id": "m1",
+            "transaction_id": "t1",
+            "phase": "begin",
+        }
+    )
+    return {
+        "cleared": cleared,
+        "epoch": rt.state.epoch,
+        "state": rt.state.state,
+        "replay_applied": replay["applied"],
+        "reason": replay.get("reason"),
+    }
+
+
+async def recover_locked():
+    rt, _ = runtime()
+    rt.probe = lambda _workspace: probe(lock=True)
+    try:
+        await rt.recover(None, force=False)
+    except ws.WorkspaceBusy as busy:
+        return {"kind": busy.kind, "state": rt.state.state}
+    return {"kind": "none", "state": rt.state.state}
+
+
 async def main():
     scenarios = {
         "invalidate_dedup": invalidate_dedup,
+        "recover_stranded": recover_stranded,
+        "recover_locked": recover_locked,
         "read_after_invalidation": read_after_invalidation,
         "read_mid_epoch": read_mid_epoch,
         "write_mid_epoch": write_mid_epoch,

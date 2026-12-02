@@ -1269,6 +1269,9 @@ impl SerenaWorkspaceAdapter {
             .timeout(Duration::from_secs_f64(timeout_seconds))
             .build()
             .map_err(|error| format!("cannot build Serena HTTP client: {error}"))?;
+        if spec.freshness.barrier_dir.is_some() && spec.freshness.spool_dir.is_none() {
+            return Err("Serena barrier_dir requires invalidation_spool_dir".into());
+        }
         let freshness_enabled = spec.freshness.spool_dir.is_some();
         if freshness_enabled
             && spec.freshness.readiness_symbol.is_none()

@@ -565,6 +565,11 @@ fn parse_freshness(
                     .into_owned()
             })
         });
+    if barrier_dir.is_some() && spool_dir.is_none() {
+        return Err(format!(
+            "Backend {project:?}/{backend:?} barrier_dir requires invalidation_spool_dir"
+        ));
+    }
     let readiness_symbol =
         optional_non_empty_string(project, backend, settings, "readiness_symbol")?;
     let readiness_file = optional_non_empty_string(project, backend, settings, "readiness_file")?;
@@ -1071,6 +1076,14 @@ readiness_symbol = "StableSymbol"
         .unwrap_err();
         assert!(
             error.contains("requires a revision-correlated readiness probe"),
+            "{error}"
+        );
+        let error = parse(
+            "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/checkout\"]\nbarrier_dir=\"/spool/.barrier\"\n",
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("barrier_dir requires invalidation_spool_dir"),
             "{error}"
         );
 

@@ -1916,6 +1916,49 @@ mod extra_tests {
     }
 
     #[tokio::test]
+    async fn a_huge_barrier_timeout_does_not_overflow_the_deadline() {
+        let directory = unique_dir("large-barrier-timeout");
+        let runtime = WorkspaceRuntime::new(
+            "/tmp/ws-large-barrier",
+            Arc::new(ScriptedProbe::new(vec![])),
+            WorkspaceRuntimeConfig {
+                barrier_dir: Some(directory),
+                barrier_timeout_s: 1e19,
+                ..Default::default()
+            },
+        );
+        let mut admission = runtime.admit().await.unwrap();
+        runtime
+            .ensure_ready(&mut admission, async { Ok(()) })
+            .await
+            .unwrap();
+        assert!(runtime.acquire_write_barrier(&mut admission).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn the_settled_fingerprint_is_recorded_for_the_next_admission() {
+        let runtime = runtime(
+            Arc::new(ScriptedProbe::new(vec![
+                probe("a", false),
+                probe("b", false),
+                probe("b", false),
+                probe("b", false),
+            ])),
+            "/tmp/ws-settled-fingerprint",
+        );
+        let mut admission = runtime.admit().await.unwrap();
+        runtime
+            .ensure_ready(&mut admission, async { Ok(()) })
+            .await
+            .unwrap();
+        let expected_epoch = admission.epoch;
+        drop(admission);
+        let next = runtime.admit().await.unwrap();
+        assert!(!runtime.needs_refresh(&next));
+        assert_eq!(next.epoch, expected_epoch);
+    }
+
+    #[tokio::test]
     async fn readiness_failure_reconfirmation_never_leaves_ready() {
         let runtime = Arc::new(runtime(
             Arc::new(ScriptedProbe::new(vec![])),

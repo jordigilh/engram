@@ -1175,6 +1175,10 @@ readiness_symbol = "StableSymbol"
         for (setting, expected) in [
             ("settle_s = -1", "settle_s must be a non-negative number"),
             (
+                "settle_s = 1e30",
+                "settle_s must be a non-negative number representable as a duration",
+            ),
+            (
                 "activation_deadline_s = 0",
                 "activation_deadline_s must be a positive number",
             ),

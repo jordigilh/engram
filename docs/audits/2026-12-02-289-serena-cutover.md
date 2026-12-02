@@ -1,7 +1,7 @@
 # #289 Serena multiplex cutover — production-readiness evidence
 
 Branch: `feat/289-serena-cutover`, stacked on `feat/288-serena-liveness`
-(head before this slice: `c775e9f`).
+(rebased onto `bdae11d`).
 Umbrella: #285. Slices: #286 (PR #291), #287 (PR #292), #288 (PR #293).
 This slice prepares the cutover; it does not touch the live host.
 

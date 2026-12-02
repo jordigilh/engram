@@ -3,15 +3,24 @@
 This module is intentionally independent from MCP transport code. The policy
 surface is small enough to test thoroughly: every managed tool gets the same
 freshness barrier, workspace roots are exact real paths, and comparison logs
-never persist source or query content.
+keep query evidence while never persisting source/response bodies or
+credential-shaped query values.
 """
 from __future__ import annotations
 
-import json
 import os
 import pathlib
+import re
 import subprocess
+from datetime import datetime
 from typing import Any
+
+from engram.pipeline.log_rotation import (
+    DEFAULT_RETENTION_POLICY,
+    RetentionPolicy,
+    append_jsonl,
+    utcnow,
+)
 
 
 ZVEC_WORKSPACE_READ_TOOLS = frozenset(
@@ -33,8 +42,62 @@ ZVEC_WORKSPACE_READ_TOOLS = frozenset(
     }
 )
 
+# Query text is usage evidence, not a credential: keep it so query-mix
+# decisions work on the full sample. Source/response bodies stay redacted.
 _SHADOW_REDACTED_KEYS = frozenset(
-    {"content", "data", "query", "queries", "response", "source", "snippet", "text", "vector"}
+    {"content", "data", "response", "source", "snippet", "text", "vector"}
+)
+_SHADOW_QUERY_KEYS = frozenset({"query", "queries"})
+SHADOW_SCHEMA_VERSION = "zvec-cocoindex-shadow.v2"
+SHADOW_REDACTION_POLICY = "query-clear-response-redacted-v2"
+_SECRET_REDACTION = "[redacted-secret]"
+# Only credential-shaped substrings are masked. A bare word such as "token"
+# in "token budget" remains query text, while an assigned value does not.
+_CREDENTIAL_KEY = (
+    r"(?:[A-Za-z0-9]+[_-])*(?:api[_-]?key|access[_-]?token|"
+    r"secret(?:[_-][A-Za-z0-9]+)*|password|passwd)"
+    r"|[a-z0-9]+(?:Password|Secret|ApiKey|AccessToken)"
+)
+_QUOTED_ASSIGNMENT = (
+    r"(?i)(?<![A-Za-z0-9])("
+    + _CREDENTIAL_KEY
+    + r")(\s*[\"']?\s*[:=]\s*)([\"'])([^\"']{4,})\3"
+)
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"(?i)\b(bearer)\s+[\"']?[A-Za-z0-9._~+/=-]{8,}[\"']?"),
+        rf"\1 {_SECRET_REDACTION}",
+    ),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), _SECRET_REDACTION),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"), _SECRET_REDACTION),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), _SECRET_REDACTION),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), _SECRET_REDACTION),
+    (re.compile(_QUOTED_ASSIGNMENT), rf"\1\2\3{_SECRET_REDACTION}\3"),
+    (
+        re.compile(
+            r"(?i)(?<![A-Za-z0-9])("
+            + _CREDENTIAL_KEY
+            + r")(\s*[\"']?\s*[:=]\s*[\"']?)([^\s,;\"']{4,})"
+        ),
+        rf"\1\2{_SECRET_REDACTION}",
+    ),
+    (
+        # Bare "token" is benign prose ("token budget") unless its value has
+        # a digit or is long enough to look like an actual credential.
+        re.compile(
+            r"(?i)(?<![A-Za-z0-9])(token)(\s*[\"']?\s*[:=]\s*[\"']?)"
+            r"(?=(?:[^\s,;\"']*\d|[^\s,;\"']{20,}))([^\s,;\"']{4,})"
+        ),
+        rf"\1\2{_SECRET_REDACTION}",
+    ),
+    (
+        re.compile(r"(?i)\b(authorization\s*:\s*(?:basic|digest)\s+)\S+"),
+        rf"\1{_SECRET_REDACTION}",
+    ),
+    (
+        re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@"),
+        rf"\1{_SECRET_REDACTION}@",
+    ),
 )
 _GIT_REPOSITORY_ENVIRONMENT = frozenset(
     {
@@ -65,8 +128,24 @@ def managed_zvec_arguments(tool: str, arguments: dict) -> dict:
     }
 
 
+def _scrub_secrets(value: Any) -> Any:
+    """Mask credential-shaped substrings while preserving query text."""
+    if isinstance(value, str):
+        scrubbed = value
+        for pattern, replacement in _SECRET_PATTERNS:
+            scrubbed = pattern.sub(replacement, scrubbed)
+        return scrubbed
+    if isinstance(value, dict):
+        return {str(item_key): _scrub_secrets(item) for item_key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_scrub_secrets(item) for item in value]
+    return value
+
+
 def redact_shadow_value(value: Any, key: str | None = None) -> Any:
-    """Keep discrepancy diagnostics useful without persisting source content."""
+    """Keep query evidence in clear and redact results/secrets."""
+    if key in _SHADOW_QUERY_KEYS:
+        return _scrub_secrets(value)
     if key in _SHADOW_REDACTED_KEYS:
         if isinstance(value, str):
             return {"redacted": True, "chars": len(value)}
@@ -82,28 +161,18 @@ def redact_shadow_value(value: Any, key: str | None = None) -> Any:
     return value
 
 
-def append_shadow_jsonl(path: pathlib.Path, entry: dict[str, Any]) -> None:
-    """Append a redacted comparison record with private directory/file modes."""
-    path = path.expanduser()
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    try:
-        path.parent.chmod(0o700)
-    except OSError:
-        pass
+def append_shadow_jsonl(
+    path: pathlib.Path,
+    entry: dict[str, Any],
+    *,
+    policy: RetentionPolicy = DEFAULT_RETENTION_POLICY,
+    now: datetime | None = None,
+) -> None:
+    """Append a bounded, redacted comparison record with private modes."""
     safe_entry = redact_shadow_value(entry)
-    safe_entry["redaction"] = "query-and-response-content-v1"
-    file_descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-    try:
-        with os.fdopen(file_descriptor, "a", encoding="utf-8") as stream:
-            file_descriptor = -1
-            stream.write(json.dumps(safe_entry, default=str, separators=(",", ":")) + "\n")
-    finally:
-        if file_descriptor >= 0:
-            os.close(file_descriptor)
-    try:
-        path.chmod(0o600)
-    except OSError:
-        pass
+    safe_entry.setdefault("schema_version", SHADOW_SCHEMA_VERSION)
+    safe_entry["redaction"] = SHADOW_REDACTION_POLICY
+    append_jsonl(path, safe_entry, policy=policy, now=now or utcnow())
 
 
 def git_workspace_identity(root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path] | None:

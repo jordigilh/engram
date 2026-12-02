@@ -42,6 +42,11 @@ from engram import correction_gate  # noqa: E402
 from engram import contradiction_resolution  # noqa: E402
 from engram import fallback_extract  # noqa: E402
 from engram import project_scope  # noqa: E402
+from engram.pipeline.log_rotation import (  # noqa: E402
+    DEFAULT_RETENTION_POLICY,
+    append_jsonl as _append_jsonl,
+    utcnow as _utcnow,
+)
 
 HINDSIGHT_URL = "http://localhost:8888"
 BANK_ID = "shared-memory"
@@ -1352,6 +1357,18 @@ def run_observability_probes(project: str = "kubernaut"):
 
 MCP_CALLS_LOG = LOG_DIR / "mcp-calls.jsonl"
 EFFECTIVENESS_LOG = LOG_DIR / "effectiveness-report.jsonl"
+EFFECTIVENESS_SCHEMA_VERSION = "effectiveness-report.v1"
+EFFECTIVENESS_LOG_POLICY = DEFAULT_RETENTION_POLICY
+
+
+def write_effectiveness_report(report: dict, *, now: datetime | None = None) -> None:
+    """Append one bounded effectiveness record (AU-11 retention)."""
+    _append_jsonl(
+        EFFECTIVENESS_LOG,
+        {**report, "schema_version": EFFECTIVENESS_SCHEMA_VERSION},
+        policy=EFFECTIVENESS_LOG_POLICY,
+        now=now or _utcnow(),
+    )
 
 
 def analyze_mcp_effectiveness(
@@ -1724,9 +1741,7 @@ def analyze_mcp_effectiveness(
     }
 
     # Write effectiveness report
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
-    with open(EFFECTIVENESS_LOG, "a") as f:
-        f.write(json.dumps(report) + "\n")
+    write_effectiveness_report(report)
 
     return report
 

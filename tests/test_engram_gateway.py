@@ -27,6 +27,9 @@ import asyncio
 import json
 import pathlib
 import subprocess
+from datetime import datetime, timedelta, timezone
+
+from engram.pipeline.log_rotation import RetentionPolicy, family_files
 
 import pytest
 
@@ -1247,6 +1250,7 @@ class TestGatewayCallMetricsLogging:
         lines = log_path.read_text().strip().splitlines()
         assert len(lines) == 1
         entry = json.loads(lines[0])
+        assert entry["schema_version"] == "gateway-calls.v1"
         assert entry["project"] == "praxis-grid"
         assert entry["backend"] == "docs"
         assert entry["tool"] == "docs_recall"
@@ -1343,6 +1347,55 @@ class TestGatewayCallMetricsLogging:
 
         lines = log_path.read_text().strip().splitlines()
         assert len(lines) == 2
+
+    def test_sustained_calls_stay_within_injected_size_and_age_bounds(
+        self, engram_gateway, tmp_path, monkeypatch
+    ):
+        """AU-11 / ASVS 16.3.4: sustained traffic cannot grow the family
+        past its byte cap, and no retained record is older than 30 days.
+
+        The clock is injected so this is deterministic rather than a
+        wall-clock sleep test; the same code path uses the production
+        300 MiB / 30 day policy.
+        """
+        log_path = tmp_path / "gateway-calls.jsonl"
+        monkeypatch.setattr(engram_gateway, "GATEWAY_CALLS_LOG", log_path)
+        policy = RetentionPolicy(max_family_bytes=900, retention_days=30)
+        monkeypatch.setattr(engram_gateway, "GATEWAY_LOG_POLICY", policy)
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        clock = {"now": start}
+
+        def fake_now():
+            return clock["now"]
+
+        monkeypatch.setattr(engram_gateway, "_utcnow", fake_now)
+        for index in range(600):
+            clock["now"] = start + timedelta(hours=index * 2)
+            engram_gateway._log_gateway_call(
+                project="praxis-grid",
+                backend="zvec",
+                tool="zvec_grep_search",
+                is_error=False,
+                result_chars=index,
+                est_tokens=index // 4,
+            )
+
+        files = family_files(log_path)
+        assert len(files) > 1
+        assert sum(path.stat().st_size for path in files) <= policy.max_family_bytes
+        records = [
+            json.loads(line)
+            for path in files
+            for line in path.read_text().splitlines()
+            if line
+        ]
+        records.sort(key=lambda record: record["ts"])
+        assert all(record["schema_version"] == "gateway-calls.v1" for record in records)
+        cutoff = clock["now"] - policy.retention
+        assert all(
+            datetime.fromisoformat(record["ts"]).replace(tzinfo=timezone.utc) >= cutoff
+            for record in records
+        )
 
 
 class TestBuildBackendAdapters:
@@ -1736,8 +1789,9 @@ class TestZvecShadowRelayAdapter:
             await asyncio.gather(*tuple(adapter._shadow_tasks))
 
             entry = json.loads(log_path.read_text())
-            assert entry["redaction"] == "query-and-response-content-v1"
-            assert entry["arguments"]["query"]["redacted"] is True
+            assert entry["schema_version"] == "zvec-cocoindex-shadow.v2"
+            assert entry["redaction"] == "query-clear-response-redacted-v2"
+            assert entry["arguments"]["query"] == "private source"
             assert entry["primary"]["response"]["redacted"] is True
             assert log_path.stat().st_mode & 0o777 == 0o600
 
@@ -1873,7 +1927,7 @@ class TestZvecShadowRelayAdapter:
                 "cocoindex_search",
                 {"query": "workflow selection membership", "limit": 7, "repo": "kubernaut", "branch": "main"},
             )]
-            assert entry["schema_version"] == "zvec-cocoindex-shadow.v1"
+            assert entry["schema_version"] == "zvec-cocoindex-shadow.v2"
             assert entry["branch"] is None
             assert entry["commit"] is None
             assert entry["workspace"] == str(root)

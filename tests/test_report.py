@@ -487,3 +487,19 @@ class TestAnalyzeTokenConsumptionRecallDetection:
 
         assert result["with_recall"]["sessions"] == 0
         assert result["without_recall"]["sessions"] == 1
+
+
+def test_load_jsonl_reads_rotated_archives(tmp_path):
+    """AU-11/CC7.3: reports must not undercount after a family rotates."""
+    import datetime as dt
+    import pathlib
+
+    path = tmp_path / "gateway-calls.jsonl"
+    archive = pathlib.Path(f"{path}.20261201T000000Z")
+    now = dt.datetime.now().isoformat()
+    archive.write_text(json.dumps({"ts": now, "tool": "archived"}) + "\n")
+    path.write_text(json.dumps({"ts": now, "tool": "active"}) + "\n")
+
+    tools = [entry["tool"] for entry in report.load_jsonl(path, days=7)]
+
+    assert tools == ["archived", "active"]

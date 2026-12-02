@@ -18,21 +18,67 @@ def test_managed_arguments_cover_search_graph_and_unrelated_tools():
     assert zvec_policy.managed_zvec_arguments("recall", arguments) is arguments
 
 
-def test_redaction_handles_scalars_sequences_nested_values_and_primitives():
-    assert zvec_policy.redact_shadow_value("secret", "query") == {"redacted": True, "chars": 6}
+def test_redaction_keeps_query_text_and_redacts_content_and_response():
+    """AU-12 / ASVS 16.1.1: query mix is auditable without source bodies."""
+    assert zvec_policy.redact_shadow_value("resource normalization", "query") == "resource normalization"
+    assert zvec_policy.redact_shadow_value(["a", "b"], "queries") == ["a", "b"]
     assert zvec_policy.redact_shadow_value(["a", "b"], "content") == {"redacted": True, "items": 2}
     assert zvec_policy.redact_shadow_value(("a",), "response") == {"redacted": True, "items": 1}
     assert zvec_policy.redact_shadow_value(("a",)) == ["a"]
-    assert zvec_policy.redact_shadow_value(42, "query") == {"redacted": True}
+    assert zvec_policy.redact_shadow_value(42) == 42
     assert zvec_policy.redact_shadow_value({"text": "secret", "count": 2}) == {
         "text": {"redacted": True, "chars": 6},
         "count": 2,
     }
-    assert zvec_policy.redact_shadow_value([{"query": "secret"}]) == [{"query": {"redacted": True, "chars": 6}}]
-    assert zvec_policy.redact_shadow_value(42) == 42
+    assert zvec_policy.redact_shadow_value([{"query": "find token budget"}]) == [{"query": "find token budget"}]
 
 
-def test_append_shadow_jsonl_redacts_content_and_applies_private_modes(tmp_path):
+def test_query_secrets_are_masked_without_dropping_surrounding_query_text():
+    """AU-9 / ASVS 16.4.1: credential-shaped values never persist in clear."""
+    query = (
+        "Bearer abcdefghijklmnop and sk-abcdefghijklmnopqrstuvwx "
+        + "gh"
+        + "p_abcdefghijklmnopqrstuvwxyz0123456789 "
+        + "AWS AKIAABCDEFGHIJKLMNOP api_key=super-secret-value"
+    )
+    scrubbed = zvec_policy.redact_shadow_value(query, "query")
+
+    assert "abcdefghijklmnop" not in scrubbed
+    assert "super-secret-value" not in scrubbed
+    assert "AKIAABCDEFGHIJKLMNOP" not in scrubbed
+    assert scrubbed.count("[redacted-secret]") >= 4
+    assert "and" in scrubbed and "AWS" in scrubbed
+
+
+def test_query_secrets_cover_underscore_keys_basic_auth_and_uri_userinfo():
+    cases = {
+        "client_secret=abcd1234": "abcd1234",
+        "aws_secret_access_key=abcd1234": "abcd1234",
+        "Authorization: Basic dXNlcjpwYXNz": "dXNlcjpwYXNz",
+        "postgres://user:pass@host/db": "user:pass",
+        '{"password": "hunter2secret"}': "hunter2secret",
+        '{"password": "correct horse"}': "correct horse",
+        'password="hunter2xyz"': "hunter2xyz",
+        "token=abc12": "abc12",
+        'Bearer "abcdefgh1234"': "abcdefgh1234",
+        "dbPassword=hunter2": "hunter2",
+        "clientSecret=abcd1234": "abcd1234",
+        "myApiKey=abcd1234": "abcd1234",
+        "HTTPS://user:pass@host/x": "user:pass",
+        "Postgres://user:pass@host/db": "user:pass",
+    }
+    for query, secret in cases.items():
+        scrubbed = zvec_policy.redact_shadow_value(query, "query")
+        assert secret not in scrubbed, (query, scrubbed)
+        assert "[redacted-secret]" in scrubbed
+
+
+def test_query_secret_masking_does_not_redact_benign_key_or_token_prose():
+    assert zvec_policy.redact_shadow_value("monkey=banana123", "query") == "monkey=banana123"
+    assert zvec_policy.redact_shadow_value("token: budget", "query") == "token: budget"
+
+
+def test_append_shadow_jsonl_keeps_query_and_redacts_content_with_private_modes(tmp_path):
     path = tmp_path / "logs" / "shadow.jsonl"
     zvec_policy.append_shadow_jsonl(
         path,
@@ -40,8 +86,10 @@ def test_append_shadow_jsonl_redacts_content_and_applies_private_modes(tmp_path)
     )
 
     entry = json.loads(path.read_text())
-    assert entry["redaction"] == "query-and-response-content-v1"
-    assert entry["arguments"]["query"]["redacted"] is True
+    assert entry["schema_version"] == "zvec-cocoindex-shadow.v2"
+    assert entry["redaction"] == zvec_policy.SHADOW_REDACTION_POLICY
+    assert entry["arguments"]["query"] == "secret"
+    assert entry["primary"]["response"] == {"redacted": True, "items": 1}
     assert path.stat().st_mode & 0o777 == 0o600
     assert path.parent.stat().st_mode & 0o777 == 0o700
 
@@ -57,15 +105,13 @@ def test_append_shadow_jsonl_survives_chmod_failure(tmp_path, monkeypatch):
     assert path.exists()
 
 
-def test_append_shadow_jsonl_closes_fd_when_stream_open_fails(tmp_path, monkeypatch):
-    path = tmp_path / "shadow.jsonl"
+def test_append_shadow_jsonl_propagates_write_failure(tmp_path, monkeypatch):
+    def fail_append(*args, **kwargs):
+        raise OSError("cannot write record")
 
-    def fail_fdopen(*args, **kwargs):
-        raise OSError("cannot open stream")
-
-    monkeypatch.setattr(zvec_policy.os, "fdopen", fail_fdopen)
-    with pytest.raises(OSError, match="cannot open stream"):
-        zvec_policy.append_shadow_jsonl(path, {})
+    monkeypatch.setattr(zvec_policy, "append_jsonl", fail_append)
+    with pytest.raises(OSError, match="cannot write record"):
+        zvec_policy.append_shadow_jsonl(tmp_path / "shadow.jsonl", {})
 
 
 def test_authorized_root_requires_existing_exact_real_path(tmp_path):

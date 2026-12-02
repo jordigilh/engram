@@ -92,6 +92,7 @@ un-redacted response for every backend it proxies:
 Each line contains:
 ```json
 {
+  "schema_version": "gateway-calls.v1",
   "ts": "2026-08-30T15:30:00",
   "project": "praxis-grid",
   "backend": "docs",
@@ -101,6 +102,10 @@ Each line contains:
   "est_tokens": 287
 }
 ```
+
+This family is bounded to 300 MiB / 30 days (whichever binds first); see
+[LOG_RETENTION.md](LOG_RETENTION.md) for the rotation policy, schema
+contract, cleanup command, and per-root/per-day query cookbook.
 
 `est_tokens` is a **tiktoken (cl100k_base) estimate**, not an exact billed
 count: Anthropic doesn't publish an open tokenizer, so this is the closest

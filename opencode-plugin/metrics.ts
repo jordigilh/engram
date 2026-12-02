@@ -2,12 +2,15 @@
 // so they're unit-testable; index.ts appends the events to a jsonl log.
 //
 // Events (one JSON object per line):
-//   {kind:"nudge", ts, sessionID, cli, query, hits}
-//   {kind:"engram_tool_use", ts, sessionID, tool}
+//   {schema_version:"opencode-nudges.v1", kind:"nudge", ts, sessionID, cli, query, hits}
+//   {schema_version:"opencode-nudges.v1", kind:"engram_tool_use", ts, sessionID, tool}
 // Conversion = sessions with a nudge followed by an engram tool use.
 // Reads like: N nudges → M sessions converted (M/N %).
 
+export const NUDGES_SCHEMA_VERSION = "opencode-nudges.v1"
+
 export interface NudgeEvent {
+  schema_version: typeof NUDGES_SCHEMA_VERSION
   kind: "nudge"
   ts: string
   sessionID: string
@@ -17,6 +20,7 @@ export interface NudgeEvent {
 }
 
 export interface EngramToolUseEvent {
+  schema_version: typeof NUDGES_SCHEMA_VERSION
   kind: "engram_tool_use"
   ts: string
   sessionID: string
@@ -26,11 +30,19 @@ export interface EngramToolUseEvent {
 export type MetricEvent = NudgeEvent | EngramToolUseEvent
 
 export function buildNudgeEvent(sessionID: string, cli: string, query: string, hits: number): NudgeEvent {
-  return { kind: "nudge", ts: new Date().toISOString(), sessionID, cli, query: query.slice(0, 80), hits }
+  return {
+    schema_version: NUDGES_SCHEMA_VERSION,
+    kind: "nudge",
+    ts: new Date().toISOString(),
+    sessionID,
+    cli,
+    query: query.slice(0, 80),
+    hits,
+  }
 }
 
 export function buildEngramToolUseEvent(sessionID: string, tool: string): EngramToolUseEvent {
-  return { kind: "engram_tool_use", ts: new Date().toISOString(), sessionID, tool }
+  return { schema_version: NUDGES_SCHEMA_VERSION, kind: "engram_tool_use", ts: new Date().toISOString(), sessionID, tool }
 }
 
 export function isEngramTool(tool: string): boolean {

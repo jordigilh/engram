@@ -76,7 +76,6 @@ import subprocess
 import sys
 import time
 import uuid
-from datetime import datetime, timezone
 from typing import Any, Protocol
 from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 
@@ -89,7 +88,13 @@ log = logging.getLogger("engram-gateway")
 
 from engram import mcp_compat  # noqa: E402  (mcp 1.x/2.x Tool compat)
 from engram.project_config import load_default_settings  # noqa: E402
+from engram.pipeline.log_rotation import (  # noqa: E402
+    DEFAULT_RETENTION_POLICY,
+    append_jsonl as _append_jsonl,
+    utcnow as _utcnow,
+)
 from engram.pipeline.zvec_policy import (  # noqa: E402
+    SHADOW_SCHEMA_VERSION,
     ZVEC_WORKSPACE_READ_TOOLS,
     append_shadow_jsonl as _append_shadow_jsonl,
     authorized_zvec_root as _authorized_zvec_root,
@@ -155,6 +160,8 @@ DEPLOYMENT_SETTINGS = load_default_settings()
 GATEWAY_LOG_DIR = DEPLOYMENT_SETTINGS.path("log_dir", "~/.engram/logs")
 assert GATEWAY_LOG_DIR is not None
 GATEWAY_CALLS_LOG = GATEWAY_LOG_DIR / "gateway-calls.jsonl"
+GATEWAY_CALLS_SCHEMA_VERSION = "gateway-calls.v1"
+GATEWAY_LOG_POLICY = DEFAULT_RETENTION_POLICY
 
 
 @functools.lru_cache(maxsize=1)
@@ -526,8 +533,10 @@ def _log_gateway_call(
     result_chars: int,
     est_tokens: int,
 ) -> None:
+    now = _utcnow()
     entry = {
-        "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"),
+        "schema_version": GATEWAY_CALLS_SCHEMA_VERSION,
+        "ts": now.strftime("%Y-%m-%dT%H:%M:%S"),
         "project": project,
         "backend": backend,
         "tool": tool,
@@ -536,9 +545,7 @@ def _log_gateway_call(
         "est_tokens": est_tokens,
     }
     try:
-        GATEWAY_CALLS_LOG.parent.mkdir(parents=True, exist_ok=True)
-        with GATEWAY_CALLS_LOG.open("a") as f:
-            f.write(json.dumps(entry) + "\n")
+        _append_jsonl(GATEWAY_CALLS_LOG, entry, policy=GATEWAY_LOG_POLICY, now=now)
     except OSError:
         log.warning("failed to write gateway call metrics for %r/%r", backend, tool, exc_info=True)
 
@@ -1562,10 +1569,11 @@ class ZvecShadowRelayAdapter:
         metadata = await asyncio.to_thread(_git_workspace_metadata, root) if root else {
             "workspace": raw_root, "branch": None, "commit": None, "dirty": None,
         }
+        shadow_now = _utcnow()
         entry: dict[str, Any] = {
-            "schema_version": "zvec-cocoindex-shadow.v1",
+            "schema_version": SHADOW_SCHEMA_VERSION,
             "id": str(uuid.uuid4()),
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": shadow_now.isoformat(),
             "tool": name,
             "arguments": arguments,
             "primary": {
@@ -1638,7 +1646,9 @@ class ZvecShadowRelayAdapter:
 
         try:
             async with self._log_lock:
-                await asyncio.to_thread(_append_shadow_jsonl, self.log_path, entry)
+                await asyncio.to_thread(
+                    _append_shadow_jsonl, self.log_path, entry, now=shadow_now
+                )
         except Exception:  # noqa: BLE001 - logging must not affect primary
             log.warning("failed to write zvec/CocoIndex shadow log %s", self.log_path, exc_info=True)
 

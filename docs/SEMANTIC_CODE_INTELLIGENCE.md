@@ -444,9 +444,11 @@ hosts must use the explicit `ZVEC_GREP_OPENCODE_TEMP_ROOT` override. It never
 falls back to mounting the whole home directory or a temp parent; the override
 is restricted to that same exact `opencode` directory.
 The comparison log is `~/.engram/logs/zvec-cocoindex-shadow.jsonl`. It records
-the canonical root, branch, commit, dirty state, per-backend latency, and
-redacted query/response metadata; source/query content is not persisted. A
-shadow is issued only when
+the canonical root, branch, commit, dirty state, per-backend latency, the
+query text in clear (`zvec-cocoindex-shadow.v2`, so query-mix analysis works
+on the full sample), and redacted response/source bodies. Credential-shaped
+query substrings are still masked. The family is bounded to 300 MiB / 30
+days; see [LOG_RETENTION.md](LOG_RETENTION.md). A shadow is issued only when
 the absolute root exactly matches a configured CocoIndex live source; this
 avoids comparing unrelated or unindexed worktrees. The primary response is
 returned without waiting for the shadow. Each completed entry also identifies

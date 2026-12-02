@@ -45,6 +45,7 @@ import {
   isEngramTool,
   type MetricEvent,
 } from "./metrics"
+import { appendRotatedJsonl } from "./log-rotation"
 import {
   createWorktreeIndexer,
   DEFAULT_ZVEC_EMBEDDING,
@@ -188,22 +189,9 @@ function metricsPath(): string {
 function makeLogMetric(): (event: MetricEvent) => void {
   const metricFile = metricsPath()
   return (event: MetricEvent): void => {
-    import("node:fs/promises")
-      .then(async (fs) => {
-        const line = `${JSON.stringify(event)}\n`
-        try {
-          await fs.appendFile(metricFile, line, "utf-8")
-        } catch {
-          const dir = path.dirname(metricFile)
-          try {
-            await fs.mkdir(dir, { recursive: true })
-            await fs.appendFile(metricFile, line, "utf-8")
-          } catch {
-            /* metrics must never break the session */
-          }
-        }
-      })
-      .catch(() => {})
+    appendRotatedJsonl(metricFile, JSON.stringify(event)).catch(() => {
+      /* metrics must never break the session */
+    })
   }
 }
 

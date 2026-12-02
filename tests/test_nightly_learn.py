@@ -12,6 +12,7 @@ that engages when api_post() fails transiently (GitHub issue #5).
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 from urllib.error import HTTPError, URLError
 
 from engram import contradiction_resolution as cr
@@ -1422,3 +1423,27 @@ class TestRunNightlyReflectRetired:
         assert results["reflect_windowed_7d"] == {
             "window_days": 7, "corrections_in_window": 1, "result": {"answer": "ok"},
         }
+
+
+def test_effectiveness_report_is_versioned_and_rotated(nightly_learn, tmp_path, monkeypatch):
+    """AU-11 / ASVS 16.1.1: effectiveness evidence keeps a stable schema and
+    stays inside the same bounded family policy as the other JSONL logs."""
+    from engram.pipeline.log_rotation import RetentionPolicy, family_files
+
+    path = tmp_path / "effectiveness-report.jsonl"
+    monkeypatch.setattr(nightly_learn, "EFFECTIVENESS_LOG", path)
+    policy = RetentionPolicy(max_family_bytes=700, retention_days=30)
+    monkeypatch.setattr(nightly_learn, "EFFECTIVENESS_LOG_POLICY", policy)
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    for index in range(50):
+        nightly_learn.write_effectiveness_report(
+            {"date": f"2026-01-{index % 28 + 1:02d}", "project": "kubernaut", "n": index},
+            now=start + timedelta(hours=index),
+        )
+
+    files = family_files(path)
+    assert sum(item.stat().st_size for item in files) <= policy.max_family_bytes
+    records = [json.loads(line) for item in files for line in item.read_text().splitlines() if line]
+    assert records
+    assert all(record["schema_version"] == "effectiveness-report.v1" for record in records)

@@ -72,7 +72,9 @@ pub fn append_jsonl<T: Serialize>(
     policy: &RetentionPolicy,
     now: DateTime<Utc>,
 ) -> io::Result<()> {
-    let line = serde_json::to_string(entry).map_err(io::Error::other)?;
+    let value = serde_json::to_value(entry).map_err(io::Error::other)?;
+    let entry_time = record_time(&value);
+    let line = serde_json::to_string(&value).map_err(io::Error::other)?;
     let payload = format!("{line}\n").into_bytes();
     reject_symlink(path)?;
     ensure_directory(path)?;
@@ -80,7 +82,77 @@ pub fn append_jsonl<T: Serialize>(
     repair_torn_tail(path)?;
     prune_expired(path, policy, now)?;
     make_room(path, policy, now, payload.len() as u64)?;
-    append_bytes(path, &payload)
+    append_bytes(path, &payload)?;
+    update_min_time(path, entry_time)
+}
+
+fn min_path(path: &Path) -> PathBuf {
+    path.with_file_name(format!(".{}.min-ts", file_name(path)))
+}
+
+fn write_min_time(path: &Path, value: Option<DateTime<Utc>>) -> io::Result<()> {
+    let min = min_path(path);
+    match value {
+        Some(value) => {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&min)?;
+            file.write_all(value.to_rfc3339().as_bytes())?;
+            let _ = fs::set_permissions(&min, fs::Permissions::from_mode(0o600));
+        }
+        None => {
+            let _ = fs::remove_file(min);
+        }
+    }
+    Ok(())
+}
+
+fn scan_min_time(path: &Path) -> io::Result<Option<DateTime<Utc>>> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut min = None;
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        if let Ok(value) = serde_json::from_slice::<Value>(&line) {
+            if let Some(time) = record_time(&value) {
+                min = Some(min.map_or(time, |current: DateTime<Utc>| current.min(time)));
+            }
+        }
+    }
+    Ok(min)
+}
+
+fn file_min_time(path: &Path) -> io::Result<Option<DateTime<Utc>>> {
+    if let Ok(raw) = fs::read_to_string(min_path(path)) {
+        if let Ok(parsed) = DateTime::parse_from_rfc3339(raw.trim()) {
+            return Ok(Some(parsed.with_timezone(&Utc)));
+        }
+    }
+    let min = scan_min_time(path)?;
+    write_min_time(path, min)?;
+    Ok(min)
+}
+
+fn update_min_time(path: &Path, entry_time: Option<DateTime<Utc>>) -> io::Result<()> {
+    let current = file_min_time(path)?;
+    let next = match (current, entry_time) {
+        (Some(current), Some(entry)) => Some(current.min(entry)),
+        (Some(current), None) => Some(current),
+        (None, Some(entry)) => Some(entry),
+        (None, None) => None,
+    };
+    write_min_time(path, next)
 }
 
 fn parent_dir(path: &Path) -> &Path {
@@ -210,20 +282,22 @@ fn prune_expired(path: &Path, policy: &RetentionPolicy, now: DateTime<Utc>) -> i
             .ok()
             .map(DateTime::<Utc>::from)
             .unwrap_or(now);
-        let oldest = first_record_time(path)?;
+        let oldest = file_min_time(path)?;
         match oldest {
             Some(oldest) if oldest < cutoff => drop_expired_records(path, cutoff)?,
             None if mtime < cutoff => {
                 let _ = fs::remove_file(path);
+                write_min_time(path, None)?;
             }
             _ => {}
         }
     }
     for archive in archive_files(path)? {
-        match first_record_time(&archive)? {
+        match file_min_time(&archive)? {
             Some(oldest) if oldest < cutoff => drop_expired_records(&archive, cutoff)?,
             None if archive_timestamp(&archive, now)? < cutoff => {
                 let _ = fs::remove_file(&archive);
+                write_min_time(&archive, None)?;
             }
             _ => {}
         }
@@ -241,6 +315,7 @@ fn drop_expired_records(path: &Path, cutoff: DateTime<Utc>) -> io::Result<()> {
         .mode(0o600)
         .open(&temporary)?;
     let mut kept = false;
+    let mut min_kept: Option<DateTime<Utc>> = None;
     let input = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -253,12 +328,14 @@ fn drop_expired_records(path: &Path, cutoff: DateTime<Utc>) -> io::Result<()> {
         if input.read_until(b'\n', &mut line)? == 0 {
             break;
         }
-        let expired = match serde_json::from_slice::<Value>(&line) {
-            Ok(value) => record_time(&value).is_some_and(|time| time < cutoff),
-            Err(_) => false,
-        };
-        if expired {
+        let entry_time = serde_json::from_slice::<Value>(&line)
+            .ok()
+            .and_then(|value| record_time(&value));
+        if entry_time.is_some_and(|time| time < cutoff) {
             continue;
+        }
+        if let Some(time) = entry_time {
+            min_kept = Some(min_kept.map_or(time, |current: DateTime<Utc>| current.min(time)));
         }
         output.write_all(&line)?;
         if !line.ends_with(b"\n") {
@@ -269,9 +346,11 @@ fn drop_expired_records(path: &Path, cutoff: DateTime<Utc>) -> io::Result<()> {
     if kept {
         fs::rename(&temporary, path)?;
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        write_min_time(path, min_kept)?;
     } else {
         let _ = fs::remove_file(&temporary);
         let _ = fs::remove_file(path);
+        write_min_time(path, None)?;
     }
     Ok(())
 }
@@ -299,6 +378,7 @@ fn make_room(
         let mut removed = false;
         for archive in archives {
             if fs::remove_file(&archive).is_ok() {
+                let _ = fs::remove_file(min_path(&archive));
                 removed = true;
                 break;
             }
@@ -321,6 +401,13 @@ fn rotate(path: &Path, now: DateTime<Utc>) -> io::Result<bool> {
     match fs::rename(path, &archive) {
         Ok(()) => {
             let _ = fs::set_permissions(&archive, fs::Permissions::from_mode(0o600));
+            let active_min = min_path(path);
+            if active_min.exists() {
+                let _ = fs::rename(&active_min, min_path(&archive));
+            } else if let Ok(min) = scan_min_time(&archive) {
+                let _ = write_min_time(&archive, min);
+            }
+            let _ = fs::remove_file(min_path(path));
             Ok(true)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -433,6 +520,7 @@ fn archive_timestamp(path: &Path, now: DateTime<Utc>) -> io::Result<DateTime<Utc
         .unwrap_or(now))
 }
 
+#[cfg(test)]
 fn first_record_time(path: &Path) -> io::Result<Option<DateTime<Utc>>> {
     let mut file = match File::open(path) {
         Ok(file) => file,
@@ -611,6 +699,35 @@ mod tests {
             .map(|value| value["n"].clone())
             .collect();
         assert_eq!(values, vec![json!(1), json!(2)]);
+    }
+
+    #[test]
+    fn expiry_finds_old_records_behind_a_fresh_first_record() {
+        let dir = TempDir::new("out-of-order");
+        let path = dir.path("gateway-calls.jsonl");
+        let start = now();
+        fs::write(
+            &path,
+            format!(
+                "{}\n{}\n{}\n",
+                json!({"ts": (start - Duration::days(1)).to_rfc3339(), "n": 0}),
+                json!({"ts": (start - Duration::days(45)).to_rfc3339(), "n": 1}),
+                json!({"ts": (start - Duration::days(2)).to_rfc3339(), "n": 2})
+            ),
+        )
+        .unwrap();
+        append_jsonl(
+            &path,
+            &json!({"ts": start.to_rfc3339(), "n": 3}),
+            &RetentionPolicy::default(),
+            start,
+        )
+        .expect("append");
+        let values: Vec<Value> = records(&path)
+            .into_iter()
+            .map(|value| value["n"].clone())
+            .collect();
+        assert_eq!(values, vec![json!(0), json!(2), json!(3)]);
     }
 
     #[test]

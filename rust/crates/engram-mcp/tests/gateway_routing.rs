@@ -523,7 +523,10 @@ async fn tools_call_appends_a_gateway_metric_line() {
         ..Default::default()
     })
     .await;
-    let dir = std::env::temp_dir().join(format!("engram-metrics-ok-{}", std::process::id()));
+    let dir = std::env::temp_dir()
+        .canonicalize()
+        .expect("canonical temp dir")
+        .join(format!("engram-metrics-ok-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let log = Arc::new(MetricsLog::new(dir.join("gateway-calls.jsonl")));
     let adapter: Arc<dyn BackendAdapter> =
@@ -569,7 +572,10 @@ async fn backend_failure_appends_a_zeroed_error_metric() {
         ..Default::default()
     })
     .await;
-    let dir = std::env::temp_dir().join(format!("engram-metrics-err-{}", std::process::id()));
+    let dir = std::env::temp_dir()
+        .canonicalize()
+        .expect("canonical temp dir")
+        .join(format!("engram-metrics-err-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let log = Arc::new(MetricsLog::new(dir.join("gateway-calls.jsonl")));
     let adapter: Arc<dyn BackendAdapter> =
@@ -616,7 +622,10 @@ async fn unknown_tool_does_not_write_a_metric_line() {
         ..Default::default()
     })
     .await;
-    let dir = std::env::temp_dir().join(format!("engram-metrics-unknown-{}", std::process::id()));
+    let dir = std::env::temp_dir()
+        .canonicalize()
+        .expect("canonical temp dir")
+        .join(format!("engram-metrics-unknown-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let log = Arc::new(MetricsLog::new(dir.join("gateway-calls.jsonl")));
     let adapter: Arc<dyn BackendAdapter> =

@@ -77,6 +77,7 @@ pub fn append_jsonl<T: Serialize>(
     let line = serde_json::to_string(&value).map_err(io::Error::other)?;
     let payload = format!("{line}\n").into_bytes();
     reject_symlink(path)?;
+    reject_symlinked_parents(path)?;
     ensure_directory(path)?;
     let _lock = FamilyLock::acquire(path)?;
     repair_torn_tail(path)?;
@@ -183,6 +184,25 @@ fn reject_symlink(path: &Path) -> io::Result<()> {
         )),
         _ => Ok(()),
     }
+}
+
+fn reject_symlinked_parents(path: &Path) -> io::Result<()> {
+    let mut current = path.parent();
+    while let Some(directory) = current {
+        if let Ok(metadata) = fs::symlink_metadata(directory) {
+            if metadata.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to write through symlinked log directory {}",
+                        directory.display()
+                    ),
+                ));
+            }
+        }
+        current = directory.parent();
+    }
+    Ok(())
 }
 
 fn lock_path(path: &Path) -> PathBuf {
@@ -589,7 +609,10 @@ mod tests {
                 .join(format!("engram-log-rotation-{}-{name}", std::process::id()));
             let _ = fs::remove_dir_all(&path);
             fs::create_dir_all(&path).expect("temp dir");
-            Self(path)
+            // `std::env::temp_dir()` is `/var/...` on macOS, where /var is a
+            // symlink; canonicalize so the strict parent-symlink guard does
+            // not reject the test sandbox itself.
+            Self(fs::canonicalize(&path).expect("canonical temp dir"))
         }
 
         fn path(&self, name: &str) -> PathBuf {
@@ -942,6 +965,27 @@ mod tests {
             .expect_err("symlink must be refused");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(fs::read_to_string(&target).unwrap(), "");
+    }
+
+    #[test]
+    fn symlinked_parent_directory_is_refused() {
+        let dir = TempDir::new("symlink-parent");
+        let target = dir.path("target");
+        fs::create_dir_all(&target).unwrap();
+        let target_file = target.join("gateway-calls.jsonl");
+        fs::write(&target_file, "").unwrap();
+        let link = dir.path("logs");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let error = append_jsonl(
+            &link.join("gateway-calls.jsonl"),
+            &json!({"n": 1}),
+            &RetentionPolicy::default(),
+            now(),
+        )
+        .expect_err("symlinked parent must be refused");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_to_string(&target_file).unwrap(), "");
     }
 
     #[test]

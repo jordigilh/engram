@@ -1,11 +1,11 @@
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::Parser;
 use engram_mcp::{
-    build_project_adapters_with_cache, router_with_options, AdapterCache, MetricsLog, OriginPolicy,
-    Project, Registry, SessionPolicy,
+    build_project_adapters_with_cache, router_with_admin, AdapterCache, AdminConfig, AuditLog,
+    MetricsLog, OriginPolicy, Project, Registry, SessionPolicy,
 };
 
 /// Native Engram MCP gateway (issue #211, slices 1-2).
@@ -41,20 +41,15 @@ struct Args {
     /// origins are always allowed; requests without Origin are native clients.
     #[arg(long = "allow-origin", value_name = "ORIGIN")]
     allow_origins: Vec<String>,
+
+    /// File containing the shared token required by `/admin/invalidate` and
+    /// `/admin/recover`. Without it the admin routes stay unregistered.
+    #[arg(long)]
+    invalidation_token_file: Option<PathBuf>,
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
-    let result = runtime.block_on(run());
-    // A stalled blocking filesystem task (for example canonicalize) must not
-    // keep the process alive after shutdown.
-    runtime.shutdown_timeout(std::time::Duration::from_secs(5));
-    result
-}
-
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
     let host: IpAddr = args
@@ -106,12 +101,52 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         None => projects,
     };
 
+    let invalidation_token = match &args.invalidation_token_file {
+        Some(path) => {
+            let path = expand_home_path(path);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(metadata) = std::fs::metadata(&path) {
+                    if metadata.permissions().mode() & 0o077 != 0 {
+                        eprintln!(
+                            "engram-mcp: warning: {} is readable by group/other; restrict it to 0600",
+                            path.display()
+                        );
+                    }
+                }
+            }
+            let token = std::fs::read_to_string(&path)
+                .map_err(|error| format!("cannot read --invalidation-token-file: {error}"))?
+                .trim()
+                .to_string();
+            if token.is_empty() {
+                return Err("--invalidation-token-file is empty".into());
+            }
+            Some(token)
+        }
+        None => None,
+    };
+    let freshness_configured = projects.iter().any(|project| project.needs_admin_token());
+    validate_invalidation_config(freshness_configured, invalidation_token.is_some())?;
+    let admin_audit = invalidation_token.as_ref().map(|_| {
+        Arc::new(AuditLog::from_environment().unwrap_or_else(|| {
+            eprintln!(
+                "engram-mcp: no durable Serena audit sink; control-plane audit records go to stderr"
+            );
+            AuditLog::stderr()
+        }))
+    });
     let policy = session_policy(args.require_session);
     let address = SocketAddr::new(host, args.port);
     let listener = tokio::net::TcpListener::bind(address).await?;
 
-    // Bind first, then warm catalogs in the background. A slow backend must
-    // not delay the listener or take down unrelated routes.
+    // Bind first, then start liveness sweeps and warm catalogs/workspaces in
+    // the background. A slow backend must not delay the listener or take down
+    // unrelated routes.
+    for project in &projects {
+        project.start_watchdogs();
+    }
     for project in &projects {
         let project = project.clone();
         tokio::spawn(async move {
@@ -119,16 +154,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    let supervisors: Vec<_> = projects
-        .iter()
-        .flat_map(|project| project.serena_supervisors())
-        .collect();
-    let app = router_with_options(
-        projects,
+    let app = router_with_admin(
+        projects.clone(),
         policy,
         OriginPolicy {
             allow_no_origin: true,
             allowed_origins: args.allow_origins,
+        },
+        AdminConfig {
+            token: invalidation_token,
+            audit: admin_audit,
         },
     );
     println!("engram-mcp listening on http://{address}/mcp/<project>");
@@ -144,7 +179,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         })
         .into_future();
     tokio::pin!(server);
-    let result = tokio::select! {
+    let serve_result: std::io::Result<()> = tokio::select! {
         result = server.as_mut() => result,
         _ = shutdown_signal() => {
             let _ = shutdown_tx.send(());
@@ -157,43 +192,25 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     };
-    if !stop_supervisors(&supervisors, std::time::Duration::from_secs(20)).await {
-        eprintln!("engram-mcp: Serena supervisor stop timed out");
+    // Always flush durable spool events and stop supervised children, even
+    // when the listener exited with an error.
+    for project in &projects {
+        project.shutdown().await;
     }
-    result?;
+    serve_result?;
     Ok(())
-}
-
-async fn stop_supervisors(
-    supervisors: &[Arc<engram_mcp::SerenaSupervisor>],
-    timeout: std::time::Duration,
-) -> bool {
-    tokio::time::timeout(timeout, async {
-        for supervisor in supervisors {
-            supervisor.stop().await;
-        }
-    })
-    .await
-    .is_ok()
 }
 
 async fn shutdown_signal() {
     let ctrl_c = async {
-        if tokio::signal::ctrl_c().await.is_err() {
-            eprintln!("engram-mcp: Ctrl-C handler registration failed; waiting for SIGTERM");
-            std::future::pending::<()>().await;
-        }
+        let _ = tokio::signal::ctrl_c().await;
     };
     #[cfg(unix)]
     let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut signal) => {
-                signal.recv().await;
-            }
-            Err(error) => {
-                eprintln!("engram-mcp: SIGTERM handler registration failed: {error}");
-                std::future::pending::<()>().await;
-            }
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            signal.recv().await;
         }
     };
     #[cfg(not(unix))]
@@ -212,6 +229,39 @@ fn session_policy(require_session: bool) -> SessionPolicy {
     }
 }
 
+fn validate_invalidation_config(
+    freshness_configured: bool,
+    token_present: bool,
+) -> Result<(), String> {
+    match (freshness_configured, token_present) {
+        (true, false) => Err(
+            "Serena invalidation is configured but --invalidation-token-file is missing".into(),
+        ),
+        (false, true) => Err(
+            "--invalidation-token-file requires a Serena invalidation backend (invalidation_spool_dir)"
+                .into(),
+        ),
+        _ => Ok(()),
+    }
+}
+
+fn expand_home_path(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if text == "~" {
+        return std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| path.to_path_buf());
+    }
+    if let Some(rest) = text.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
 fn default_config_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     let path = PathBuf::from(home).join(".engram/runtime/native-instances.toml");
@@ -228,60 +278,29 @@ mod tests {
         assert_eq!(session_policy(true), SessionPolicy::Required);
     }
 
-    #[tokio::test]
-    async fn stop_supervisors_reaps_a_running_child() {
-        if std::process::Command::new("python3")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            eprintln!("python3 unavailable; skipping supervisor shutdown test");
-            return;
-        }
-        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/mock_serena_http.py");
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let workspace =
-            std::env::temp_dir().join(format!("engram-shutdown-{}-{port}", std::process::id()));
-        std::fs::create_dir_all(&workspace).unwrap();
-        let spec = engram_mcp::SerenaSupervisorSpec {
-            command: vec![
-                "python3".into(),
-                fixture.to_string_lossy().into_owned(),
-                "--port".into(),
-                "{port}".into(),
-                "--workspace".into(),
-                "{workspace}".into(),
-            ],
-            env: Default::default(),
-            allowed_roots: vec![workspace.to_string_lossy().into_owned()],
-            port_base: port,
-            port_span: 1,
-            idle_ttl_s: 1_800.0,
-            max_processes: Some(1),
-            ready_timeout_s: 5.0,
-            liveness_timeout_s: 2.0,
-            liveness_cache_s: 30.0,
-            freshness: Default::default(),
-        };
-        let supervisor =
-            Arc::new(engram_mcp::SerenaSupervisor::with_default_runtime(&spec).unwrap());
-        supervisor
-            .ensure(workspace.to_str().unwrap())
-            .await
-            .expect("fixture starts");
-        assert_eq!(supervisor.process_count().await, 1);
-        assert!(
-            stop_supervisors(
-                &[Arc::clone(&supervisor)],
-                std::time::Duration::from_secs(5)
-            )
-            .await
+    #[test]
+    fn invalidation_and_token_must_be_configured_together() {
+        assert!(validate_invalidation_config(false, false).is_ok());
+        assert!(validate_invalidation_config(true, true).is_ok());
+        assert!(validate_invalidation_config(true, false)
+            .unwrap_err()
+            .contains("token-file is missing"));
+        assert!(validate_invalidation_config(false, true)
+            .unwrap_err()
+            .contains("requires a Serena invalidation backend"));
+    }
+
+    #[test]
+    fn token_paths_expand_a_home_prefix_like_python() {
+        let home = std::env::var_os("HOME").expect("HOME in tests");
+        assert_eq!(
+            expand_home_path(&PathBuf::from("~/token")),
+            PathBuf::from(&home).join("token")
         );
-        assert_eq!(supervisor.process_count().await, 0);
-        let _ = std::fs::remove_dir_all(&workspace);
+        assert_eq!(
+            expand_home_path(&PathBuf::from("/absolute/token")),
+            PathBuf::from("/absolute/token")
+        );
     }
 
     #[test]

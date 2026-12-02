@@ -27,6 +27,26 @@ struct GatewayCall {
     is_error: bool,
     result_chars: usize,
     est_tokens: usize,
+    /// Workspace-routed calls carry the canonical workspace so an operator can
+    /// attribute a failure to a checkout, not only to a backend.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace: Option<String>,
+    /// Supervisor process generation for the upstream that served the call.
+    /// A generation change between calls identifies a recycle/respawn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upstream_generation: Option<u64>,
+    latency_ms: u64,
+    /// `ok`, `tool_error`, or `error` (transport/dispatch failure).
+    outcome: &'static str,
+}
+
+/// Non-token context attached to one observed call. Defaults preserve the
+/// Python gateway log shape for callers that have no workspace.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CallObservation<'a> {
+    pub workspace: Option<&'a str>,
+    pub upstream_generation: Option<u64>,
+    pub latency_ms: u64,
 }
 
 /// Append-only sink for `gateway-calls.jsonl`.
@@ -61,15 +81,32 @@ impl MetricsLog {
     /// Log a successful backend result using the same text extraction and
     /// token estimate Python applies after response shaping.
     pub fn record_result(&self, project: &str, backend: &str, tool: &str, result: &Value) {
+        self.record_result_with(project, backend, tool, result, &CallObservation::default());
+    }
+
+    /// Result row with workspace/generation/latency attribution.
+    pub fn record_result_with(
+        &self,
+        project: &str,
+        backend: &str,
+        tool: &str,
+        result: &Value,
+        observation: &CallObservation<'_>,
+    ) {
         let text = extract_result_text(result);
+        let is_error = json_truthy(result.get("isError"));
         let entry = GatewayCall {
             ts: timestamp(),
             project: project.to_string(),
             backend: backend.to_string(),
             tool: tool.to_string(),
-            is_error: json_truthy(result.get("isError")),
+            is_error,
             result_chars: text.chars().count(),
             est_tokens: estimate_tokens(&text),
+            workspace: observation.workspace.map(str::to_string),
+            upstream_generation: observation.upstream_generation,
+            latency_ms: observation.latency_ms,
+            outcome: if is_error { "tool_error" } else { "ok" },
         };
         self.append(&entry);
     }
@@ -77,6 +114,17 @@ impl MetricsLog {
     /// Python logs a failed backend call with zero chars/tokens: the response
     /// never existed, so there is nothing to count.
     pub fn record_error(&self, project: &str, backend: &str, tool: &str) {
+        self.record_error_with(project, backend, tool, &CallObservation::default());
+    }
+
+    /// Failure row with workspace/generation/latency attribution.
+    pub fn record_error_with(
+        &self,
+        project: &str,
+        backend: &str,
+        tool: &str,
+        observation: &CallObservation<'_>,
+    ) {
         let entry = GatewayCall {
             ts: timestamp(),
             project: project.to_string(),
@@ -85,6 +133,10 @@ impl MetricsLog {
             is_error: true,
             result_chars: 0,
             est_tokens: 0,
+            workspace: observation.workspace.map(str::to_string),
+            upstream_generation: observation.upstream_generation,
+            latency_ms: observation.latency_ms,
+            outcome: "error",
         };
         self.append(&entry);
     }
@@ -222,6 +274,55 @@ mod tests {
         assert_eq!(entry["tool"], "demo_recall");
         assert_eq!(entry["is_error"], false);
         assert_eq!(entry["est_tokens"], 3);
+    }
+
+    #[test]
+    fn workspace_outcome_generation_and_latency_are_attributable() {
+        let log = MetricsLog::new(temp_path("attribution"));
+        log.record_result_with(
+            "demo",
+            "serena",
+            "find_symbol",
+            &json!({"content": [{"type": "text", "text": "ok"}], "isError": false}),
+            &CallObservation {
+                workspace: Some("/checkout/a"),
+                upstream_generation: Some(12),
+                latency_ms: 37,
+            },
+        );
+        log.record_result_with(
+            "demo",
+            "serena",
+            "find_symbol",
+            &json!({"content": [], "isError": true}),
+            &CallObservation {
+                workspace: Some("/checkout/a"),
+                upstream_generation: Some(12),
+                latency_ms: 5,
+            },
+        );
+        log.record_error_with(
+            "demo",
+            "serena",
+            "find_symbol",
+            &CallObservation {
+                workspace: Some("/checkout/a"),
+                upstream_generation: Some(12),
+                latency_ms: 9,
+            },
+        );
+        let text = std::fs::read_to_string(log.path()).expect("log");
+        let rows: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("json"))
+            .collect();
+        assert_eq!(rows[0]["workspace"], "/checkout/a");
+        assert_eq!(rows[0]["upstream_generation"], 12);
+        assert_eq!(rows[0]["latency_ms"], 37);
+        assert_eq!(rows[0]["outcome"], "ok");
+        assert_eq!(rows[1]["outcome"], "tool_error");
+        assert_eq!(rows[2]["outcome"], "error");
+        assert_eq!(rows[2]["is_error"], true);
     }
 
     #[test]

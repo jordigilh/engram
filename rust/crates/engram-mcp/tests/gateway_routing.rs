@@ -535,7 +535,7 @@ async fn tools_call_appends_a_gateway_metric_line() {
 
     let (_, body) = call(
         &app,
-        "/mcp/alpha",
+        "/mcp/alpha?workspace=/checkout/not-routed",
         Some(&session),
         json!({
             "jsonrpc": "2.0",
@@ -556,6 +556,10 @@ async fn tools_call_appends_a_gateway_metric_line() {
     assert_eq!(entry["result_chars"], 5);
     assert!(entry["est_tokens"].as_u64().unwrap() > 0);
     assert_eq!(entry["ts"].as_str().unwrap().len(), 19);
+    assert!(
+        entry.get("workspace").is_none(),
+        "a non-workspace backend must not claim a checkout attribution"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

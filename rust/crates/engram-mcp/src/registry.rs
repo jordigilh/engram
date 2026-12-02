@@ -90,6 +90,14 @@ pub struct SerenaSupervisorSpec {
     /// Command template: the first element is the program, the rest are
     /// arguments. `{workspace}` and `{port}` are substituted per spawn.
     pub command: Vec<String>,
+    /// Optional deployment recovery argv run when the bounded liveness probe
+    /// fails. The failed child is retired first, then the command runs before
+    /// a replacement can be used. `{workspace}`, `{port}`, and `{pid}` are
+    /// substituted. The supervisor always starts the replacement itself, so a
+    /// hook must kill/clean up the old generation, not launch a second daemon
+    /// on the same port. Python's `--on-hang` equivalent without a shell, so
+    /// config cannot inject by accident.
+    pub recovery_command: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub allowed_roots: Vec<String>,
     pub port_base: u16,
@@ -280,6 +288,7 @@ fn parse_backend(project: &str, backend: &str, settings: &Value) -> Result<Backe
             "queue_timeout_s",
             "barrier_timeout_s",
             "readiness_timeout_s",
+            "recovery_command",
         ] {
             if settings.contains_key(key) {
                 return Err(format!(
@@ -423,6 +432,7 @@ fn parse_supervisor(
             "queue_timeout_s",
             "barrier_timeout_s",
             "readiness_timeout_s",
+            "recovery_command",
         ] {
             if settings.contains_key(key) {
                 return Err(format!(
@@ -465,6 +475,13 @@ fn parse_supervisor(
                 ));
             }
         }
+    }
+    let recovery_command =
+        parse_recovery_command(project, backend, settings.get("recovery_command"))?;
+    if !recovery_command.is_empty() && recovery_command[0].trim().is_empty() {
+        return Err(format!(
+            "Backend {project:?}/{backend:?} recovery_command program must not be empty"
+        ));
     }
     let allowed_roots = parse_string_list(project, backend, settings.get("allowed_roots"))?;
     if allowed_roots.is_empty() {
@@ -546,6 +563,7 @@ fn parse_supervisor(
     let freshness = parse_freshness(project, backend, settings)?;
     Ok(Some(SerenaSupervisorSpec {
         command: template,
+        recovery_command,
         env: parse_headers(project, backend, settings.get("env"))?,
         allowed_roots: roots,
         port_base,
@@ -865,6 +883,34 @@ fn optional_bool(
     }
 }
 
+/// Recovery commands are argv arrays, never a shell string: a single string
+/// such as `"pkill -9 -f {workspace}"` would be looked up as one program name
+/// and fail only at hang time.
+fn parse_recovery_command(
+    project: &str,
+    backend: &str,
+    value: Option<&Value>,
+) -> Result<Vec<String>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let array = value.as_array().ok_or_else(|| {
+        format!(
+            "Backend {project:?}/{backend:?} recovery_command must be a string array (argv), not a shell string"
+        )
+    })?;
+    let mut values = Vec::new();
+    for item in array {
+        let item = item.as_str().ok_or_else(|| {
+            format!(
+                "Backend {project:?}/{backend:?} recovery_command must be a string array (argv)"
+            )
+        })?;
+        values.push(item.to_string());
+    }
+    Ok(values)
+}
+
 fn parse_string_list(
     project: &str,
     backend: &str,
@@ -1049,6 +1095,7 @@ max_processes = 2
 ready_timeout_s = 12
 liveness_timeout_s = 3
 liveness_cache_s = 7
+recovery_command = ["/usr/bin/pkill", "-9", "-f", "{workspace}"]
 env = { SERENA_HOME = "/tmp/serena" }
 "#,
         )
@@ -1070,6 +1117,18 @@ env = { SERENA_HOME = "/tmp/serena" }
         assert_eq!(supervisor.ready_timeout_s, 12.0);
         assert_eq!(supervisor.liveness_timeout_s, 3.0);
         assert_eq!(supervisor.liveness_cache_s, 7.0);
+        assert_eq!(
+            supervisor.recovery_command,
+            vec!["/usr/bin/pkill", "-9", "-f", "{workspace}"]
+        );
+        let error = parse(
+            "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/checkout\"]\nrecovery_command=\"pkill -9 -f {workspace}\"\n",
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("recovery_command must be a string array"),
+            "{error}"
+        );
         assert_eq!(supervisor.env["SERENA_HOME"], "/tmp/serena");
     }
 
@@ -1100,6 +1159,7 @@ allowed_roots = ["/checkout"]
         assert_eq!(supervisor.ready_timeout_s, 30.0);
         assert_eq!(supervisor.liveness_timeout_s, 15.0);
         assert_eq!(supervisor.liveness_cache_s, 30.0);
+        assert!(supervisor.recovery_command.is_empty());
     }
 
     #[test]

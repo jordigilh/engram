@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use engram_mcp::serena_freshness::{
-    ProbeResult, WorkspaceBusy, WorkspaceRuntime, WorkspaceRuntimeConfig, WorktreeProbe,
+    ProbeResult, RecoveryError, WorkspaceBusy, WorkspaceRuntime, WorkspaceRuntimeConfig,
+    WorktreeProbe,
 };
 use serde_json::{json, Value};
 
@@ -242,6 +243,65 @@ async fn scenarios() -> HashMap<String, Value> {
             "reason": second_outcome.reason,
             "epoch": epoch,
         }),
+    );
+
+    let recoverable = runtime();
+    for (mutation, transaction) in [("m1", "t1"), ("m2", "t2")] {
+        recoverable
+            .apply_event(&json!({
+                "version": 1,
+                "workspace": WORKSPACE,
+                "mutation_id": mutation,
+                "transaction_id": transaction,
+                "phase": "begin",
+            }))
+            .unwrap();
+    }
+    let cleared = recoverable.recover(None, false).await.unwrap();
+    let replay = recoverable
+        .apply_event(&json!({
+            "version": 1,
+            "workspace": WORKSPACE,
+            "mutation_id": "m1",
+            "transaction_id": "t1",
+            "phase": "begin",
+        }))
+        .unwrap();
+    results.insert(
+        "recover_stranded".into(),
+        json!({
+            "cleared": cleared,
+            "epoch": recoverable.epoch(),
+            "state": recoverable.phase().as_str(),
+            "replay_applied": replay.applied,
+            "reason": replay.reason,
+        }),
+    );
+
+    struct RecoveryLockedProbe;
+    impl WorktreeProbe for RecoveryLockedProbe {
+        fn probe(
+            &self,
+            _workspace: &std::path::Path,
+            _timeout: std::time::Duration,
+        ) -> ProbeResult {
+            probe("a", true)
+        }
+    }
+    let locked_recovery = WorkspaceRuntime::new(
+        WORKSPACE,
+        Arc::new(RecoveryLockedProbe),
+        WorkspaceRuntimeConfig {
+            queue_timeout_s: 0.1,
+            ..Default::default()
+        },
+    );
+    let RecoveryError::Busy(busy) = locked_recovery.recover(None, false).await.unwrap_err() else {
+        panic!("locked recovery must be busy");
+    };
+    results.insert(
+        "recover_locked".into(),
+        json!({"kind": busy.kind.as_str(), "state": locked_recovery.phase().as_str()}),
     );
 
     results

@@ -226,6 +226,22 @@ pub struct EventOutcome {
     pub state: WorkspacePhase,
 }
 
+/// Result of an operator recovery, returned by `/admin/recover`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryOutcome {
+    pub workspace: String,
+    pub cleared: Vec<String>,
+    pub epoch: u64,
+}
+
+/// Recovery refusal. A storage failure is not retryable: retrying cannot make
+/// the durable transaction state consistent.
+#[derive(Debug)]
+pub enum RecoveryError {
+    Busy(WorkspaceBusy),
+    Storage(String),
+}
+
 #[derive(Debug)]
 struct WorkspaceState {
     epoch: u64,
@@ -616,6 +632,63 @@ impl WorkspaceRuntime {
         let mut state = self.lock_state();
         state.epoch += 1;
         state.state = WorkspacePhase::Flushing;
+    }
+
+    /// Operator recovery for a stranded `begin` (Python `/admin/recover`).
+    ///
+    /// Clears every active transaction (or only `transaction_id`) and
+    /// tombstones each cleared ID so a delayed/replayed `begin` cannot
+    /// resurrect it. Recovery refuses while a git lock is held or the probe
+    /// failed unless `force` is explicit; a forced recovery is the operator's
+    /// accepted risk after the lock/settle proof is unavailable.
+    pub async fn recover(
+        &self,
+        transaction_id: Option<&str>,
+        force: bool,
+    ) -> Result<Vec<String>, RecoveryError> {
+        let probe = self.probe_now().await;
+        if !force && (probe.lock_held || probe.error.is_some()) {
+            // Python refuses before touching state. A refused operator call on
+            // a Ready workspace must not turn it into a flushing outage.
+            return Err(RecoveryError::Busy(WorkspaceBusy::flushing(
+                &self.workspace,
+                Some(self.epoch()),
+            )));
+        }
+        let mut state = self.lock_state();
+        let snapshot = (
+            state.git_active.clone(),
+            state.terminal_transactions.clone(),
+        );
+        let mut cleared: Vec<String> = match transaction_id {
+            Some(transaction_id) => vec![transaction_id.to_string()],
+            None => state.git_active.iter().cloned().collect(),
+        };
+        cleared.sort();
+        for item in &cleared {
+            state.git_active.remove(item);
+            remember(&mut state.terminal_transactions, item.clone());
+        }
+        state.epoch += 1;
+        state.state = WorkspacePhase::Flushing;
+        state.activated_epoch = 0;
+        if let Err(error) = self.persist(&state) {
+            // The durable transaction is still active. Keep the in-memory
+            // fence consistent with disk so admission cannot serve while a
+            // stranded begin may resurrect after restart.
+            state.git_active = snapshot.0;
+            state.terminal_transactions = snapshot.1;
+            state.state = WorkspacePhase::Flushing;
+            eprintln!(
+                "engram-mcp: recovery persistence failed for {}: {error}",
+                self.workspace
+            );
+            return Err(RecoveryError::Storage(format!(
+                "recovery persistence failed for {}: {error}",
+                self.workspace
+            )));
+        }
+        Ok(cleared)
     }
 
     /// A lost/recycled upstream process clears readiness and fences the old
@@ -1238,6 +1311,156 @@ mod tests {
         let replay = runtime.apply_event(&terminal).unwrap();
         assert!(!replay.applied);
         assert_eq!(replay.reason.as_deref(), Some("tombstoned"));
+    }
+
+    #[tokio::test]
+    async fn recover_clears_and_tombstones_a_stranded_begin() {
+        let runtime = runtime(Arc::new(ScriptedProbe::new(vec![probe("a", false)])));
+        for (transaction, mutation) in [("t1", "m1"), ("t2", "m2")] {
+            runtime
+                .apply_event(&json!({
+                    "workspace": "/tmp/ws",
+                    "mutation_id": mutation,
+                    "transaction_id": transaction,
+                    "phase": "begin"
+                }))
+                .unwrap();
+        }
+        let epoch = runtime.epoch();
+        let cleared = runtime.recover(None, false).await.unwrap();
+        assert_eq!(cleared, vec!["t1".to_string(), "t2".to_string()]);
+        assert_eq!(runtime.epoch(), epoch + 1);
+        assert_eq!(runtime.phase(), WorkspacePhase::Flushing);
+        assert!(runtime.active_transactions().is_empty());
+        // A replayed begin is tombstoned, not resurrected.
+        let replay = runtime
+            .apply_event(&json!({
+                "workspace": "/tmp/ws",
+                "mutation_id": "m1",
+                "transaction_id": "t1",
+                "phase": "begin"
+            }))
+            .unwrap();
+        assert!(!replay.applied);
+        assert_eq!(replay.reason.as_deref(), Some("tombstoned"));
+    }
+
+    #[tokio::test]
+    async fn recover_can_target_one_transaction() {
+        let runtime = runtime(Arc::new(ScriptedProbe::new(vec![probe("a", false)])));
+        runtime
+            .apply_event(&json!({
+                "workspace": "/tmp/ws",
+                "mutation_id": "m1",
+                "transaction_id": "t1",
+                "phase": "begin"
+            }))
+            .unwrap();
+        runtime
+            .apply_event(&json!({
+                "workspace": "/tmp/ws",
+                "mutation_id": "m2",
+                "transaction_id": "t2",
+                "phase": "begin"
+            }))
+            .unwrap();
+        let cleared = runtime.recover(Some("t1"), false).await.unwrap();
+        assert_eq!(cleared, vec!["t1".to_string()]);
+        assert_eq!(runtime.active_transactions(), vec!["t2".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn recovery_refuses_a_held_git_lock_unless_forced() {
+        struct LockedProbe;
+        impl WorktreeProbe for LockedProbe {
+            fn probe(&self, _workspace: &Path, _timeout: Duration) -> ProbeResult {
+                probe("a", true)
+            }
+        }
+        let runtime = runtime(Arc::new(LockedProbe));
+        let RecoveryError::Busy(busy) = runtime.recover(None, false).await.unwrap_err() else {
+            panic!("a held lock must be a retryable busy refusal");
+        };
+        assert_eq!(busy.kind, crate::error::ErrorKind::WorkspaceFlushing);
+        assert_eq!(runtime.phase(), WorkspacePhase::Flushing);
+
+        // An explicit operator override is the documented recovery path.
+        let cleared = runtime.recover(None, true).await.unwrap();
+        assert!(cleared.is_empty());
+    }
+
+    #[tokio::test]
+    async fn recovery_persistence_failure_keeps_the_transaction_active() {
+        let directory = std::env::temp_dir().join(format!(
+            "engram-288-recover-persist-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let runtime = WorkspaceRuntime::new(
+            "/tmp/ws",
+            Arc::new(ScriptedProbe::new(vec![probe("a", false)])),
+            WorkspaceRuntimeConfig {
+                spool_dir: Some(directory.clone()),
+                ..Default::default()
+            },
+        );
+        runtime
+            .apply_event(&json!({
+                "workspace": "/tmp/ws",
+                "mutation_id": "m1",
+                "transaction_id": "t1",
+                "phase": "begin"
+            }))
+            .unwrap();
+        let state_path = runtime.state_path.clone().unwrap();
+        fs::remove_file(&state_path).unwrap();
+        fs::create_dir_all(&state_path).unwrap();
+        let error = runtime.recover(None, false).await.unwrap_err();
+        assert!(matches!(error, RecoveryError::Storage(_)), "{error:?}");
+        assert_eq!(runtime.active_transactions(), vec!["t1".to_string()]);
+        assert_eq!(runtime.phase(), WorkspacePhase::Flushing);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[tokio::test]
+    async fn refused_recovery_leaves_a_ready_workspace_ready() {
+        struct ToggleProbe {
+            locked: std::sync::atomic::AtomicBool,
+        }
+        impl WorktreeProbe for ToggleProbe {
+            fn probe(&self, _workspace: &Path, _timeout: Duration) -> ProbeResult {
+                probe("a", self.locked.load(std::sync::atomic::Ordering::SeqCst))
+            }
+        }
+        let probe = Arc::new(ToggleProbe {
+            locked: std::sync::atomic::AtomicBool::new(false),
+        });
+        let runtime = WorkspaceRuntime::new(
+            "/tmp/ws",
+            probe.clone(),
+            WorkspaceRuntimeConfig {
+                queue_timeout_s: 0.1,
+                ..Default::default()
+            },
+        );
+        let mut admission = runtime.admit().await.unwrap();
+        runtime
+            .ensure_ready(&mut admission, async { Ok(()) })
+            .await
+            .unwrap();
+        assert_eq!(runtime.phase(), WorkspacePhase::Ready);
+        probe
+            .locked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let RecoveryError::Busy(busy) = runtime.recover(None, false).await.unwrap_err() else {
+            panic!("a refused recovery must be a busy refusal");
+        };
+        assert_eq!(busy.kind, crate::error::ErrorKind::WorkspaceFlushing);
+        assert_eq!(runtime.phase(), WorkspacePhase::Ready);
     }
 
     #[test]

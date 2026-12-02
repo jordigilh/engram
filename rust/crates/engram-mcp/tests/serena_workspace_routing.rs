@@ -19,7 +19,11 @@ use axum::{Json, Router};
 use engram_mcp::serena::{
     LaunchSpec, ManagedProcess, McpInitializeProbe, ProcessLauncher, SerenaSupervisor, SystemClock,
 };
-use engram_mcp::{router, Project, SerenaSupervisorSpec, SerenaWorkspaceAdapter};
+use engram_mcp::{
+    build_project_adapters_with_cache, router, router_with_admin, AdapterCache, AdminConfig,
+    AuditLog, BackendKind, BackendSpec, MetricsLog, OriginPolicy, Project, ProjectSpec,
+    SerenaSupervisorSpec, SerenaWorkspaceAdapter, SessionPolicy,
+};
 use serde_json::{json, Value};
 use tower::util::ServiceExt;
 
@@ -259,9 +263,22 @@ impl MockLauncher {
 #[async_trait]
 impl ProcessLauncher for MockLauncher {
     async fn launch(&self, spec: LaunchSpec) -> Result<Box<dyn ManagedProcess>, String> {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", spec.port))
-            .await
-            .map_err(|error| format!("mock listen failed: {error}"))?;
+        // A planned recycle can take a few milliseconds to release the mocked
+        // listener under coverage instrumentation.
+        let mut listener = None;
+        for attempt in 0..100 {
+            match tokio::net::TcpListener::bind(("127.0.0.1", spec.port)).await {
+                Ok(bound) => {
+                    listener = Some(bound);
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse && attempt < 99 => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(error) => return Err(format!("mock listen failed: {error}")),
+            }
+        }
+        let listener = listener.expect("bind loop returns or errors");
         let state = MockState {
             workspace: spec.workspace.clone(),
             no_active_remaining: Arc::new(AtomicUsize::new(
@@ -402,6 +419,7 @@ fn specification(roots: &[std::path::PathBuf], port_base: u16) -> SerenaSupervis
             "--port".into(),
             "{port}".into(),
         ],
+        recovery_command: Vec::new(),
         env: BTreeMap::new(),
         allowed_roots: roots
             .iter()
@@ -493,6 +511,72 @@ async fn call_tool(
         .or_else(|| serde_json::from_str(&text).ok())
         .unwrap_or_else(|| json!({}));
     (status, headers, payload)
+}
+
+async fn admin_post(
+    app: &Router,
+    route: &str,
+    token: Option<&str>,
+    body: Value,
+) -> (StatusCode, Value) {
+    let mut request = axum::http::Request::builder()
+        .method("POST")
+        .uri(route)
+        .header("content-type", "application/json");
+    if let Some(token) = token {
+        request = request.header("x-engram-invalidation-token", token);
+    }
+    let response = app
+        .clone()
+        .oneshot(
+            request
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let payload = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&body).unwrap_or_else(|_| json!({}))
+    };
+    (status, payload)
+}
+
+fn port_is_bindable_with_reuse(port: u16) -> bool {
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        if fd < 0 {
+            return false;
+        }
+        let one: libc::c_int = 1;
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            &one as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&one) as libc::socklen_t,
+        );
+        let mut address: libc::sockaddr_in = std::mem::zeroed();
+        #[cfg(target_os = "macos")]
+        {
+            address.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+        }
+        address.sin_family = libc::AF_INET as libc::sa_family_t;
+        address.sin_port = port.to_be();
+        address.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+        let bound = libc::bind(
+            fd,
+            &address as *const _ as *const libc::sockaddr,
+            std::mem::size_of_val(&address) as libc::socklen_t,
+        ) == 0;
+        libc::close(fd);
+        bound
+    }
 }
 
 fn urlencoding(value: &str) -> String {
@@ -851,14 +935,6 @@ async fn a_real_spawned_process_serves_each_workspace_and_is_reaped() {
         .is_err()
     {
         eprintln!("python3 unavailable; skipping real spawn test");
-        return;
-    }
-    if std::process::Command::new("pgrep")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        eprintln!("pgrep unavailable; skipping real spawn test");
         return;
     }
     let alpha = temp_dir("spawn-alpha");
@@ -1570,6 +1646,25 @@ async fn a_failed_readiness_probe_returns_typed_flushing() {
     assert_eq!(headers["x-engram-error"], "workspace_flushing");
     assert_eq!(payload["error"]["data"]["kind"], "workspace_flushing");
     assert_eq!(payload["error"]["data"]["retryable"], true);
+
+    // The prewarm adoption was consumed by the failed attempt: the retry must
+    // recycle the unproven process instead of reusing it forever.
+    let launches = launcher.launch_count();
+    let (status, _, _) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        3,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        launcher.launch_count() > launches,
+        "a failed first activation must recycle the upstream on retry"
+    );
     supervisor.stop().await;
 }
 
@@ -1604,6 +1699,46 @@ async fn a_readiness_timeout_returns_typed_flushing_with_an_epoch() {
     supervisor.stop().await;
 }
 
+fn admin_freshness_spec(root: &std::path::Path, port_base: u16) -> SerenaSupervisorSpec {
+    let mut spec = specification(std::slice::from_ref(&root.to_path_buf()), port_base);
+    spec.freshness.spool_dir = Some(plain_temp_dir("admin-spool").to_string_lossy().into_owned());
+    spec.freshness.readiness_symbol = Some("Ready".into());
+    spec
+}
+
+#[tokio::test]
+async fn startup_prewarm_is_reused_by_the_first_freshness_call() {
+    let alpha = temp_dir("prewarm-reuse");
+    let mut spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    spec.freshness.spool_dir = Some(
+        plain_temp_dir("prewarm-reuse-spool")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    spec.freshness.readiness_symbol = Some("Ready".into());
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
+    assert_eq!(launcher.launch_count(), 1, "prewarm launched one upstream");
+    let session = initialize(&app, "family", &alpha).await;
+    let (status, _, payload) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(
+        launcher.launch_count(),
+        1,
+        "the first call must reuse the prewarmed process"
+    );
+    supervisor.stop().await;
+}
+
 #[tokio::test]
 async fn readiness_uses_its_budget_instead_of_the_general_http_timeout() {
     let alpha = temp_dir("readiness-budget");
@@ -1630,4 +1765,434 @@ async fn readiness_uses_its_budget_instead_of_the_general_http_timeout() {
     .await;
     assert_eq!(status, StatusCode::OK, "{payload}");
     supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn admin_recover_clears_a_stranded_begin_and_writes_an_audit_record() {
+    let alpha = temp_dir("admin-recover");
+    let spec = admin_freshness_spec(&alpha, next_test_port());
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let supervisor = Arc::new(
+        SerenaSupervisor::new(
+            &spec,
+            launcher,
+            Arc::new(McpInitializeProbe::new()),
+            Arc::new(SystemClock),
+        )
+        .unwrap(),
+    );
+    let adapter: Arc<dyn engram_mcp::BackendAdapter> = Arc::new(
+        SerenaWorkspaceAdapter::with_supervisor(&spec, Arc::clone(&supervisor), 5.0).unwrap(),
+    );
+    let audit_dir = plain_temp_dir("admin-audit");
+    let audit = Arc::new(AuditLog::new(audit_dir.join("audit.jsonl")));
+    let app = router_with_admin(
+        [Project::with_backends(
+            "family",
+            vec![("serena".into(), adapter)],
+        )],
+        SessionPolicy::Optional,
+        OriginPolicy::default(),
+        AdminConfig {
+            token: Some("secret".into()),
+            audit: Some(Arc::clone(&audit)),
+        },
+    );
+
+    let begin = json!({
+        "version": 1,
+        "workspace": alpha.to_string_lossy(),
+        "mutation_id": "m1",
+        "transaction_id": "t1",
+        "phase": "begin",
+    });
+    let (status, payload) =
+        admin_post(&app, "/admin/invalidate", Some("secret"), begin.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(payload["applied"], true);
+
+    // Missing reason is rejected before state changes (Python parity).
+    let (status, _) = admin_post(
+        &app,
+        "/admin/recover",
+        Some("secret"),
+        json!({"workspace": alpha.to_string_lossy(), "transaction_id": "t1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // A mistyped numeric transaction id must not widen into "recover all".
+    let (status, _) = admin_post(
+        &app,
+        "/admin/recover",
+        Some("secret"),
+        json!({
+            "workspace": alpha.to_string_lossy(),
+            "transaction_id": 123,
+            "reason": "operator",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // A malformed project selector must not silently broaden the scan.
+    let (status, _) = admin_post(
+        &app,
+        "/admin/recover",
+        Some("secret"),
+        json!({
+            "workspace": alpha.to_string_lossy(),
+            "project": 123,
+            "reason": "operator",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // A held git lock refuses recovery as retryable timeout, not a denial.
+    let git_lock = alpha.join(".git/index.lock");
+    std::fs::write(&git_lock, "").unwrap();
+    let (status, _) = admin_post(
+        &app,
+        "/admin/recover",
+        Some("secret"),
+        json!({
+            "workspace": alpha.to_string_lossy(),
+            "reason": "operator",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    std::fs::remove_file(&git_lock).unwrap();
+
+    let (status, payload) = admin_post(
+        &app,
+        "/admin/recover",
+        Some("secret"),
+        json!({
+            "workspace": alpha.to_string_lossy(),
+            "transaction_id": "t1",
+            "reason": "operator cleared a stranded begin",
+            "force": true,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(payload["cleared"], json!(["t1"]));
+
+    // The replay is tombstoned and the audit row carries every operator field.
+    let (status, payload) = admin_post(&app, "/admin/invalidate", Some("secret"), begin).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["applied"], false);
+    assert_eq!(payload["reason"], "tombstoned");
+
+    let audit_text = std::fs::read_to_string(audit.path().expect("audit path")).expect("audit log");
+    let recovery = audit_text
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|row| row["action"] == "recover" && row["outcome"] == "ok")
+        .expect("recovery audit row");
+    assert_eq!(recovery["workspace"], alpha.to_string_lossy().as_ref());
+    assert_eq!(recovery["cleared_transactions"], json!(["t1"]));
+    assert_eq!(recovery["force"], true);
+    assert_eq!(recovery["reason"], "operator cleared a stranded begin");
+
+    // Authentication and authorization are enforced before recovery.
+    let (status, _) = admin_post(
+        &app,
+        "/admin/recover",
+        None,
+        json!({"workspace": alpha.to_string_lossy(), "reason": "operator"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let outside = alpha.parent().unwrap().join("outside-admin-recover");
+    let (status, _) = admin_post(
+        &app,
+        "/admin/recover",
+        Some("secret"),
+        json!({"workspace": outside.to_string_lossy(), "reason": "operator"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let audit_text = std::fs::read_to_string(audit.path().expect("audit path")).expect("audit log");
+    let rows: Vec<Value> = audit_text
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect();
+    assert!(
+        rows.iter()
+            .any(|row| row["action"] == "recover" && row["outcome"] == "denied"),
+        "denied recovery must still be audited"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row["action"] == "recover" && row["outcome"] == "timeout"),
+        "a held-lock refusal is a retryable timeout, not an error/denial"
+    );
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn an_empty_admin_token_leaves_the_control_routes_unmounted() {
+    let app = router_with_admin(
+        [Project::new("family")],
+        SessionPolicy::Optional,
+        OriginPolicy::default(),
+        AdminConfig {
+            token: Some(String::new()),
+            audit: None,
+        },
+    );
+    let (status, _) = admin_post(
+        &app,
+        "/admin/recover",
+        Some(""),
+        json!({"workspace": "/x", "reason": "operator"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn admin_recovery_without_freshness_is_rejected_and_audited() {
+    let alpha = temp_dir("admin-no-freshness");
+    let spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let supervisor = Arc::new(
+        SerenaSupervisor::new(
+            &spec,
+            launcher,
+            Arc::new(McpInitializeProbe::new()),
+            Arc::new(SystemClock),
+        )
+        .unwrap(),
+    );
+    let adapter: Arc<dyn engram_mcp::BackendAdapter> = Arc::new(
+        SerenaWorkspaceAdapter::with_supervisor(&spec, Arc::clone(&supervisor), 5.0).unwrap(),
+    );
+    let audit_dir = plain_temp_dir("admin-no-freshness-audit");
+    let audit = Arc::new(AuditLog::new(audit_dir.join("audit.jsonl")));
+    let app = router_with_admin(
+        [Project::with_backends(
+            "family",
+            vec![("serena".into(), adapter)],
+        )],
+        SessionPolicy::Optional,
+        OriginPolicy::default(),
+        AdminConfig {
+            token: Some("secret".into()),
+            audit: Some(Arc::clone(&audit)),
+        },
+    );
+    let (status, _) = admin_post(
+        &app,
+        "/admin/recover",
+        Some("secret"),
+        json!({"workspace": alpha.to_string_lossy(), "reason": "operator"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let text = std::fs::read_to_string(audit.path().expect("audit path")).expect("audit");
+    let row: Value = serde_json::from_str(text.lines().next().expect("audit row")).unwrap();
+    assert_eq!(row["action"], "recover");
+    assert_eq!(row["outcome"], "error");
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn admin_recovery_rejects_a_workspace_shared_by_two_projects() {
+    let alpha = temp_dir("admin-ambiguous");
+    let spec = admin_freshness_spec(&alpha, next_test_port());
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let first = Arc::new(
+        SerenaSupervisor::new(
+            &spec,
+            launcher.clone(),
+            Arc::new(McpInitializeProbe::new()),
+            Arc::new(SystemClock),
+        )
+        .unwrap(),
+    );
+    let second = Arc::new(
+        SerenaSupervisor::new(
+            &spec,
+            launcher,
+            Arc::new(McpInitializeProbe::new()),
+            Arc::new(SystemClock),
+        )
+        .unwrap(),
+    );
+    let first_adapter: Arc<dyn engram_mcp::BackendAdapter> =
+        Arc::new(SerenaWorkspaceAdapter::with_supervisor(&spec, Arc::clone(&first), 5.0).unwrap());
+    let second_adapter: Arc<dyn engram_mcp::BackendAdapter> =
+        Arc::new(SerenaWorkspaceAdapter::with_supervisor(&spec, Arc::clone(&second), 5.0).unwrap());
+    let app = router_with_admin(
+        [
+            Project::with_backends("family-a", vec![("serena".into(), first_adapter)]),
+            Project::with_backends("family-b", vec![("serena".into(), second_adapter)]),
+        ],
+        SessionPolicy::Optional,
+        OriginPolicy::default(),
+        AdminConfig {
+            token: Some("secret".into()),
+            audit: None,
+        },
+    );
+    let (status, payload) = admin_post(
+        &app,
+        "/admin/recover",
+        Some("secret"),
+        json!({"workspace": alpha.to_string_lossy(), "reason": "operator"}),
+    )
+    .await;
+    // The token is accepted, so this is ambiguity, not an auth failure.
+    assert_eq!(status, StatusCode::CONFLICT, "{payload}");
+    first.stop().await;
+    second.stop().await;
+}
+
+#[tokio::test]
+async fn shared_supervisor_projects_do_not_report_false_admin_ambiguity() {
+    let alpha = temp_dir("admin-shared");
+    let spec = admin_freshness_spec(&alpha, next_test_port());
+    let project_spec = ProjectSpec {
+        backends: vec![(
+            "serena".into(),
+            BackendSpec {
+                kind: BackendKind::Http,
+                url: None,
+                headers: BTreeMap::new(),
+                timeout_seconds: 5.0,
+                workspace_routing: true,
+                allow_insecure_http: false,
+                scope_tags: Vec::new(),
+                allow_unscoped: false,
+                mental_model_ids: Vec::new(),
+                command: None,
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                shared_key: None,
+                supervisor: Some(spec),
+            },
+        )],
+    };
+    let mut cache = AdapterCache::default();
+    let first = build_project_adapters_with_cache("family-a", &project_spec, &mut cache).unwrap();
+    let second = build_project_adapters_with_cache("family-b", &project_spec, &mut cache).unwrap();
+    let app = router_with_admin(
+        [
+            Project::with_backends("family-a", first),
+            Project::with_backends("family-b", second),
+        ],
+        SessionPolicy::Optional,
+        OriginPolicy::default(),
+        AdminConfig {
+            token: Some("secret".into()),
+            audit: None,
+        },
+    );
+    let (status, payload) = admin_post(
+        &app,
+        "/admin/recover",
+        Some("secret"),
+        json!({"workspace": alpha.to_string_lossy(), "reason": "operator"}),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "shared supervisor routes must resolve to one admin target: {payload}"
+    );
+}
+
+#[tokio::test]
+async fn call_metrics_attribute_workspace_upstream_generation_and_outcome() {
+    let alpha = temp_dir("metrics-attribution");
+    let spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let supervisor = Arc::new(
+        SerenaSupervisor::new(
+            &spec,
+            launcher,
+            Arc::new(McpInitializeProbe::new()),
+            Arc::new(SystemClock),
+        )
+        .unwrap(),
+    );
+    let adapter: Arc<dyn engram_mcp::BackendAdapter> = Arc::new(
+        SerenaWorkspaceAdapter::with_supervisor(&spec, Arc::clone(&supervisor), 5.0).unwrap(),
+    );
+    let metrics_dir = plain_temp_dir("metrics-attribution-log");
+    let metrics = Arc::new(MetricsLog::new(metrics_dir.join("gateway-calls.jsonl")));
+    let project = Project::with_backends("family", vec![("serena".into(), adapter)])
+        .with_metrics(metrics.clone());
+    project.prewarm().await;
+    let app = router([project]);
+    let session = initialize(&app, "family", &alpha).await;
+    let (status, _, payload) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+
+    let text = std::fs::read_to_string(metrics.path()).expect("metrics log");
+    let row: Value = serde_json::from_str(text.lines().next().expect("metric row")).unwrap();
+    assert_eq!(row["project"], "family");
+    assert_eq!(row["backend"], "serena");
+    assert_eq!(row["tool"], "find_symbol");
+    assert_eq!(row["workspace"], alpha.to_string_lossy().as_ref());
+    assert!(row["upstream_generation"].is_u64(), "{row}");
+    assert!(row["latency_ms"].is_u64(), "{row}");
+    assert_eq!(row["outcome"], "ok");
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn shutdown_reaps_every_child_and_releases_its_port() {
+    let alpha = temp_dir("shutdown-alpha");
+    let beta = temp_dir("shutdown-beta");
+    let spec = specification(&[alpha.clone(), beta.clone()], next_test_port());
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let supervisor = Arc::new(
+        SerenaSupervisor::new(
+            &spec,
+            launcher,
+            Arc::new(McpInitializeProbe::new()),
+            Arc::new(SystemClock),
+        )
+        .unwrap(),
+    );
+    let adapter: Arc<dyn engram_mcp::BackendAdapter> = Arc::new(
+        SerenaWorkspaceAdapter::with_supervisor(&spec, Arc::clone(&supervisor), 5.0).unwrap(),
+    );
+    let project = Project::with_backends("family", vec![("serena".into(), adapter)]);
+    project.prewarm().await;
+    assert_eq!(supervisor.process_count().await, 2);
+    let endpoint = supervisor
+        .endpoint(alpha.to_str().unwrap())
+        .await
+        .expect("alpha endpoint");
+    let port = endpoint.port().unwrap();
+
+    project.shutdown().await;
+    assert_eq!(supervisor.process_count().await, 0);
+    assert!(supervisor.endpoint(alpha.to_str().unwrap()).await.is_none());
+    let mut released = false;
+    for _ in 0..100 {
+        if port_is_bindable_with_reuse(port) {
+            released = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(released, "shutdown must release port {port}");
+    // Shutdown is idempotent.
+    project.shutdown().await;
 }

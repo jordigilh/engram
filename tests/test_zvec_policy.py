@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import pathlib
 import subprocess
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -89,6 +90,16 @@ def test_query_secrets_cover_underscore_keys_basic_auth_and_uri_userinfo():
         scrubbed = zvec_policy.redact_shadow_value(query, "query")
         assert secret not in scrubbed, (query, scrubbed)
         assert "[redacted-secret]" in scrubbed
+
+
+def test_unterminated_quoted_secret_stays_linear():
+    """A user-controlled query must not trigger catastrophic backtracking."""
+    query = 'password="' + "\\" * 2000
+    started = time.perf_counter()
+
+    zvec_policy.redact_shadow_value(query, "query")
+
+    assert time.perf_counter() - started < 1.0
 
 
 def test_query_secret_masking_does_not_redact_benign_key_or_token_prose():

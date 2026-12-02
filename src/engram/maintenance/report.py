@@ -190,11 +190,13 @@ def extract_mcp_tool_call(block: dict) -> tuple[str, str] | None:
 _ARCHIVE_SUFFIX = re.compile(r"^(\d{8}T\d{6}Z)(?:-(\d+))?$")
 
 
-def _archive_sort_key(path: Path) -> tuple[str, int, str]:
-    match = _ARCHIVE_SUFFIX.search(path.name)
+def _archive_sort_key(candidate: Path, path: Path) -> tuple[str, int, str]:
+    prefix = f"{path.name}."
+    suffix = candidate.name[len(prefix):] if candidate.name.startswith(prefix) else candidate.name
+    match = _ARCHIVE_SUFFIX.match(suffix)
     if match is None:
-        return ("", 0, path.name)
-    return (match.group(1), int(match.group(2) or 0), path.name)
+        return ("", 0, candidate.name)
+    return (match.group(1), int(match.group(2) or 0), candidate.name)
 
 
 def _is_archive_of(candidate: Path, path: Path) -> bool:
@@ -214,7 +216,7 @@ def _jsonl_family(path: Path) -> list[Path]:
             for candidate in path.parent.glob(f"{path.name}.*")
             if candidate.is_file() and _is_archive_of(candidate, path)
         ),
-        key=_archive_sort_key,
+        key=lambda candidate: _archive_sort_key(candidate, path),
     )
     return [*archives, path] if path.exists() else archives
 

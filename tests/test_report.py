@@ -503,3 +503,22 @@ def test_load_jsonl_reads_rotated_archives(tmp_path):
     tools = [entry["tool"] for entry in report.load_jsonl(path, days=7)]
 
     assert tools == ["archived", "active"]
+
+
+def test_load_jsonl_orders_same_second_archive_generations_numerically(tmp_path):
+    import datetime as dt
+
+    path = tmp_path / "gateway-calls.jsonl"
+    now = dt.datetime.now().isoformat()
+    stamp = "20261201T000000Z"
+    for generation in (10, 1, 2):
+        (tmp_path / f"gateway-calls.jsonl.{stamp}-{generation}").write_text(
+            json.dumps({"ts": now, "tool": f"g{generation}"}) + "\n"
+        )
+    (tmp_path / f"gateway-calls.jsonl.{stamp}").write_text(
+        json.dumps({"ts": now, "tool": "g0"}) + "\n"
+    )
+
+    tools = [entry["tool"] for entry in report.load_jsonl(path, days=7)]
+
+    assert tools == ["g0", "g1", "g2", "g10"]

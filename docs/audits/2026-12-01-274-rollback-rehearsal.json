@@ -1,8 +1,8 @@
 {
   "date": "2026-12-01",
   "source": "isolated loopback Hindsight capture; disposable Postgres",
-  "native_binary": "/Users/jgil/.engram/bin/engram-ingest",
-  "python": "/Users/jgil/.engram/venv/bin/python",
+  "native_binary": "~/.engram/bin/engram-ingest",
+  "python": "python3.14",
   "versions": {
     "python": "3.14.6",
     "cocoindex": "1.0.26",
@@ -14,15 +14,15 @@
     "native_rollforward": 0
   },
   "checks": {
-    "python_ids_subset_of_native": true,
+    "python_ids_equal_native": true,
     "same_id_content_matches": true,
     "no_duplicate_ids_per_run": true,
     "no_rollforward_reemit": true
   },
   "timings_seconds": {
-    "native_initial": 0.285,
-    "python_switchback": 2.164,
-    "native_rollforward": 0.161
+    "native_initial": 6.739,
+    "python_switchback": 4.495,
+    "native_rollforward": 0.306
   },
   "document_ids": [
     "rollback-rehearsal--README",
@@ -39,6 +39,15 @@
     "python_files_unchanged": 16,
     "elapsed_seconds": 22,
     "native_rollforward_retains": 0,
-    "duplicate_documents": false
+    "duplicate_documents": false,
+    "memo_invalidated": {
+      "state_moved_aside": true,
+      "python_files_added": 16,
+      "python_elapsed_seconds": 160.9,
+      "elapsed_seconds": 176,
+      "bank_memories_before": 6322,
+      "bank_memories_after": 6322,
+      "duplicate_documents": false
+    }
   }
 }

@@ -26,7 +26,6 @@ import hashlib
 import json
 import os
 import pathlib
-import platform
 import shutil
 import subprocess
 import sys
@@ -118,6 +117,14 @@ def write_config(path: pathlib.Path, root: pathlib.Path, server_url: str, dsn: s
     )
 
 
+def display_path(path: str) -> str:
+    resolved = pathlib.Path(path).resolve()
+    try:
+        return "~/" + resolved.relative_to(pathlib.Path.home()).as_posix()
+    except ValueError:
+        return resolved.name
+
+
 def retains(records: list[dict[str, Any]]) -> dict[str, str]:
     """Map document_id -> content sha256, rejecting duplicate IDs in one run."""
     result: dict[str, str] = {}
@@ -147,11 +154,18 @@ def main() -> None:
         default=os.environ.get("ENGRAM_INGEST_TEST_DATABASE_URL", DEFAULT_DSN),
     )
     parser.add_argument("--python", default=sys.executable)
+    parser.add_argument(
+        "--allow-truncate",
+        action="store_true",
+        help="allow truncating an existing *_test database before the rehearsal",
+    )
     args = parser.parse_args()
 
     database = args.database_url.rsplit("/", 1)[-1].split("?", 1)[0]
-    if "test" not in database:
-        raise SystemExit(f"refusing to truncate non-test database {database!r}")
+    if not database.endswith("_test"):
+        raise SystemExit(f"refusing to touch a database not ending in _test: {database!r}")
+    if not args.allow_truncate:
+        raise SystemExit("refusing to truncate an existing test database without --allow-truncate")
 
     work = args.work_dir.resolve()
     if work.exists():
@@ -160,12 +174,24 @@ def main() -> None:
     docs = work / "docs"
     write_tree(docs)
 
-    subprocess.run(
-        ["psql", args.database_url, "-v", "ON_ERROR_STOP=1", "-c", TRUNCATE],
+    exists = subprocess.run(
+        [
+            "psql",
+            args.database_url,
+            "-tAc",
+            "SELECT to_regclass('engram_ingest.sources') IS NOT NULL",
+        ],
         check=True,
         capture_output=True,
         text=True,
-    )
+    ).stdout.strip()
+    if exists == "t":
+        subprocess.run(
+            ["psql", args.database_url, "-v", "ON_ERROR_STOP=1", "-c", TRUNCATE],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
 
     server = CaptureServer()
     server.start()
@@ -202,6 +228,9 @@ def main() -> None:
         )
         timings["native_initial"] = time.monotonic() - started
         marks["python_before"] = len(server.records)
+        python_state = work / "cocoindex.db"
+        if python_state.exists():
+            shutil.move(str(python_state), str(work / "cocoindex.db.pre-rollback"))
         started = time.monotonic()
         run(
             [
@@ -248,9 +277,10 @@ def main() -> None:
         raise SystemExit("native run emitted no retains")
     if not python:
         raise SystemExit("python run emitted no retains")
-    missing = sorted(set(python) - set(native))
-    if missing:
-        raise SystemExit(f"python emitted IDs native did not: {missing[:5]}")
+    missing_native = sorted(set(python) - set(native))
+    missing_python = sorted(set(native) - set(python))
+    if missing_native or missing_python:
+        raise SystemExit(f"document ID sets differ: python-only={missing_native[:5]} native-only={missing_python[:5]}")
     changed = sorted(
         document_id for document_id in set(python) & set(native) if python[document_id] != native[document_id]
     )
@@ -259,23 +289,23 @@ def main() -> None:
     if rollforward:
         raise SystemExit(f"native roll-forward re-emitted unchanged IDs: {sorted(rollforward)[:5]}")
 
+    version_code = (
+        "import json,platform,cocoindex,sklearn;"
+        "print(json.dumps({'python':platform.python_version(),"
+        "'cocoindex':cocoindex.__version__,'sklearn':sklearn.__version__}))"
+    )
     try:
-        import cocoindex
-        import sklearn
-
-        versions = {
-            "python": platform.python_version(),
-            "cocoindex": cocoindex.__version__,
-            "sklearn": sklearn.__version__,
-        }
-    except ImportError as error:
-        raise SystemExit(f"rehearsal interpreter is missing flow dependencies: {error}")
+        versions = json.loads(
+            subprocess.check_output([args.python, "-c", version_code], text=True, stderr=subprocess.PIPE)
+        )
+    except (subprocess.CalledProcessError, json.JSONDecodeError) as error:
+        raise SystemExit(f"cannot read versions from {args.python}: {error}")
 
     report = {
         "date": "2026-12-01",
         "source": "isolated loopback Hindsight capture; disposable Postgres",
-        "native_binary": str(args.native_binary),
-        "python": args.python,
+        "native_binary": display_path(str(args.native_binary)),
+        "python": display_path(args.python),
         "versions": versions,
         "documents": {
             "native_initial": len(native),
@@ -283,7 +313,7 @@ def main() -> None:
             "native_rollforward": len(rollforward),
         },
         "checks": {
-            "python_ids_subset_of_native": True,
+            "python_ids_equal_native": True,
             "same_id_content_matches": True,
             "no_duplicate_ids_per_run": True,
             "no_rollforward_reemit": True,

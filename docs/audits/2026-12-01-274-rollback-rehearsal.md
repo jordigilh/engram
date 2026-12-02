@@ -40,12 +40,21 @@ drift is recorded as a rollback risk; G6 does not require a reinstall.
 LABEL=io.vectorize.engram-ingest.<project>
 PY_LABEL=io.vectorize.cocoindex.<project>
 BACKUP=~/.engram/runtime/plist-backups-<timestamp>
+COCOINDEX_DB=<project cocoindex_db path>
 
 launchctl bootout "gui/$(id -u)/$LABEL"
+# Invalidate the pre-cutover memo state. A document that returned to content
+# Python had already indexed (A -> native B -> A) would otherwise be skipped,
+# leaving B in Hindsight.
+mv "$COCOINDEX_DB" "$COCOINDEX_DB.pre-rollback-$(date +%Y%m%d-%H%M%S)"
 cp "$BACKUP/$PY_LABEL.plist" ~/Library/LaunchAgents/
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/$PY_LABEL.plist
 launchctl kickstart -k "gui/$(id -u)/$PY_LABEL"
 ```
+
+The moved state is retained for audit; the restored flow re-emits every source
+document under the same stable IDs. Hindsight replaces same-ID content, so the
+re-emit is not a duplicate document.
 
 The Python flow must use the same `projects.toml`, banks, and source roots.
 Remove `code` from any legacy `--apps` list; the cutover plists already select
@@ -74,12 +83,19 @@ plist and venv stay installed until #232 removes them.
 
 ## Isolated rehearsal
 
+Prerequisites: a disposable database whose name ends in `_test` (for example
+`engram_ingest_test`). The native binary migrates an empty database on its first
+run. The harness truncates an existing test ledger only with
+`--allow-truncate`; without it, it refuses before any write.
+
 Command (deployed flow interpreter):
 
 ```bash
+createdb -h localhost -U hindsight engram_ingest_test   # if absent
 ~/.engram/venv/bin/python scripts/rehearse_ingestion_rollback.py \
   --work-dir /tmp/engram-rollback-rehearsal \
-  --output docs/audits/2026-12-01-274-rollback-rehearsal.json
+  --output docs/audits/2026-12-01-274-rollback-rehearsal.json \
+  --allow-truncate
 ```
 
 The harness creates a temporary two-document Markdown tree plus one PDF, a
@@ -95,13 +111,13 @@ Result: **6 documents (5 Markdown chunks + 1 PDF document)**.
 | Native initial retains | 6 |
 | Python switch-back retains | 6 |
 | Native roll-forward retains | **0** |
-| Python IDs ⊆ native IDs | yes |
+| Python and native ID sets are equal | yes |
 | Same-ID content hashes match | yes |
 | Duplicate IDs within one run | none |
 | Native re-emits unchanged content | no |
 
-Timings: native initial 0.29 s, Python switch-back 2.16 s, native roll-forward
-0.16 s (warm model/index; the live service is slower on a cold start).
+Timings: native initial 6.74 s, Python switch-back 4.50 s, native roll-forward
+0.31 s (warm model/index; the live service is slower on a cold start).
 
 ## Live docs-only switch-back
 
@@ -116,6 +132,12 @@ Observed: the docs bank held **6,322** memories before and after; Python
 processed 16 files as **16 unchanged**; no duplicate document IDs appeared; the
 native roll-forward retained 0 files. Elapsed from native stop to native
 running again: **22 s**.
+
+A second live pass used the mandatory memo invalidation: the project's
+`cocoindex_db` was moved aside before Python started. Python then re-emitted all
+16 files (16 added), the docs bank stayed at **6,322**, and the full stop →
+Python → native restore took **176 s** (Python pass 160.9 s). This proves the
+A → native B → A skip cannot survive the runbook's state reset.
 
 This is real service/plist evidence, not only the isolated harness. It does not
 cover issue polling, transcript windows, or the Python `git-sync` app.

@@ -592,8 +592,8 @@ async fn a_read_retries_once_on_no_active_project_and_session_loss() {
         json!({"name_path_pattern": "Foo"}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(payload["result"]["isError"], false);
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(payload["result"]["isError"], false, "{payload}");
     assert_eq!(
         launcher
             .state(alpha.to_str().unwrap())
@@ -642,8 +642,8 @@ async fn a_write_after_session_loss_is_never_replayed() {
         json!({"name_path": "Foo", "new_name": "Bar"}),
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(headers["x-engram-error"], "outcome_unknown");
+    assert_eq!(status, StatusCode::CONFLICT, "{headers:?} {payload}");
+    assert_eq!(headers["x-engram-error"], "outcome_unknown", "{payload}");
     assert_eq!(payload["error"]["data"]["kind"], "outcome_unknown");
     assert_eq!(
         launcher

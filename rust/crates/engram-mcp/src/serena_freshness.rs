@@ -905,9 +905,16 @@ fn canonical_workspace(workspace: &str) -> String {
         .into_owned()
 }
 
+/// Stable per-workspace filename prefix. Matches the git-hook broker and the
+/// Python multiplex (`sha256(workspace).hexdigest()[:16]`) so both sides open
+/// the same barrier and state file.
 pub fn workspace_digest(workspace: &str) -> String {
     let digest = Sha256::digest(workspace.as_bytes());
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    digest
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn run_git(workspace: &Path, arguments: &[&str], timeout: Duration) -> Option<String> {
@@ -1585,6 +1592,11 @@ mod extra_tests {
                 ..Default::default()
             },
         )
+    }
+
+    #[test]
+    fn workspace_digest_matches_the_python_and_hook_filename_prefix() {
+        assert_eq!(workspace_digest("/tmp/ws"), "b011ea26cc731e1a");
     }
 
     #[test]

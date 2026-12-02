@@ -995,7 +995,7 @@ mod tests {
         assert!(!redacted.contains("user:token"));
         assert!(!redacted.contains("abc"));
         assert!(!redacted.contains("xyz"));
-        let header = redact("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.signature");
+        let header = redact("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.signature"); // # notsecret
         assert!(!header.contains("eyJhbGci"), "{header}");
         assert!(header.contains("Authorization: ***"), "{header}");
         let query = redact("https://host/repo?private_token=glpat-secret&x=1");

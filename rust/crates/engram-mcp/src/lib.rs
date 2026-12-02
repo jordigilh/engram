@@ -13,6 +13,7 @@ pub mod metrics;
 pub mod protocol;
 pub mod registry;
 pub mod serena;
+pub mod serena_freshness;
 pub mod server;
 pub mod session;
 pub mod shaping;

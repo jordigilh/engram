@@ -1490,6 +1490,7 @@ mod tests {
                         ready_timeout_s: 30.0,
                         liveness_timeout_s: 15.0,
                         liveness_cache_s: 30.0,
+                        freshness: Default::default(),
                     }),
                 },
             )],

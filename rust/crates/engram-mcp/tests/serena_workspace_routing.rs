@@ -191,6 +191,10 @@ impl ManagedProcess for MockProcess {
     async fn terminate(&mut self) {
         if self.alive {
             self.abort.abort();
+            // Await the aborted server task so the listener is actually
+            // dropped before the supervisor hands the port to a respawn.
+            let handle = std::mem::replace(&mut self.abort, tokio::spawn(async {}));
+            let _ = handle.await;
             self.alive = false;
         }
     }
@@ -285,6 +289,23 @@ fn temp_dir(label: &str) -> std::path::PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&path);
     std::fs::create_dir_all(&path).unwrap();
+    // Freshness admission probes the worktree, so every fixture workspace is a
+    // real git checkout with a resolved HEAD (production workspaces are too).
+    let git = |args: &[&str]| {
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(&path)
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success());
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "init"]);
     std::fs::canonicalize(path).unwrap()
 }
 
@@ -315,6 +336,7 @@ fn specification(roots: &[std::path::PathBuf], port_base: u16) -> SerenaSupervis
         ready_timeout_s: 5.0,
         liveness_timeout_s: 2.0,
         liveness_cache_s: 30.0,
+        freshness: Default::default(),
     }
 }
 
@@ -465,7 +487,9 @@ async fn two_worktrees_get_distinct_upstreams_and_do_not_move_each_other() {
     assert_eq!(payload["result"]["isError"], false);
 
     // Catalog prewarm spawned alpha; beta got its own process and port.
-    assert_eq!(launcher.launch_count(), 2);
+    // Freshness admission may recycle the process once (planned recycle), so
+    // assert distinct endpoints rather than an exact spawn count.
+    assert!(launcher.launch_count() >= 2);
     let alpha_endpoint = supervisor.endpoint(alpha.to_str().unwrap()).await.unwrap();
     let beta_endpoint = supervisor.endpoint(beta.to_str().unwrap()).await.unwrap();
     assert_ne!(alpha_endpoint, beta_endpoint);
@@ -684,6 +708,9 @@ async fn activate_project_is_intercepted_and_project_discovery_is_forwarded() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(payload["result"]["isError"], false);
+    // Freshness admission may have recycled the upstream; read the current
+    // process state after the call.
+    let state = launcher.state(alpha.to_str().unwrap()).unwrap();
     assert!(state
         .calls
         .lock()
@@ -926,4 +953,288 @@ async fn a_write_that_reports_no_active_project_twice_is_not_outcome_unknown() {
             .count(),
         2
     );
+}
+
+// ---------------------------------------------------------------------------
+// Freshness barrier / typed invalidation (#287)
+// ---------------------------------------------------------------------------
+
+fn plain_temp_dir(label: &str) -> std::path::PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "engram-287-{label}-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::canonicalize(path).unwrap()
+}
+
+#[tokio::test]
+async fn a_commit_in_one_worktree_refreshes_only_that_workspace() {
+    let alpha = temp_dir("fresh-alpha");
+    let beta = temp_dir("fresh-beta");
+    let spec = specification(&[alpha.clone(), beta.clone()], next_test_port());
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
+    let session_alpha = initialize(&app, "family", &alpha).await;
+    let session_beta = initialize(&app, "family", &beta).await;
+
+    for (session, workspace, id) in [
+        (&session_alpha, &alpha, 2_u64),
+        (&session_beta, &beta, 3_u64),
+    ] {
+        let (status, _, p) = call_tool(
+            &app,
+            "family",
+            session,
+            Some(workspace),
+            id,
+            "find_symbol",
+            json!({"name_path_pattern": "Foo"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(p["result"]["isError"], false);
+    }
+    let alpha_generation = supervisor.generation(alpha.to_str().unwrap()).await;
+    let beta_generation = supervisor.generation(beta.to_str().unwrap()).await;
+
+    git(&alpha, &["commit", "-q", "--allow-empty", "-m", "change"]);
+    let started = std::time::Instant::now();
+    let (status, _, p) = call_tool(
+        &app,
+        "family",
+        &session_alpha,
+        Some(&alpha),
+        4,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(p["result"]["isError"], false);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "A must refresh within the 30 s acceptance window"
+    );
+    assert_ne!(
+        supervisor.generation(alpha.to_str().unwrap()).await,
+        alpha_generation,
+        "A's process is re-proven after its HEAD moved"
+    );
+    assert_eq!(
+        supervisor.generation(beta.to_str().unwrap()).await,
+        beta_generation,
+        "B's process and generation are untouched"
+    );
+
+    let launches_before_beta = launcher.launch_count();
+    let (status, _, p) = call_tool(
+        &app,
+        "family",
+        &session_beta,
+        Some(&beta),
+        5,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(p["result"]["isError"], false);
+    assert_eq!(
+        launcher.launch_count(),
+        launches_before_beta,
+        "B must not be restarted by A's commit"
+    );
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn a_write_during_a_git_hook_barrier_returns_typed_flushing() {
+    let alpha = temp_dir("barrier-alpha");
+    let barrier_dir = plain_temp_dir("barrier");
+    let mut spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    spec.freshness.barrier_dir = Some(barrier_dir.to_string_lossy().into_owned());
+    spec.freshness.barrier_timeout_s = 0.1;
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
+    let session = initialize(&app, "family", &alpha).await;
+    let (status, _, _) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let lock_path = barrier_dir.join(format!(
+        "{}.lock",
+        engram_mcp::serena_freshness::workspace_digest(alpha.to_str().unwrap())
+    ));
+    let hook = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    use std::os::unix::io::AsRawFd;
+    assert_eq!(
+        unsafe { libc::flock(hook.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+
+    let (status, headers, payload) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        3,
+        "rename_symbol",
+        json!({"name_path": "Foo", "new_name": "Bar"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers["x-engram-error"], "workspace_flushing");
+    assert_eq!(headers["retry-after"], "1");
+    assert_eq!(payload["error"]["code"], -32002);
+    assert_eq!(payload["error"]["data"]["kind"], "workspace_flushing");
+    assert_eq!(
+        payload["error"]["data"]["retryable"], true,
+        "barrier timeout is retryable and never a hung call"
+    );
+    assert_eq!(
+        launcher
+            .state(alpha.to_str().unwrap())
+            .unwrap()
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name == "rename_symbol")
+            .count(),
+        0,
+        "a write must not be dispatched while the hook barrier is held"
+    );
+    unsafe {
+        libc::flock(hook.as_raw_fd(), libc::LOCK_UN);
+    }
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn a_lost_hook_spool_event_is_reconciled_on_the_next_admission() {
+    let alpha = temp_dir("spool-alpha");
+    let spool = plain_temp_dir("spool");
+    let mut spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    spec.freshness.spool_dir = Some(spool.to_string_lossy().into_owned());
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
+    let session = initialize(&app, "family", &alpha).await;
+
+    let begin = spool.join("begin.json");
+    std::fs::write(
+        &begin,
+        json!({
+            "version": 1,
+            "workspace": alpha,
+            "mutation_id": "m1",
+            "transaction_id": "t1",
+            "phase": "begin"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (status, headers, payload) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers["x-engram-error"], "workspace_flushing");
+    assert_eq!(payload["error"]["data"]["kind"], "workspace_flushing");
+    assert!(!begin.exists(), "the drained event is the durable record");
+
+    let completed = spool.join("completed.json");
+    std::fs::write(
+        &completed,
+        json!({
+            "version": 1,
+            "workspace": alpha,
+            "mutation_id": "m1",
+            "transaction_id": "t1",
+            "phase": "ref_committed"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (status, _, payload) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        3,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["result"]["isError"], false);
+    assert!(!completed.exists());
+    assert!(spool.join(".state").is_dir(), "tombstones are persisted");
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn consecutive_reads_without_a_mutation_do_not_recycle_the_upstream() {
+    let alpha = temp_dir("steady-alpha");
+    let spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
+    let session = initialize(&app, "family", &alpha).await;
+    let (status, _, _) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let launches = launcher.launch_count();
+    let generation = supervisor.generation(alpha.to_str().unwrap()).await;
+    for id in 3..6 {
+        let (status, _, payload) = call_tool(
+            &app,
+            "family",
+            &session,
+            Some(&alpha),
+            id,
+            "find_symbol",
+            json!({"name_path_pattern": "Foo"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload["result"]["isError"], false);
+    }
+    assert_eq!(launcher.launch_count(), launches);
+    assert_eq!(
+        supervisor.generation(alpha.to_str().unwrap()).await,
+        generation,
+        "an unchanged worktree must reuse the proven process"
+    );
+    supervisor.stop().await;
 }

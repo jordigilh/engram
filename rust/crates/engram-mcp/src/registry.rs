@@ -51,6 +51,34 @@ pub struct BackendSpec {
     pub supervisor: Option<SerenaSupervisorSpec>,
 }
 
+/// Freshness/barrier settings for the per-workspace Serena supervisor (#287).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SerenaFreshnessSpec {
+    pub settle_s: f64,
+    pub activation_deadline_s: f64,
+    pub queue_timeout_s: f64,
+    pub barrier_timeout_s: f64,
+    pub barrier_dir: Option<String>,
+    pub spool_dir: Option<String>,
+    pub readiness_symbol: Option<String>,
+    pub readiness_file: Option<String>,
+}
+
+impl Default for SerenaFreshnessSpec {
+    fn default() -> Self {
+        Self {
+            settle_s: 0.0,
+            activation_deadline_s: 20.0,
+            queue_timeout_s: 30.0,
+            barrier_timeout_s: 5.0,
+            barrier_dir: None,
+            spool_dir: None,
+            readiness_symbol: None,
+            readiness_file: None,
+        }
+    }
+}
+
 /// Per-workspace Serena supervisor settings. All values are optional in the
 /// registry and default to the Python multiplex's deployed defaults.
 #[derive(Debug, Clone, PartialEq)]
@@ -67,6 +95,7 @@ pub struct SerenaSupervisorSpec {
     pub ready_timeout_s: f64,
     pub liveness_timeout_s: f64,
     pub liveness_cache_s: f64,
+    pub freshness: SerenaFreshnessSpec,
 }
 
 impl SerenaSupervisorSpec {
@@ -476,6 +505,7 @@ fn parse_supervisor(
         }
         None => Some(SerenaSupervisorSpec::DEFAULT_MAX_PROCESSES),
     };
+    let freshness = parse_freshness(project, backend, settings)?;
     Ok(Some(SerenaSupervisorSpec {
         command: template,
         env: parse_headers(project, backend, settings.get("env"))?,
@@ -487,7 +517,105 @@ fn parse_supervisor(
         ready_timeout_s,
         liveness_timeout_s,
         liveness_cache_s,
+        freshness,
     }))
+}
+
+fn parse_freshness(
+    project: &str,
+    backend: &str,
+    settings: &toml::Table,
+) -> Result<SerenaFreshnessSpec, String> {
+    let settle_s = optional_non_negative_f64(
+        project,
+        backend,
+        settings,
+        "settle_s",
+        SerenaFreshnessSpec::default().settle_s,
+    )?;
+    let activation_deadline_s = optional_positive_f64(
+        project,
+        backend,
+        settings,
+        "activation_deadline_s",
+        SerenaFreshnessSpec::default().activation_deadline_s,
+    )?;
+    let queue_timeout_s = optional_positive_f64(
+        project,
+        backend,
+        settings,
+        "queue_timeout_s",
+        SerenaFreshnessSpec::default().queue_timeout_s,
+    )?;
+    let barrier_timeout_s = optional_positive_f64(
+        project,
+        backend,
+        settings,
+        "barrier_timeout_s",
+        SerenaFreshnessSpec::default().barrier_timeout_s,
+    )?;
+    let spool_dir =
+        optional_non_empty_string(project, backend, settings, "invalidation_spool_dir")?;
+    let barrier_dir = optional_non_empty_string(project, backend, settings, "barrier_dir")?
+        .or_else(|| {
+            spool_dir.as_ref().map(|spool| {
+                Path::new(spool)
+                    .join(".barrier")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+        });
+    let readiness_symbol =
+        optional_non_empty_string(project, backend, settings, "readiness_symbol")?;
+    let readiness_file = optional_non_empty_string(project, backend, settings, "readiness_file")?;
+    Ok(SerenaFreshnessSpec {
+        settle_s,
+        activation_deadline_s,
+        queue_timeout_s,
+        barrier_timeout_s,
+        barrier_dir,
+        spool_dir,
+        readiness_symbol,
+        readiness_file,
+    })
+}
+
+fn optional_non_empty_string(
+    project: &str,
+    backend: &str,
+    settings: &toml::Table,
+    key: &str,
+) -> Result<Option<String>, String> {
+    match settings.get(key) {
+        Some(value) => value
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| Some(value.to_string()))
+            .ok_or_else(|| {
+                format!("Backend {project:?}/{backend:?} {key} must be a non-empty string")
+            }),
+        None => Ok(None),
+    }
+}
+
+fn optional_non_negative_f64(
+    project: &str,
+    backend: &str,
+    settings: &toml::Table,
+    key: &str,
+    default: f64,
+) -> Result<f64, String> {
+    match settings.get(key) {
+        Some(value) => value
+            .as_float()
+            .or_else(|| value.as_integer().map(|value| value as f64))
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .ok_or_else(|| {
+                format!("Backend {project:?}/{backend:?} {key} must be a non-negative number")
+            }),
+        None => Ok(default),
+    }
 }
 
 fn optional_u16(
@@ -887,6 +1015,72 @@ allowed_roots = ["/checkout"]
         assert_eq!(supervisor.ready_timeout_s, 30.0);
         assert_eq!(supervisor.liveness_timeout_s, 15.0);
         assert_eq!(supervisor.liveness_cache_s, 30.0);
+    }
+
+    #[test]
+    fn serena_freshness_config_round_trips_and_validates() {
+        let registry = parse(
+            r#"
+[instances.demo.backends.serena]
+kind = "http"
+workspace_routing = true
+command = "/opt/serena"
+args = ["--port", "{port}", "--project", "{workspace}"]
+allowed_roots = ["/checkout"]
+invalidation_spool_dir = "/var/lib/engram/spool"
+settle_s = 0
+activation_deadline_s = 18
+queue_timeout_s = 25
+barrier_timeout_s = 4
+readiness_symbol = "StableSymbol"
+"#,
+        )
+        .unwrap();
+        let freshness = &registry
+            .get("demo")
+            .unwrap()
+            .backend("serena")
+            .unwrap()
+            .supervisor
+            .as_ref()
+            .unwrap()
+            .freshness;
+        assert_eq!(
+            freshness.spool_dir.as_deref(),
+            Some("/var/lib/engram/spool")
+        );
+        assert_eq!(
+            freshness.barrier_dir.as_deref(),
+            Some("/var/lib/engram/spool/.barrier"),
+            "barrier_dir defaults under the spool like the Python multiplex"
+        );
+        assert_eq!(freshness.settle_s, 0.0);
+        assert_eq!(freshness.activation_deadline_s, 18.0);
+        assert_eq!(freshness.queue_timeout_s, 25.0);
+        assert_eq!(freshness.barrier_timeout_s, 4.0);
+        assert_eq!(freshness.readiness_symbol.as_deref(), Some("StableSymbol"));
+
+        for (setting, expected) in [
+            ("settle_s = -1", "settle_s must be a non-negative number"),
+            (
+                "activation_deadline_s = 0",
+                "activation_deadline_s must be a positive number",
+            ),
+            (
+                "invalidation_spool_dir = \" \"",
+                "invalidation_spool_dir must be a non-empty string",
+            ),
+            (
+                "readiness_file = \"\"",
+                "readiness_file must be a non-empty string",
+            ),
+        ] {
+            let error = parse(&format!(
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{{port}}\"]\nallowed_roots=[\"/checkout\"]\n{setting}\n"
+            ))
+            .unwrap_err();
+            assert!(error.contains(expected), "{setting}: {error}");
+        }
     }
 
     #[test]

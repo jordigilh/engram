@@ -309,6 +309,16 @@ Landed:
   project" or a pre-dispatch HTTP 408/425/429, never replays a write after
   uncertain dispatch, and reaps process groups on eviction/stop. The `url` relay remains as the
   rollback path; the Python multiplex is not required for the 17-tool path.
+- **Rust freshness slice (#287)**: `rust/crates/engram-mcp/src/serena_freshness.rs`
+  ports the per-workspace epoch/CAS state machine, FIFO admission gate, bounded
+  worktree probe, shared `flock` write barrier, post-call settle
+  (`workspace_flushing` for reads, `outcome_unknown` for writes), runtime
+  generation fencing, and durable spool-event drain/tombstones. The adapter
+  drains the spool at startup for authorized roots and on every admission,
+  recycles a workspace through the supervisor before a readiness proof, and
+  returns the Python `-32002` payloads/status codes unchanged. Differential
+  tests run the Python state machine and the Rust state machine over the same
+  admission/settle/abort matrix.
 - `src/engram/pipeline/serena_workspaces.py`: per-workspace epoch state, FIFO
   admission gate, worktree probe (deadline + process-group cleanup), typed
   busy exceptions, read-only allowlist, spool drain, shared/exclusive write

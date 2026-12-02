@@ -31,24 +31,27 @@ use url::Url;
 use crate::backend::{BackendAdapter, BackendError};
 use crate::error::TypedError;
 use crate::registry::SerenaSupervisorSpec;
+use crate::serena_freshness::{
+    busy_to_backend, drain_spool_for_authorized, GitWorktreeProbe, WorkspaceRuntime,
+    WorkspaceRuntimeConfig, WorktreeProbe,
+};
 
 pub const WORKSPACE_QUERY_PARAMETER: &str = "workspace";
 pub const AUTH_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DEFAULT_READY_POLL: Duration = Duration::from_millis(50);
 pub const TERMINATE_GRACE: Duration = Duration::from_secs(5);
 
-/// Serena tools that may be retried after an upstream session loss. Everything
-/// else is treated as a write and never replayed (issue #287 adds the typed
-/// invalidation fence around them).
-const SERENA_READ_ONLY_TOOLS: [&str; 9] = [
+/// Serena tools that may be retried after an upstream session loss and whose
+/// post-call epoch drift is a retryable `workspace_flushing`. This is the
+/// Python `serena_workspaces.READ_ONLY_TOOLS` intersection with the exposed
+/// 17-tool catalog. Everything else is treated as a write and never replayed.
+const SERENA_READ_ONLY_TOOLS: [&str; 7] = [
     "search_for_pattern",
     "get_symbols_overview",
     "find_symbol",
     "find_referencing_symbols",
     "find_implementations",
-    "find_declaration",
     "get_diagnostics_for_file",
-    "list_queryable_projects",
     "query_project",
 ];
 
@@ -577,6 +580,12 @@ pub struct SerenaLease {
     released: bool,
 }
 
+impl SerenaLease {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
 impl Drop for SerenaLease {
     fn drop(&mut self) {
         if self.released {
@@ -1042,6 +1051,21 @@ impl SerenaSupervisor {
         Some(entry.url.clone())
     }
 
+    /// Current live runtime generation without spawning a process. Returns
+    /// `None` when no process exists or the supervised process has exited.
+    /// Used by the freshness layer to detect a recycle/respawn on admission.
+    pub async fn generation(&self, workspace: &str) -> Option<u64> {
+        let key = normalize_path(Path::new(workspace))
+            .to_string_lossy()
+            .into_owned();
+        let mut state = self.state.lock().await;
+        let entry = state.processes.get_mut(&key)?;
+        if entry.process.has_exited() {
+            return None;
+        }
+        Some(entry.generation)
+    }
+
     pub async fn evict_idle(&self) -> Vec<String> {
         let now = self.clock.now();
         let stale: Vec<(String, Entry)> = {
@@ -1209,6 +1233,12 @@ pub struct SerenaWorkspaceAdapter {
     timeout: Duration,
     tools: Mutex<Option<Vec<Value>>>,
     activation_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
+    freshness: WorkspaceRuntimeConfig,
+    freshness_probe: Arc<dyn WorktreeProbe>,
+    readiness_symbol: Option<String>,
+    readiness_file: Option<String>,
+    runtimes: StdMutex<HashMap<String, Arc<WorkspaceRuntime>>>,
+    generations: StdMutex<HashMap<String, u64>>,
 }
 
 impl SerenaWorkspaceAdapter {
@@ -1231,7 +1261,15 @@ impl SerenaWorkspaceAdapter {
             .timeout(Duration::from_secs_f64(timeout_seconds))
             .build()
             .map_err(|error| format!("cannot build Serena HTTP client: {error}"))?;
-        Ok(Self {
+        let freshness = WorkspaceRuntimeConfig {
+            settle_s: spec.freshness.settle_s,
+            activation_deadline_s: spec.freshness.activation_deadline_s,
+            queue_timeout_s: spec.freshness.queue_timeout_s,
+            barrier_timeout_s: spec.freshness.barrier_timeout_s,
+            barrier_dir: spec.freshness.barrier_dir.as_deref().map(expand_home),
+            spool_dir: spec.freshness.spool_dir.as_deref().map(expand_home),
+        };
+        let adapter = Self {
             supervisor,
             authorizer,
             catalog_workspace,
@@ -1240,7 +1278,178 @@ impl SerenaWorkspaceAdapter {
             timeout: Duration::from_secs_f64(timeout_seconds),
             tools: Mutex::new(None),
             activation_locks: StdMutex::new(HashMap::new()),
-        })
+            freshness,
+            freshness_probe: Arc::new(GitWorktreeProbe),
+            readiness_symbol: spec.freshness.readiness_symbol.clone(),
+            readiness_file: spec.freshness.readiness_file.clone(),
+            runtimes: StdMutex::new(HashMap::new()),
+            generations: StdMutex::new(HashMap::new()),
+        };
+        adapter.drain_spool_on_startup();
+        Ok(adapter)
+    }
+
+    fn runtime_for(&self, workspace: &str) -> Arc<WorkspaceRuntime> {
+        let mut runtimes = self
+            .runtimes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(runtimes.entry(workspace.to_string()).or_insert_with(|| {
+            Arc::new(WorkspaceRuntime::new(
+                workspace,
+                Arc::clone(&self.freshness_probe),
+                self.freshness.clone(),
+            ))
+        }))
+    }
+
+    /// Test/deployment seam for the worktree probe. The default is the real
+    /// bounded git probe.
+    pub fn with_worktree_probe(mut self, probe: Arc<dyn WorktreeProbe>) -> Self {
+        self.freshness_probe = probe;
+        self.runtimes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self
+    }
+
+    fn drain_spool_on_startup(&self) {
+        let Some(directory) = &self.freshness.spool_dir else {
+            return;
+        };
+        let roots = self.authorizer.roots().to_vec();
+        let applied = drain_spool_for_authorized(directory, &roots, &mut |workspace| {
+            self.runtime_for(workspace)
+        });
+        if applied > 0 {
+            eprintln!("engram-mcp: drained {applied} startup Serena invalidation event(s)");
+        }
+    }
+
+    /// Reconcile a supervisor recycle/respawn with this workspace's runtime
+    /// generation so a lost upstream clears readiness before serving.
+    async fn reconcile_generation(
+        &self,
+        runtime: &WorkspaceRuntime,
+        workspace: &str,
+    ) -> Result<(), BackendError> {
+        let current = self.supervisor.generation(workspace).await;
+        let mut generations = self
+            .generations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = generations.get(workspace).copied();
+        match current {
+            Some(generation) => {
+                if previous.is_some_and(|previous| previous != generation) {
+                    runtime.runtime_lost();
+                }
+                generations.insert(workspace.to_string(), generation);
+            }
+            None => {
+                if previous.is_some() {
+                    // The supervised process exited since the last admission.
+                    runtime.runtime_lost();
+                }
+                generations.remove(workspace);
+            }
+        }
+        Ok(())
+    }
+
+    async fn remember_generation(&self, workspace: &str) {
+        let current = self.supervisor.generation(workspace).await;
+        let mut generations = self
+            .generations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match current {
+            Some(generation) => {
+                generations.insert(workspace.to_string(), generation);
+            }
+            None => {
+                generations.remove(workspace);
+            }
+        }
+    }
+
+    /// A lease that resolves to a different process generation means the
+    /// supervisor recycled the upstream mid-call. Clear readiness immediately
+    /// so the post-call settle never returns a result from an unproven runtime.
+    fn observe_generation(&self, runtime: &WorkspaceRuntime, workspace: &str, generation: u64) {
+        let previous = self
+            .generations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(workspace.to_string(), generation);
+        if previous.is_some_and(|previous| previous != generation) {
+            runtime.runtime_lost();
+        }
+    }
+
+    async fn prepare_workspace(
+        &self,
+        runtime: &WorkspaceRuntime,
+        workspace: &str,
+    ) -> Result<(), String> {
+        let recycled = self.supervisor.recycle(workspace).await;
+        if recycled {
+            runtime.runtime_lost();
+        }
+        let (url, _lease) = self
+            .supervisor
+            .lease(workspace)
+            .await
+            .map_err(|error| error.message())?;
+        if self.readiness_symbol.is_some() || self.readiness_file.is_some() {
+            self.readiness_call(&url, workspace)
+                .await
+                .map_err(|error| error.message)?;
+        }
+        if self.freshness.settle_s > 0.0 {
+            tokio::time::sleep(Duration::from_secs_f64(self.freshness.settle_s)).await;
+        }
+        self.remember_generation(workspace).await;
+        Ok(())
+    }
+
+    async fn readiness_call(&self, url: &Url, workspace: &str) -> Result<(), UpstreamFailure> {
+        let (name, arguments) = if let Some(symbol) = &self.readiness_symbol {
+            (
+                "find_symbol",
+                json!({"name_path_pattern": symbol, "depth": 0}),
+            )
+        } else if let Some(file) = &self.readiness_file {
+            ("get_symbols_overview", json!({"relative_path": file}))
+        } else {
+            return Ok(());
+        };
+        match self
+            .call_once(url, workspace, name, arguments, self.activation_required)
+            .await?
+        {
+            UpstreamResponse::Ok(result)
+                if result.get("isError").and_then(Value::as_bool) != Some(true) =>
+            {
+                Ok(())
+            }
+            UpstreamResponse::Ok(result) => Err(UpstreamFailure::before_dispatch(format!(
+                "{name} readiness probe failed: {}",
+                result_message(&result)
+            ))),
+            UpstreamResponse::NoActiveProject(result) => {
+                Err(UpstreamFailure::before_dispatch(format!(
+                    "{name} readiness probe had no active project: {}",
+                    result_message(&result)
+                )))
+            }
+            UpstreamResponse::SessionLost(message)
+            | UpstreamResponse::Failed(message)
+            | UpstreamResponse::FailedDefinitive(message) => {
+                Err(UpstreamFailure::before_dispatch(message))
+            }
+        }
     }
 
     pub fn authorizer(&self) -> Arc<SerenaWorkspaceAuthorizer> {
@@ -1502,24 +1711,82 @@ impl SerenaWorkspaceAdapter {
         if name == "activate_project" {
             return Ok(intercept_activate_project(workspace));
         }
+        let read_only = is_serena_read_only_tool(name);
+        let runtime = self.runtime_for(workspace);
+        self.reconcile_generation(&runtime, workspace).await?;
+        runtime.drain_spool();
+
+        let mut admission = runtime.admit().await.map_err(busy_to_backend)?;
+        if runtime.needs_refresh(&admission) {
+            let prepare = self.prepare_workspace(&runtime, workspace);
+            runtime
+                .ensure_ready(&mut admission, prepare)
+                .await
+                .map_err(busy_to_backend)?;
+        } else {
+            runtime
+                .check_reconciled(&admission)
+                .map_err(busy_to_backend)?;
+        }
+
+        // A write holds the shared git barrier across dispatch. Git hooks hold
+        // the exclusive side, so a checkout cannot start between the freshness
+        // recheck and the write.
+        let barrier = if read_only {
+            None
+        } else {
+            Some(
+                runtime
+                    .acquire_write_barrier(&mut admission)
+                    .await
+                    .map_err(busy_to_backend)?,
+            )
+        };
+        let outcome = self
+            .forward_scoped(&runtime, workspace, name, arguments, read_only)
+            .await;
+        drop(barrier);
+
+        match outcome {
+            Ok(value) => {
+                runtime
+                    .finish(&admission, read_only)
+                    .await
+                    .map_err(busy_to_backend)?;
+                Ok(value)
+            }
+            // A definite/uncertain upstream failure propagates as-is; Python
+            // does not run the settle proof after a raised forward.
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn forward_scoped(
+        &self,
+        runtime: &WorkspaceRuntime,
+        workspace: &str,
+        name: &str,
+        arguments: Value,
+        read_only: bool,
+    ) -> Result<Value, BackendError> {
         // Project-agnostic tools name their target in their own arguments and
         // never need the process's active project (Python forwards them
         // untouched).
         let project_agnostic = matches!(name, "query_project" | "list_queryable_projects");
-        let read_only = is_serena_read_only_tool(name);
         let mut attempts = 0;
         loop {
             attempts += 1;
             // Re-lease for every attempt: a retry must resolve the current
             // endpoint for this workspace, never reuse a URL whose process
             // exited and whose port may now belong to another workspace.
-            let (url, _lease) = self.supervisor.lease(workspace).await.map_err(|error| {
+            let (url, lease) = self.supervisor.lease(workspace).await.map_err(|error| {
                 BackendError::transient(format!(
                     "could not start Serena for {workspace}: {}",
                     error.message()
                 ))
                 .typed(TypedError::flushing().in_workspace(workspace.to_string()))
             })?;
+            self.observe_generation(runtime, workspace, lease.generation());
             let outcome = if self.activation_required && !project_agnostic {
                 let lock = self.activation_lock(workspace);
                 let _guard = lock.lock().await;
@@ -1978,6 +2245,7 @@ mod tests {
             ready_timeout_s: 1.0,
             liveness_timeout_s: 1.0,
             liveness_cache_s: 5.0,
+            freshness: Default::default(),
         }
     }
 
@@ -2318,6 +2586,30 @@ mod tests {
     }
 
     #[test]
+    fn read_only_allowlist_matches_the_python_freshness_contract() {
+        for name in [
+            "search_for_pattern",
+            "get_symbols_overview",
+            "find_symbol",
+            "find_referencing_symbols",
+            "find_implementations",
+            "get_diagnostics_for_file",
+            "query_project",
+        ] {
+            assert!(is_serena_read_only_tool(name), "{name} must be retry-safe");
+        }
+        for name in [
+            "find_declaration",
+            "list_queryable_projects",
+            "rename_symbol",
+            "replace_content",
+            "unknown_future_tool",
+        ] {
+            assert!(!is_serena_read_only_tool(name), "{name} is a write");
+        }
+    }
+
+    #[test]
     fn parses_the_serena_internal_session_id() {
         let text = "Your Serena session id is `abc-123_XY.z`; use it for activation";
         assert_eq!(
@@ -2531,6 +2823,8 @@ mod tests {
         async fn terminate(&mut self) {
             if self.alive {
                 self.abort.abort();
+                let handle = std::mem::replace(&mut self.abort, tokio::spawn(async {}));
+                let _ = handle.await;
                 self.alive = false;
             }
         }
@@ -2565,10 +2859,12 @@ mod tests {
             )
             .unwrap(),
         );
-        (
-            Arc::new(SerenaWorkspaceAdapter::with_supervisor(&settings, supervisor, 2.0).unwrap()),
-            launcher,
-        )
+        let adapter = SerenaWorkspaceAdapter::with_supervisor(&settings, supervisor, 2.0)
+            .unwrap()
+            .with_worktree_probe(Arc::new(crate::serena_freshness::ScriptedProbe::new(
+                Vec::new(),
+            )));
+        (Arc::new(adapter), launcher)
     }
 
     #[tokio::test]

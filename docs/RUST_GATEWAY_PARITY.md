@@ -53,7 +53,7 @@ These have no Python test but pin behavior the migration must preserve:
 1. Shadow run completed: 22/22 catalogs matched and representative calls were
    byte-identical (`docs/RUST_GATEWAY_SHADOW_RUN.md`).
 2. Cutover executed: `engram-mcp` serves `:8898`; Python is rollback only
-   (`docs/RUST_GATEWAY_CUTOVER.md`).
+  .
 3. Serena `search_for_pattern` overflow shaping is deferred to #213.
 4. Deleting the Python code is blocked on #212, #213, #214, #215 and the
    Hindsight proxy cutover; tracked in #232.

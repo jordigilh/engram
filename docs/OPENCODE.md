@@ -340,10 +340,10 @@ checkout is authorized dynamically from the session when it belongs to the
 current project; family roots also authorize their registered linked worktrees,
 so ephemeral OpenChamber paths do not need to be listed individually. Use
 `aggregateRoots` only for explicitly managed non-Git aggregate indexes. This is
-separate from Serena's project mount: a route such as
-`/mcp/kubernaut-operator` remains pinned to `kubernaut-operator`, so
-cross-repository reads should use root-scoped Engram code search rather than
-attempting `activate_project("kubernaut")` on that mount.
+separate from Serena's project mount: a route such as `/mcp/<project>` stays
+pinned to that project, so cross-repository reads should use root-scoped Engram
+code search rather than attempting `activate_project(<other-project>)` on that
+mount.
 
 `familyRoots` controls the OpenCode plugin's preflight gate. The gateway's
 independent backend root policy must also expose the same canonical roots when
@@ -459,8 +459,7 @@ routes when one checkout switches between release lines:
 
 For a project with no separate release route, omit `branchRoutes`; the exact
 directory-name route is used for every branch. Projects that publish separate
-release routes should list those routes explicitly. The Kubernaut RCA release
-policy is documented separately in [Kubernaut RCA MCP](KUBERNAUT_RCA_MCP.md).
+release routes should list those routes explicitly.
 
 Without `branchRoutes`, the plugin deliberately keeps the exact directory-name
 route and never invents a route the gateway may not expose. Codex users can use
@@ -532,13 +531,13 @@ remain disabled until that deployment decision is made.
 
 ## Hybrid Examples
 
-These are the intended patterns for the currently onboarded families:
+These are the intended patterns, using this repository as the example:
 
 | Workspace | Explicit gateway route | Plugin identity |
 | --- | --- | --- |
-| Kubernaut | `/mcp/kubernaut` | `family: kubernaut`; release branches map to registered aliases |
-| Praxis | `/mcp/praxis` or the repository-specific `/mcp/praxis-*` route | `family: praxis`; repository mappings handle route-name exceptions |
-| DCM | `/mcp/dcm` | `family: dcm`; the `dcm-project` umbrella directory maps to `project: dcm` |
+| `engram` checkout | `/mcp/engram` | `family: engram`; the checkout directory name is the default route |
+| Sibling checkout of the same family | `/mcp/<route>` | `family: <family>`; `repositories.directories` maps the directory name to the route |
+| Umbrella directory holding several repositories | `/mcp/<route>` | `family: <family>`; the umbrella directory maps to `project: <project>` |
 
 The explicit `mcp.servers.engram` route remains in each workspace's
 `opencode.json` or `.mcp.json`.

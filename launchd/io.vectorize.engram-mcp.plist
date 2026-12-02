@@ -5,8 +5,7 @@
     <key>Label</key>
     <string>io.vectorize.engram-mcp</string>
     <!-- Rust replacement for io.vectorize.engram-gateway-native. Keep the
-         Python plist installed but unloaded until the rollout is accepted;
-         see docs/RUST_GATEWAY_CUTOVER.md for the switch and rollback. -->
+         Python plist installed but unloaded until the rollout is accepted. -->
     <key>ProgramArguments</key>
     <array>
         <string>__HOME__/.engram/bin/engram-mcp</string>

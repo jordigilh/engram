@@ -83,8 +83,10 @@ Implemented:
   `readiness_file`. Freshness admission/probing is enabled only when
   `invalidation_spool_dir` is configured (matching the Python multiplex), and
   enabling it requires `readiness_symbol` or `readiness_file`; startup fails
-  closed otherwise. A planned supervisor recycle maps to a runtime-generation
-  bump so a lost upstream is never served as ready.
+  closed otherwise. `activation_deadline_s` is floored to
+  `ready_timeout_s + 5 s` so a cold spawn is never cancelled before the
+  supervisor's own budget. A planned supervisor recycle maps to a
+  runtime-generation bump so a lost upstream is never served as ready.
 - Typed `-32002` envelopes: upstream `workspace_unbound` (409) and
   `workspace_flushing` (503 + `Retry-After`) are relayed unchanged;
   `outcome_unknown` (409, non-retryable) is gateway-owned for

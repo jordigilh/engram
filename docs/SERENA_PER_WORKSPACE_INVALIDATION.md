@@ -319,7 +319,9 @@ Landed:
   returns the Python `-32002` payloads/status codes unchanged. Like Python,
   freshness admission is enabled only when `invalidation_spool_dir` is
   configured, and enabling it requires `readiness_symbol` or `readiness_file`.
-  Differential tests run the Python state machine and the Rust state machine
+  The Rust activation deadline is floored to the supervisor spawn budget
+  (`ready_timeout_s + terminate grace`) so a cold start cannot be cancelled
+  and retried forever. Differential tests run the Python state machine and the Rust state machine
   over the same admission/settle/abort matrix.
 - `src/engram/pipeline/serena_workspaces.py`: per-workspace epoch state, FIFO
   admission gate, worktree probe (deadline + process-group cleanup), typed

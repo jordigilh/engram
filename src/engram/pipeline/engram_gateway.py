@@ -1111,7 +1111,7 @@ async def handle_tools_call(
     elif backend_key == "serena" and raw_name == "search_for_pattern":
         result = _serena_pattern_result(result)
     result_text = _extract_result_text(result)
-    _log_gateway_call(
+    await _log_gateway_call_async(
         project=project, backend=backend_key, tool=tool_name,
         is_error=bool(result.get("isError")),
         result_chars=len(result_text),

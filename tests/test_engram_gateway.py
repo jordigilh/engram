@@ -27,6 +27,7 @@ import asyncio
 import json
 import pathlib
 import subprocess
+import threading
 from datetime import datetime, timedelta, timezone
 
 from engram.pipeline.log_rotation import RetentionPolicy, family_files
@@ -1347,6 +1348,27 @@ class TestGatewayCallMetricsLogging:
 
         lines = log_path.read_text().strip().splitlines()
         assert len(lines) == 2
+
+    def test_success_path_logging_offloads_off_the_event_loop(
+        self, engram_gateway, tmp_path, monkeypatch
+    ):
+        """Rotation/compaction must not run on the MCP event loop."""
+        log_path = tmp_path / "gateway-calls.jsonl"
+        monkeypatch.setattr(engram_gateway, "GATEWAY_CALLS_LOG", log_path)
+        worker_threads: list[int] = []
+        monkeypatch.setattr(
+            engram_gateway,
+            "_log_gateway_call",
+            lambda **kwargs: worker_threads.append(threading.get_ident()),
+        )
+        docs = FakeAdapter(call_results={"recall": {"content": [], "isError": False}})
+        catalog = {"docs_recall": ("docs", "recall")}
+        message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "docs_recall", "arguments": {}}}
+
+        asyncio.run(engram_gateway.handle_tools_call(message, catalog, {"docs": docs}))
+
+        assert worker_threads
+        assert worker_threads[0] != threading.get_ident()
 
     def test_sustained_calls_stay_within_injected_size_and_age_bounds(
         self, engram_gateway, tmp_path, monkeypatch

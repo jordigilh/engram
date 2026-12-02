@@ -49,6 +49,7 @@ from pathlib import Path
 # here -- no importlib.util isolated-exec needed.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 from engram.pipeline import nightly_learn as nl  # noqa: E402
+from engram.pipeline.log_rotation import RetentionPolicy  # noqa: E402
 
 # (hour, minute) the nightly launchd job is scheduled to start, per
 # ~/Library/LaunchAgents/io.vectorize.hindsight.nightly.plist.
@@ -185,17 +186,29 @@ def main():
         with open(nl.EFFECTIVENESS_LOG) as f:
             pre_backfill_line_count = sum(1 for _ in f)
 
-    for project in ("kubernaut",):
-        suffix = nl.PROJECT_CONFIGS[project]["log_suffix"]
-        print(f"\n=== {project} ===")
-        d = since
-        while d <= until:
-            path = nl.LOG_DIR / f"{d.isoformat()}{suffix}.json"
-            backfill_one(project, path, args.dry_run)
-            d += timedelta(days=1)
+    # A backfill is a maintenance exception: keep history for the duration of
+    # the run so an in-place retention compaction cannot invalidate the
+    # pre-run line count used by dedupe. New records still carry `ts` and are
+    # normally aged from the next nightly run onward.
+    original_policy = nl.EFFECTIVENESS_LOG_POLICY
+    nl.EFFECTIVENESS_LOG_POLICY = RetentionPolicy(
+        max_family_bytes=max(original_policy.max_family_bytes, 10 * 1024 * 1024 * 1024),
+        retention_days=max(original_policy.retention_days, 36_500),
+    )
+    try:
+        for project in ("kubernaut",):
+            suffix = nl.PROJECT_CONFIGS[project]["log_suffix"]
+            print(f"\n=== {project} ===")
+            d = since
+            while d <= until:
+                path = nl.LOG_DIR / f"{d.isoformat()}{suffix}.json"
+                backfill_one(project, path, args.dry_run)
+                d += timedelta(days=1)
 
-    if not args.dry_run:
-        dedupe_effectiveness_log(since, until, pre_backfill_line_count, pre_inode)
+        if not args.dry_run:
+            dedupe_effectiveness_log(since, until, pre_backfill_line_count, pre_inode)
+    finally:
+        nl.EFFECTIVENESS_LOG_POLICY = original_policy
 
 
 if __name__ == "__main__":

@@ -58,7 +58,7 @@ _CREDENTIAL_KEY = (
     r"secret(?:[_-][A-Za-z0-9]+)*|password|passwd|pwd)"
     # Camel-case keys are matched case-sensitively so a benign word such as
     # "monkey" cannot be mistaken for a credential key.
-    r"|[a-z0-9]+(?:(?-i:Password|Secret|Token|Key|ApiKey|AccessToken))"
+    r"|[a-z0-9]+(?:(?-i:Password|Passwd|Pwd|Secret|Token|Key|ApiKey|AccessToken))"
 )
 _QUOTED_ASSIGNMENT = (
     r"(?i)(?<![A-Za-z0-9])("

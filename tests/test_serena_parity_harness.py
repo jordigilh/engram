@@ -370,6 +370,13 @@ def test_free_port_returns_a_bindable_port() -> None:
     assert 0 < port < 65536
 
 
+def test_free_ports_are_distinct() -> None:
+    ports = parity._free_ports(4)
+
+    assert len(set(ports)) == 4
+    assert all(0 < port < 65536 for port in ports)
+
+
 def test_main_refuses_a_missing_binary(tmp_path: pathlib.Path, capsys) -> None:
     with pytest.raises(SystemExit):
         parity.main(["--rust-binary", str(tmp_path / "missing")])

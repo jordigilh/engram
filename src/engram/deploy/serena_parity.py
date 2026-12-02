@@ -440,9 +440,21 @@ def build_report(
 
 def free_port() -> int:
     """Reserve a currently free loopback port for a test server."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+    return _free_ports(1)[0]
+
+
+def _free_ports(count: int) -> list[int]:
+    """Reserve ``count`` distinct free ports by holding all sockets at once."""
+    sockets: list[socket.socket] = []
+    try:
+        for _ in range(count):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.bind(("127.0.0.1", 0))
+            sockets.append(sock)
+        return [int(sock.getsockname()[1]) for sock in sockets]
+    finally:
+        for sock in sockets:
+            sock.close()
 
 
 def _post(
@@ -751,10 +763,7 @@ def run_harness(  # pragma: no cover - live subprocess orchestration
             marker = str(root)
             workspace = root / "workspace"
             workspace.mkdir()
-            python_port = free_port()
-            rust_port = free_port()
-            python_base = free_port()
-            rust_base = free_port()
+            python_port, python_base, rust_port, rust_base = _free_ports(4)
             config = root / "native-instances.toml"
             _rust_config(config, project, workspace, rust_base, fixture)
             python_process = subprocess.Popen(

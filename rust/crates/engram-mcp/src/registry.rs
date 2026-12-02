@@ -517,13 +517,21 @@ fn optional_positive_f64(
     default: f64,
 ) -> Result<f64, String> {
     match settings.get(key) {
-        Some(value) => value
-            .as_float()
-            .or_else(|| value.as_integer().map(|value| value as f64))
-            .filter(|value| value.is_finite() && *value > 0.0)
-            .ok_or_else(|| {
-                format!("Backend {project:?}/{backend:?} {key} must be a positive number")
-            }),
+        Some(value) => {
+            let value = value
+                .as_float()
+                .or_else(|| value.as_integer().map(|value| value as f64))
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .ok_or_else(|| {
+                    format!("Backend {project:?}/{backend:?} {key} must be a positive number")
+                })?;
+            if std::time::Duration::try_from_secs_f64(value).is_err() {
+                return Err(format!(
+                    "Backend {project:?}/{backend:?} {key} must be a usable duration"
+                ));
+            }
+            Ok(value)
+        }
         None => Ok(default),
     }
 }
@@ -923,6 +931,14 @@ allowed_roots = ["/checkout"]
             (
                 "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/c\"]\nmax_processes=0\n",
                 "max_processes",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/c\"]\nready_timeout_s=1e30\n",
+                "ready_timeout_s must be a usable duration",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/c\"]\nliveness_timeout_s=1e30\n",
+                "liveness_timeout_s must be a usable duration",
             ),
             (
                 "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\",\"--project\",\"/fixed/checkout\"]\nallowed_roots=[\"/c\"]\n",

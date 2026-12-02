@@ -1615,11 +1615,9 @@ impl SerenaWorkspaceAdapter {
                     status.as_u16()
                 )));
             }
-            let result = match parse_body(&body) {
-                Ok(payload) => payload.get("result").cloned().unwrap_or_else(|| json!({})),
-                Err(message) => {
-                    return Err(BackendError::permanent(message));
-                }
+            let result = match parse_rpc(&body, request_id, "tools/list") {
+                Ok(result) => result,
+                Err(failure) => return Err(BackendError::permanent(failure.message)),
             };
             tools.extend(
                 result
@@ -2414,6 +2412,7 @@ mod tests {
     struct ScriptState {
         responses: Arc<StdMutex<std::collections::VecDeque<ScriptedResponse>>>,
         posts: Arc<AtomicUsize>,
+        deletes: Arc<AtomicUsize>,
     }
 
     async fn scripted_post(
@@ -2468,7 +2467,10 @@ mod tests {
         rewrite(body).unwrap_or_else(|| body.to_string())
     }
 
-    async fn scripted_delete() -> axum::http::StatusCode {
+    async fn scripted_delete(
+        axum::extract::State(state): axum::extract::State<ScriptState>,
+    ) -> axum::http::StatusCode {
+        state.deletes.fetch_add(1, Ordering::SeqCst);
         axum::http::StatusCode::OK
     }
 
@@ -2483,6 +2485,7 @@ mod tests {
                 state: ScriptState {
                     responses: Arc::new(StdMutex::new(responses.into())),
                     posts: Arc::new(AtomicUsize::new(0)),
+                    deletes: Arc::new(AtomicUsize::new(0)),
                 },
                 next_pid: AtomicU32::new(900),
             })
@@ -3189,6 +3192,14 @@ mod tests {
             FakeClock::new()
         )
         .is_err());
+        settings.ready_timeout_s = 1e30;
+        assert!(SerenaSupervisor::new(
+            &settings,
+            FakeLauncher::new(),
+            Arc::new(FakeProbe::default()),
+            FakeClock::new()
+        )
+        .is_err());
         settings.ready_timeout_s = 1.0;
         settings.liveness_timeout_s = f64::INFINITY;
         assert!(SerenaSupervisor::new(
@@ -3198,5 +3209,42 @@ mod tests {
             FakeClock::new()
         )
         .is_err());
+    }
+    #[tokio::test]
+    async fn a_failed_initialized_notification_still_deletes_the_upstream_session() {
+        let (adapter, launcher) = scripted_adapter(vec![ok(1, json!({})), raw(500, "")]).await;
+        let error = adapter.list_tools().await.unwrap_err();
+        assert!(
+            error.message.contains("initialized notification"),
+            "{error:?}"
+        );
+        for _ in 0..50 {
+            if launcher.state.deletes.load(Ordering::SeqCst) > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("upstream session was not deleted after notification failure");
+    }
+
+    #[tokio::test]
+    async fn a_tools_list_error_does_not_poison_the_catalog_cache() {
+        let (adapter, _) = scripted_adapter(vec![
+            ok(1, json!({})),
+            raw(202, ""),
+            raw(
+                200,
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32000,\"message\":\"boom\"}}",
+            ),
+            ok(1, json!({})),
+            raw(202, ""),
+            ok(2, json!({"tools": [{"name": "find_symbol"}]})),
+        ])
+        .await;
+        let error = adapter.list_tools().await.unwrap_err();
+        assert!(error.message.contains("JSON-RPC error"), "{error:?}");
+        let tools = adapter.list_tools().await.unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "find_symbol");
     }
 }

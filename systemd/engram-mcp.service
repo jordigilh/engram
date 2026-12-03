@@ -1,0 +1,36 @@
+# systemd unit (native, Linux) -- Rust MCP gateway (engram-mcp).
+#
+# Direct analog of launchd/io.vectorize.engram-mcp.plist. The gateway reads its
+# project registry from ~/.engram/runtime/native-instances.toml by default; the
+# explicit --config below keeps the path visible for local deployments.
+#
+# Install (user-level):
+#   mkdir -p ~/.config/systemd/user ~/.engram/logs
+#   cp systemd/engram-mcp.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now engram-mcp.service
+#
+# Paths use the systemd %h specifier for the invoking user's home. If the
+# binary is installed somewhere other than /usr/local/bin, edit ExecStart.
+# System-level installs should drop the %h paths and use an absolute
+# WorkingDirectory plus a dedicated service user.
+
+[Unit]
+Description=Engram MCP gateway (native Rust)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+Environment=HOME=%h
+Environment=GOPATH=%h/go
+Environment=PATH=%h/.engram/bin:%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/local/bin/engram-mcp --config %h/.engram/runtime/native-instances.toml --host 127.0.0.1 --port 8898
+Restart=on-failure
+RestartSec=5
+StandardOutput=append:%h/.engram/logs/engram-mcp-stdout.log
+StandardError=append:%h/.engram/logs/engram-mcp-stderr.log
+
+[Install]
+WantedBy=default.target

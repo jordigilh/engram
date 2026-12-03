@@ -78,6 +78,36 @@ impl WorktreeProbe for GitWorktreeProbe {
 /// Probe only this worktree: resolved HEAD OID, index/HEAD locks, and the
 /// checked-out branch lock. It never inspects `--git-common-dir`, so sibling
 /// worktrees stay isolated.
+fn validate_persisted_state(value: &Value) -> Result<(), String> {
+    let object = value.as_object().ok_or("state must be a JSON object")?;
+    for key in ["git_active", "terminal_transactions"] {
+        if let Some(value) = object.get(key) {
+            let items = value
+                .as_array()
+                .ok_or_else(|| format!("{key} must be an array"))?;
+            if !items.iter().all(Value::is_string) {
+                return Err(format!("{key} entries must be strings"));
+            }
+        }
+    }
+    for key in ["last_observed_head", "last_observed_fingerprint"] {
+        if let Some(value) = object.get(key) {
+            if !value.is_null() && !value.is_string() {
+                return Err(format!("{key} must be a string or null"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn lock_present(path: &Path) -> Result<bool, std::io::Error> {
+    match fs::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn probe_worktree(workspace: &Path, timeout: Duration) -> ProbeResult {
     let Some(head) = run_git(workspace, &["rev-parse", "HEAD"], timeout) else {
         return ProbeResult::failed("git probe failed");
@@ -114,9 +144,20 @@ pub fn probe_worktree(workspace: &Path, timeout: Duration) -> ProbeResult {
     let mut parts = vec![head.clone()];
     let mut lock_held = false;
     for name in ["index.lock", "HEAD.lock"] {
-        if git_dir.join(name).exists() {
-            lock_held = true;
-            parts.push(format!("lock:{name}"));
+        match lock_present(&git_dir.join(name)) {
+            Ok(true) => {
+                lock_held = true;
+                parts.push(format!("lock:{name}"));
+            }
+            Ok(false) => {}
+            Err(error) => {
+                return ProbeResult {
+                    head: Some(head),
+                    fingerprint: String::new(),
+                    lock_held: false,
+                    error: Some(format!("cannot inspect {name}: {error}")),
+                }
+            }
         }
     }
     if let Some(reference) = &reference {
@@ -141,9 +182,20 @@ pub fn probe_worktree(workspace: &Path, timeout: Duration) -> ProbeResult {
         } else {
             workspace.join(lock_path)
         };
-        if lock_path.exists() {
-            lock_held = true;
-            parts.push(format!("lock:{lock_argument}"));
+        match lock_present(&lock_path) {
+            Ok(true) => {
+                lock_held = true;
+                parts.push(format!("lock:{lock_argument}"));
+            }
+            Ok(false) => {}
+            Err(error) => {
+                return ProbeResult {
+                    head: Some(head),
+                    fingerprint: String::new(),
+                    lock_held: false,
+                    error: Some(format!("cannot inspect {lock_argument}: {error}")),
+                }
+            }
         }
     }
     parts.push(format!("ref:{}", reference.as_deref().unwrap_or("")));
@@ -484,6 +536,12 @@ impl WorkspaceRuntime {
                 path.display()
             )
         })?;
+        validate_persisted_state(&value).map_err(|error| {
+            format!(
+                "invalid persisted workspace state {}: {error}",
+                path.display()
+            )
+        })?;
         let mut state = self.lock_state();
         state.terminal_transactions = bounded_queue(
             value
@@ -705,6 +763,7 @@ impl WorkspaceRuntime {
         // tombstoned by this recovery; operators use targeted recovery when
         // that is not acceptable. Fixing only Rust would diverge from the
         // differential oracle.
+        self.ensure_state_loaded().map_err(RecoveryError::Busy)?;
         let probe = self.probe_now().await;
         if !force && (probe.lock_held || probe.error.is_some()) {
             // Python refuses before touching state. A refused operator call on
@@ -2073,6 +2132,16 @@ mod extra_tests {
     }
 
     #[test]
+    fn lock_inspection_distinguishes_absence_from_io_errors() {
+        let directory = unique_dir("lock-inspection");
+        let file = directory.join("not-a-dir");
+        fs::write(&file, b"x").unwrap();
+        assert!(!lock_present(&directory.join("missing.lock")).unwrap());
+        assert!(lock_present(&file).unwrap());
+        assert!(lock_present(&file.join("child.lock")).is_err());
+    }
+
+    #[test]
     fn probe_of_a_missing_worktree_fails_closed() {
         let result = probe_worktree(
             Path::new("/nonexistent/engram-287-worktree"),
@@ -2241,6 +2310,66 @@ mod extra_tests {
         let error = runtime.drain_spool().unwrap_err();
         assert!(error.contains("could not be applied"));
         assert!(event.exists(), "a failed event stays replayable");
+    }
+
+    #[tokio::test]
+    async fn recovery_refuses_when_the_state_file_cannot_be_loaded() {
+        let directory = unique_dir("recover-bad-state");
+        let runtime = WorkspaceRuntime::new(
+            "/tmp/ws-recover-bad-state",
+            Arc::new(ScriptedProbe::new(vec![])),
+            WorkspaceRuntimeConfig {
+                spool_dir: Some(directory.clone()),
+                ..Default::default()
+            },
+        );
+        let state_path = runtime.state_path.clone().unwrap();
+        fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+        fs::write(&state_path, "{not json").unwrap();
+        let unavailable = WorkspaceRuntime::new(
+            "/tmp/ws-recover-bad-state",
+            Arc::new(ScriptedProbe::new(vec![])),
+            WorkspaceRuntimeConfig {
+                spool_dir: Some(directory),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            unavailable.recover(None, true).await,
+            Err(RecoveryError::Busy(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn malformed_persisted_state_types_block_admission() {
+        let directory = unique_dir("bad-state-types");
+        let runtime = WorkspaceRuntime::new(
+            "/tmp/ws-bad-state-types",
+            Arc::new(ScriptedProbe::new(vec![])),
+            WorkspaceRuntimeConfig {
+                spool_dir: Some(directory.clone()),
+                ..Default::default()
+            },
+        );
+        let state_path = runtime.state_path.clone().unwrap();
+        fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+        fs::write(
+            &state_path,
+            r#"{"git_active":"t1","terminal_transactions":[]}"#,
+        )
+        .unwrap();
+        let unavailable = WorkspaceRuntime::new(
+            "/tmp/ws-bad-state-types",
+            Arc::new(ScriptedProbe::new(vec![])),
+            WorkspaceRuntimeConfig {
+                spool_dir: Some(directory),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            unavailable.admit().await.unwrap_err().kind,
+            ErrorKind::WorkspaceFlushing
+        );
     }
 
     #[tokio::test]

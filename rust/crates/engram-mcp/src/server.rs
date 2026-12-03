@@ -19,7 +19,7 @@ use axum::{Json, Router};
 use serde_json::{json, Map, Value};
 
 use crate::aggregate::{aggregate_tools_list, Aggregation};
-use crate::audit::{AuditEvent, AuditLog};
+use crate::audit::{AuditEventOwned, AuditLog};
 use crate::backend::{is_write_tool, prepare_arguments, tool_error, BackendAdapter};
 use crate::catalog::{zvec_rg_arguments, Catalog, Route};
 use crate::error::TypedError;
@@ -306,6 +306,8 @@ struct AppState {
     policy: SessionPolicy,
     origins: OriginPolicy,
     admin: AdminConfig,
+    audit_tx:
+        Option<tokio::sync::mpsc::Sender<(AuditEventOwned, tokio::sync::oneshot::Sender<()>)>>,
 }
 
 struct InFlightGuard {
@@ -394,6 +396,25 @@ pub fn router_with_admin(
     if admin.token.as_deref().is_some_and(str::is_empty) {
         admin.token = None;
     }
+    let audit_tx = admin.audit.clone().map(|audit| {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(
+            AuditEventOwned,
+            tokio::sync::oneshot::Sender<()>,
+        )>(1_024);
+        tokio::spawn(async move {
+            while let Some((event, ack)) = rx.recv().await {
+                let audit = Arc::clone(&audit);
+                if tokio::task::spawn_blocking(move || audit.record_owned(event))
+                    .await
+                    .is_err()
+                {
+                    eprintln!("engram-mcp: audit writer task failed");
+                }
+                let _ = ack.send(());
+            }
+        });
+        tx
+    });
     let projects: BTreeMap<String, Arc<Project>> = projects
         .into_iter()
         .map(|project| (project.name.clone(), Arc::new(project)))
@@ -406,6 +427,7 @@ pub fn router_with_admin(
         policy,
         origins,
         admin,
+        audit_tx,
     });
 
     let mut router = Router::new().route(
@@ -479,6 +501,16 @@ fn admin_error_response(error: crate::backend::BackendError) -> Response {
     (status, Json(json!({"detail": error.message}))).into_response()
 }
 
+fn bool_field(value: Option<&Value>, name: &str) -> Result<bool, Box<Response>> {
+    match value {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(Box::new(
+            (StatusCode::BAD_REQUEST, format!("{name} must be a boolean")).into_response(),
+        )),
+    }
+}
+
 fn project_selector(value: &Value) -> Result<Option<&str>, Box<Response>> {
     match value.get("project") {
         None | Some(Value::Null) => Ok(None),
@@ -499,7 +531,7 @@ fn admin_failure_outcome(response: &Response) -> &'static str {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn record_admin_audit(
+async fn record_admin_audit(
     state: &AppState,
     action: &str,
     workspace: &str,
@@ -510,24 +542,32 @@ fn record_admin_audit(
     outcome: &str,
     epoch: Option<u64>,
 ) {
-    if let Some(audit) = &state.admin.audit {
-        audit.record(&AuditEvent {
-            action,
-            workspace,
-            project,
-            cleared_transactions: cleared,
-            force,
-            reason,
-            outcome,
-            epoch,
-        });
+    let Some(tx) = &state.audit_tx else {
+        return;
+    };
+    let event = AuditEventOwned {
+        action: action.to_string(),
+        workspace: workspace.to_string(),
+        project: project.map(str::to_string),
+        cleared_transactions: cleared.to_vec(),
+        force,
+        reason: reason.to_string(),
+        outcome: outcome.to_string(),
+        epoch,
+    };
+    let (ack, done) = tokio::sync::oneshot::channel();
+    if tx.send((event, ack)).await.is_err() {
+        eprintln!("engram-mcp: audit writer is unavailable; event not persisted");
+        return;
     }
+    let _ = done.await;
 }
 
 async fn resolve_admin_workspace(
     state: &AppState,
     requested_project: Option<&str>,
     raw_workspace: &str,
+    allow_ambiguous: bool,
 ) -> Result<(String, Arc<dyn BackendAdapter>, String), Box<Response>> {
     let mut denial: Option<String> = None;
     let mut timed_out = false;
@@ -567,7 +607,7 @@ async fn resolve_admin_workspace(
             }
         }
     }
-    if found.len() > 1 {
+    if found.len() > 1 && !allow_ambiguous {
         // Mutating one project's runtime would leave another project's copy
         // stranded. Make the operator choose instead of guessing.
         return Err(Box::new(
@@ -580,14 +620,15 @@ async fn resolve_admin_workspace(
                 .into_response(),
         ));
     }
-    if let Some(target) = found.into_iter().next() {
-        return Ok(target);
-    }
     if timed_out {
-        // An authorization timeout is retryable, never a denial.
+        // An unresolved candidate could change target selection; never mutate
+        // a successful candidate until every candidate has answered.
         return Err(Box::new(admin_busy_response(
             crate::error::ErrorKind::WorkspaceAuthTimeout,
         )));
+    }
+    if let Some(target) = found.into_iter().next() {
+        return Ok(target);
     }
     Err(Box::new(
         (
@@ -619,7 +660,8 @@ async fn admin_invalidate(
                 "invalid_json",
                 "error",
                 None,
-            );
+            )
+            .await;
             return (StatusCode::BAD_REQUEST, "Invalid JSON").into_response();
         }
     };
@@ -634,7 +676,8 @@ async fn admin_invalidate(
             "workspace_required",
             "error",
             None,
-        );
+        )
+        .await;
         return (StatusCode::BAD_REQUEST, "workspace is required").into_response();
     };
     let invalidation_reason = event
@@ -655,12 +698,13 @@ async fn admin_invalidate(
                 &invalidation_reason,
                 "error",
                 None,
-            );
+            )
+            .await;
             return *response;
         }
     };
     let (project, adapter, canonical) =
-        match resolve_admin_workspace(&state, project_filter, raw_workspace).await {
+        match resolve_admin_workspace(&state, project_filter, raw_workspace, true).await {
             Ok(target) => target,
             Err(response) => {
                 record_admin_audit(
@@ -673,7 +717,8 @@ async fn admin_invalidate(
                     &invalidation_reason,
                     admin_failure_outcome(&response),
                     None,
-                );
+                )
+                .await;
                 return *response;
             }
         };
@@ -694,7 +739,8 @@ async fn admin_invalidate(
                     "ignored"
                 },
                 result.get("epoch").and_then(Value::as_u64),
-            );
+            )
+            .await;
             (StatusCode::OK, Json(result)).into_response()
         }
         Ok(None) => {
@@ -708,7 +754,8 @@ async fn admin_invalidate(
                 &invalidation_reason,
                 "error",
                 None,
-            );
+            )
+            .await;
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({"detail": "Serena freshness is not configured for this workspace"})),
@@ -727,7 +774,8 @@ async fn admin_invalidate(
                 &invalidation_reason,
                 admin_failure_outcome(&response),
                 None,
-            );
+            )
+            .await;
             response
         }
     }
@@ -754,7 +802,8 @@ async fn admin_recover(
                 "invalid_json",
                 "error",
                 None,
-            );
+            )
+            .await;
             return (StatusCode::BAD_REQUEST, "Invalid JSON").into_response();
         }
     };
@@ -776,8 +825,30 @@ async fn admin_recover(
                 "reason_required",
                 "error",
                 None,
-            );
+            )
+            .await;
             return (StatusCode::BAD_REQUEST, "reason is required").into_response();
+        }
+    };
+    let force = match bool_field(message.get("force"), "force") {
+        Ok(force) => force,
+        Err(response) => {
+            record_admin_audit(
+                &state,
+                "recover",
+                message
+                    .get("workspace")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                None,
+                &[],
+                false,
+                &reason,
+                "error",
+                None,
+            )
+            .await;
+            return *response;
         }
     };
     let Some(raw_workspace) = message.get("workspace").and_then(Value::as_str) else {
@@ -791,7 +862,8 @@ async fn admin_recover(
             &reason,
             "error",
             None,
-        );
+        )
+        .await;
         return (StatusCode::BAD_REQUEST, "workspace is required").into_response();
     };
     let project_filter = match project_selector(&message) {
@@ -807,12 +879,13 @@ async fn admin_recover(
                 &reason,
                 "error",
                 None,
-            );
+            )
+            .await;
             return *response;
         }
     };
     let (project, adapter, canonical) =
-        match resolve_admin_workspace(&state, project_filter, raw_workspace).await {
+        match resolve_admin_workspace(&state, project_filter, raw_workspace, false).await {
             Ok(target) => target,
             Err(response) => {
                 record_admin_audit(
@@ -821,14 +894,12 @@ async fn admin_recover(
                     raw_workspace,
                     project_filter,
                     &[],
-                    message
-                        .get("force")
-                        .map(|value| crate::shaping::json_truthy(Some(value)))
-                        .unwrap_or(false),
+                    force,
                     &reason,
                     admin_failure_outcome(&response),
                     None,
-                );
+                )
+                .await;
                 return *response;
             }
         };
@@ -846,7 +917,8 @@ async fn admin_recover(
                 &reason,
                 "error",
                 None,
-            );
+            )
+            .await;
             return (
                 StatusCode::BAD_REQUEST,
                 "transaction_id must be a string or null",
@@ -854,10 +926,6 @@ async fn admin_recover(
                 .into_response();
         }
     };
-    let force = message
-        .get("force")
-        .map(|value| crate::shaping::json_truthy(Some(value)))
-        .unwrap_or(false);
     match adapter
         .recover_workspace(&canonical, transaction_id, force)
         .await
@@ -873,7 +941,8 @@ async fn admin_recover(
                 &reason,
                 "ok",
                 Some(outcome.epoch),
-            );
+            )
+            .await;
             (
                 StatusCode::OK,
                 Json(json!({
@@ -894,7 +963,8 @@ async fn admin_recover(
                 &reason,
                 "error",
                 None,
-            );
+            )
+            .await;
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({"detail": "Serena freshness is not configured for this workspace"})),
@@ -913,7 +983,8 @@ async fn admin_recover(
                 &reason,
                 admin_failure_outcome(&response),
                 None,
-            );
+            )
+            .await;
             response
         }
     }
@@ -1711,6 +1782,13 @@ mod tests {
         fn workspace_authorizer(&self) -> Option<Arc<dyn crate::serena::WorkspaceAuthorizer>> {
             Some(Arc::clone(&self.authorizer))
         }
+
+        async fn apply_workspace_event(
+            &self,
+            _event: &Value,
+        ) -> Result<Option<Value>, BackendError> {
+            Ok(Some(json!({"applied": true, "epoch": 1})))
+        }
     }
 
     struct TimeoutAuthorizer;
@@ -1751,6 +1829,112 @@ mod tests {
             Project::with_backends("alpha", vec![("serena".into(), adapter)]),
             seen,
         )
+    }
+
+    async fn admin_post(app: Router, uri: &str, body: Value) -> Response {
+        app.oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .header(ADMIN_TOKEN_HEADER, "secret")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn named_project(
+        name: &str,
+        roots: &[String],
+        authorizer: Option<Arc<dyn crate::serena::WorkspaceAuthorizer>>,
+    ) -> Project {
+        let authorizer = authorizer.unwrap_or_else(|| {
+            Arc::new(crate::serena::SerenaWorkspaceAuthorizer::new(roots).unwrap())
+        });
+        let adapter: Arc<dyn BackendAdapter> = Arc::new(WorkspaceAdapter {
+            authorizer,
+            seen: Arc::new(Mutex::new(Vec::new())),
+            tools: Vec::new(),
+        });
+        Project::with_backends(name, vec![("serena".into(), adapter)])
+    }
+
+    #[tokio::test]
+    async fn admin_timeout_wins_over_another_projects_success() {
+        let root = workspace_temp_dir("admin-timeout");
+        let roots = vec![root.to_string_lossy().into_owned()];
+        let app = router_with_admin(
+            [
+                named_project("alpha", &roots, None),
+                named_project("beta", &roots, Some(Arc::new(TimeoutAuthorizer))),
+            ],
+            SessionPolicy::Optional,
+            OriginPolicy::default(),
+            AdminConfig {
+                token: Some("secret".into()),
+                audit: None,
+            },
+        );
+        let response = admin_post(
+            app,
+            "/admin/invalidate",
+            json!({"workspace": root, "phase": "begin", "transaction_id": "t1"}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers()["x-engram-error"],
+            "workspace_auth_timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn hook_invalidation_without_a_project_uses_one_deterministic_owner() {
+        let root = workspace_temp_dir("admin-hook");
+        let roots = vec![root.to_string_lossy().into_owned()];
+        let app = router_with_admin(
+            [
+                named_project("alpha", &roots, None),
+                named_project("beta", &roots, None),
+            ],
+            SessionPolicy::Optional,
+            OriginPolicy::default(),
+            AdminConfig {
+                token: Some("secret".into()),
+                audit: None,
+            },
+        );
+        let response = admin_post(
+            app,
+            "/admin/invalidate",
+            json!({"workspace": root, "phase": "begin", "transaction_id": "t1"}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn recovery_force_must_be_a_json_boolean() {
+        let root = workspace_temp_dir("admin-force");
+        let roots = vec![root.to_string_lossy().into_owned()];
+        let app = router_with_admin(
+            [named_project("alpha", &roots, None)],
+            SessionPolicy::Optional,
+            OriginPolicy::default(),
+            AdminConfig {
+                token: Some("secret".into()),
+                audit: None,
+            },
+        );
+        let response = admin_post(
+            app,
+            "/admin/recover",
+            json!({"workspace": root, "reason": "operator", "force": "false"}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

@@ -18,6 +18,32 @@ import pathlib
 import sys
 
 
+def line_coverage(file: dict, source: list[str], cutoff: int) -> dict[int, int]:
+    """Reconstruct per-line counts from LLVM segments.
+
+    A segment's hit count applies from its start until the next segment. Blank
+    and comment lines are not code, but interior lines of a multi-line region
+    have no segment boundary of their own, so the gap must be filled.
+    """
+    segments = sorted(file["segments"], key=lambda segment: (segment[0], segment[1]))
+    line_counts: dict[int, int] = {}
+    for index, segment in enumerate(segments):
+        line, _column, count, has_count = segment[:4]
+        if not has_count or line >= cutoff:
+            continue
+        next_line = cutoff
+        if index + 1 < len(segments):
+            next_line = min(cutoff, segments[index + 1][0])
+        for candidate in range(line, max(line + 1, next_line)):
+            if candidate < 1 or candidate > len(source):
+                continue
+            text = source[candidate - 1].strip()
+            if not text or text.startswith(("//", "/*", "*")):
+                continue
+            line_counts[candidate] = max(line_counts.get(candidate, 0), count)
+    return line_counts
+
+
 def production_coverage(file: dict) -> tuple[int, int, float]:
     path = pathlib.Path(file["filename"])
     source = path.read_text().splitlines()
@@ -35,11 +61,7 @@ def production_coverage(file: dict) -> tuple[int, int, float]:
                     "the test module and would truncate production coverage"
                 )
             break
-    line_counts: dict[int, int] = {}
-    for segment in file["segments"]:
-        line, _column, count, has_count = segment[:4]
-        if has_count and line < cutoff:
-            line_counts[line] = max(line_counts.get(line, 0), count)
+    line_counts = line_coverage(file, source, cutoff)
     covered = sum(1 for count in line_counts.values() if count > 0)
     total = len(line_counts)
     return covered, total, (100.0 * covered / total if total else 100.0)

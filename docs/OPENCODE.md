@@ -66,7 +66,7 @@ temporary override or an isolated test.
     "servers": {
       "engram": {
         "type": "remote",
-        "url": "http://127.0.0.1:8896/mcp/<project-route>",
+        "url": "http://127.0.0.1:8898/mcp/<project-route>",
         "oauth": false,
         "disabled": false
       }
@@ -82,6 +82,15 @@ plugin's generated fallback entry sets this automatically when
 the plugin keeps its behavioral hooks but does not invent an MCP endpoint. An
 explicit config entry must include `oauth: false`.
 
+Point the entry at the client-facing gateway: `127.0.0.1:8898` on a native
+install (`engram-mcp`). `127.0.0.1:8896`
+belongs to the legacy container front door from the pre-cutover topology. A
+session whose `engram` entry targets a port with no listener does not surface a
+connection error a person can act on: the client drops the whole `engram` tool
+namespace, and recall, retain, symbol and zvec tools simply disappear. Use 8896
+only while deliberately fronting through the published runtime image, and
+repoint the entry when that image is stopped.
+
 For a standalone repository whose directory name matches a registered gateway
 route, the release artifact can be used with zero repository mappings. Keep the
 explicit gateway entry when the route is an alias, the checkout is an umbrella
@@ -94,7 +103,7 @@ directory, or the route differs from the directory name:
     "servers": {
       "engram": {
         "type": "remote",
-        "url": "http://127.0.0.1:8896/mcp/<project-route>",
+        "url": "http://127.0.0.1:8898/mcp/<project-route>",
         "oauth": false,
         "disabled": false
       }
@@ -117,7 +126,7 @@ generated entry is only a fallback:
     "servers": {
       "engram": {
         "type": "remote",
-        "url": "http://127.0.0.1:8896/mcp/<project-route>",
+        "url": "http://127.0.0.1:8898/mcp/<project-route>",
         "oauth": false,
         "disabled": false
       }
@@ -337,10 +346,10 @@ checkout is authorized dynamically from the session when it belongs to the
 current project; family roots also authorize their registered linked worktrees,
 so ephemeral OpenChamber paths do not need to be listed individually. Use
 `aggregateRoots` only for explicitly managed non-Git aggregate indexes. This is
-separate from Serena's project mount: a route such as
-`/mcp/kubernaut-operator` remains pinned to `kubernaut-operator`, so
-cross-repository reads should use root-scoped Engram code search rather than
-attempting `activate_project("kubernaut")` on that mount.
+separate from Serena's project mount: a route such as `/mcp/<project>` stays
+pinned to that project, so cross-repository reads should use root-scoped Engram
+code search rather than attempting `activate_project(<other-project>)` on that
+mount.
 
 `familyRoots` controls the OpenCode plugin's preflight gate. The gateway's
 independent backend root policy must also expose the same canonical roots when
@@ -456,8 +465,7 @@ routes when one checkout switches between release lines:
 
 For a project with no separate release route, omit `branchRoutes`; the exact
 directory-name route is used for every branch. Projects that publish separate
-release routes should list those routes explicitly. The Kubernaut RCA release
-policy is documented separately in [Kubernaut RCA MCP](KUBERNAUT_RCA_MCP.md).
+release routes should list those routes explicitly.
 
 Without `branchRoutes`, the plugin deliberately keeps the exact directory-name
 route and never invents a route the gateway may not expose. Codex users can use
@@ -467,11 +475,22 @@ such as `main=project,release/vX.Y=project-vX.Y`; see [Runtime Image](RUNTIME_IM
 
 ## Gateway
 
-The gateway normally runs on `127.0.0.1:8896` under the
-`io.vectorize.engram-runtime` launchd service. On macOS, the published runtime
-image is the public front door; the native `io.vectorize.engram-gateway-native`
-service listens privately on `127.0.0.1:8898` for host-only stdio backends. The
-Hindsight API and backend daemons remain behind both gateway layers.
+The client-facing gateway is the native `engram-mcp` service on
+`127.0.0.1:8898`. Per-project
+`mcp.servers.engram` entries point there.
+
+`127.0.0.1:8896` is the legacy container front door (the published runtime
+image) from the pre-cutover topology. It is not the default for native installs, and pointing a
+client at it is only correct while that container is running. Because a failed
+MCP connection removes the namespace rather than reporting an error, a stopped
+front door looks like "Engram is broken" with no tool to ask. Before changing a
+port in a client config, confirm a listener exists on the port that config
+actually uses:
+
+```sh
+lsof -nP -iTCP:8898 -sTCP:LISTEN   # native gateway
+lsof -nP -iTCP:8896 -sTCP:LISTEN   # container front door, when in use
+```
 
 The loopback/no-OAuth configuration is a single-user host boundary, not an
 authorization mechanism for a shared workstation or remotely reachable
@@ -483,7 +502,7 @@ If OpenChamber is connected to a remote OpenCode/OpenChamber server,
 machine running the OpenCode server, not merely from the browser or mobile
 client.
 
-After restarting `io.vectorize.engram-runtime` or the native gateway, reconnect
+After restarting the container front door or the native gateway, reconnect
 the Engram MCP entry from `/mcps` (or reload the OpenCode session). Existing
 client sessions do not automatically recover their process-bound MCP
 connection. A subsequent `MCP server "engram" is not connected` or
@@ -518,13 +537,13 @@ remain disabled until that deployment decision is made.
 
 ## Hybrid Examples
 
-These are the intended patterns for the currently onboarded families:
+These are the intended patterns, using this repository as the example:
 
 | Workspace | Explicit gateway route | Plugin identity |
 | --- | --- | --- |
-| Kubernaut | `/mcp/kubernaut` | `family: kubernaut`; release branches map to registered aliases |
-| Praxis | `/mcp/praxis` or the repository-specific `/mcp/praxis-*` route | `family: praxis`; repository mappings handle route-name exceptions |
-| DCM | `/mcp/dcm` | `family: dcm`; the `dcm-project` umbrella directory maps to `project: dcm` |
+| `engram` checkout | `/mcp/engram` | `family: engram`; the checkout directory name is the default route |
+| Sibling checkout of the same family | `/mcp/<route>` | `family: <family>`; `repositories.directories` maps the directory name to the route |
+| Umbrella directory holding several repositories | `/mcp/<route>` | `family: <family>`; the umbrella directory maps to `project: <project>` |
 
 The explicit `mcp.servers.engram` route remains in each workspace's
 `opencode.json` or `.mcp.json`.

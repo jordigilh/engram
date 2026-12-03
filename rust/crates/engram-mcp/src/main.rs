@@ -203,14 +203,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn shutdown_signal() {
     let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
+        loop {
+            match tokio::signal::ctrl_c().await {
+                Ok(()) => return,
+                Err(error) => {
+                    eprintln!("engram-mcp: cannot register Ctrl-C handler: {error}; retrying");
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+            }
+        }
     };
     #[cfg(unix)]
     let terminate = async {
-        if let Ok(mut signal) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            signal.recv().await;
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => {
+                eprintln!("engram-mcp: cannot register SIGTERM handler: {error}");
+                std::future::pending::<()>().await;
+            }
         }
     };
     #[cfg(not(unix))]

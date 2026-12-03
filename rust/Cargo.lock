@@ -598,7 +598,7 @@ dependencies = [
 
 [[package]]
 name = "engram-ingest"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "clap",
@@ -623,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "engram-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -648,8 +648,9 @@ dependencies = [
 
 [[package]]
 name = "engram-proxy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "clap",
  "thiserror",
  "tokio",
 ]

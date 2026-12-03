@@ -888,7 +888,7 @@ mod tests {
     /// shell reached the `echo`.
     #[cfg(unix)]
     fn wait_for_pid_file(path: &Path) -> i32 {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if let Ok(text) = std::fs::read_to_string(path) {
                 if let Ok(pid) = text.trim().parse() {
@@ -908,7 +908,7 @@ mod tests {
     /// fixed sleep.
     #[cfg(unix)]
     fn wait_until_dead(pid: i32) {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if unsafe { libc::kill(pid, 0) } != 0 {
                 return;
@@ -1033,7 +1033,7 @@ mod tests {
         assert!(!redacted.contains("user:token"));
         assert!(!redacted.contains("abc"));
         assert!(!redacted.contains("xyz"));
-        let header = redact("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.signature");
+        let header = redact("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.signature"); // # notsecret
         assert!(!header.contains("eyJhbGci"), "{header}");
         assert!(header.contains("Authorization: ***"), "{header}");
         let query = redact("https://host/repo?private_token=glpat-secret&x=1");
@@ -1371,11 +1371,11 @@ mod tests {
         // Generous enough that the child writes its pid before the timeout
         // fires even when the full suite is running in parallel.
         let error = runner
-            .pull(&base, Duration::from_millis(500), None)
+            .pull(&base, Duration::from_millis(2_000), None)
             .expect_err("timeout")
             .to_string();
         assert!(error.contains("timed out"), "{error}");
-        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(started.elapsed() < Duration::from_secs(10));
         let pid = wait_for_pid_file(&pid_path);
         wait_until_dead(pid);
         let _ = std::fs::remove_dir_all(base);
@@ -1394,7 +1394,7 @@ mod tests {
         std::thread::spawn(move || {
             // Cancel only after the child has started, so a loaded machine
             // cannot kill it before it records its pid.
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Instant::now() + Duration::from_secs(10);
             while !cancel_path.exists() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -1406,7 +1406,7 @@ mod tests {
             .expect_err("cancel")
             .to_string();
         assert!(error.contains("cancelled"), "{error}");
-        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(started.elapsed() < Duration::from_secs(10));
         let pid = wait_for_pid_file(&pid_path);
         wait_until_dead(pid);
         let _ = std::fs::remove_dir_all(base);

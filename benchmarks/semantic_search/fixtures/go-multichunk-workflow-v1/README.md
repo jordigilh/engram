@@ -5,14 +5,15 @@ catalog/selection/audit service. It exists to exercise **chunk-level** retrieval
 every earlier Go fixture file fits in a single 2.5 kB chunk, so chunking,
 span-to-unit attribution, and chunk-level recall were never actually measured.
 
-- 8 production `.go` files, 82,451 bytes total (8.0-13.7 kB each)
+- 8 production `.go` files, 83,815 bytes total (8.9-14.3 kB each)
 - 71 manifest units (22 types, 22 functions, 24 methods, 3 values)
 - 8 queries, 3-4 graded answer units each, plus co-located near-miss decoys
-- 8 queries × 71 units of judgments in `qrels.json` (draft)
+- 8 queries × 71 units of judgments in `qrels.json` (adjudicated)
 
-Files are deliberately 3-6 chunks long at the claude-context splitter's
-2,500-character budget, so a retriever that returns "the right file" still has
-to return the chunk that contains the symbol.
+Files are deliberately multiple chunks long at a ~2,500-character chunking
+convention; zvec-grep's default code chunk is 3,600 characters, which still
+splits every file into several chunks. A retriever that returns "the right
+file" still has to return the chunk that contains the symbol.
 
 ## Layout
 
@@ -116,11 +117,9 @@ are about **answer sites**, not about file relevance:
 `qrels.json` expands truth to the complete unit universe (every unit gets a
 judgment for every query, grade 0 by default) so scoring is unambiguous.
 
-**These qrels are DRAFT.** `judgment_status` is `"draft"` and must be
-adjudicated by a human before use. The Engram scorer refuses draft qrels; do not
-report metrics from them. `candidate_pool_complete` and `source_truth` are true
-because the unit pool and the citations are complete, not because the grades are
-final.
+**These qrels are adjudicated.** `judgment_status` is `"adjudicated"`; the
+adjudication decisions and confidence notes are recorded in `qrels.json` under
+`adjudication`.
 
 Distribution per query: 3-4 units at grade >= 2, and at least 2 units at grade
 0/1 in the same file(s) as those answers, so a retriever cannot win by ranking
@@ -135,7 +134,7 @@ python3 scripts/verify_go_multichunk_fixture.py
 Checks and prints PASS/FAIL per line: file presence and size (8-20 kB each),
 8 files and >= 80 kB total, recomputed snapshot digest, unit-span/anchor
 resolution, unique unit IDs, truth and qrels ID integrity, complete per-query
-coverage, per-query answer/decoy shape, draft status, `go build ./...`, and a
-`git status --porcelain` review that confirms only the new paths belong to this
-work (pre-existing dirty entries are listed but not attributed). Exits non-zero
+coverage, per-query answer/decoy shape, adjudicated status, `go build ./...`, and
+a `git status --porcelain` review that accepts tracked, staged, or newly added
+fixture paths and reports unrelated dirty entries without attributing them. Exits non-zero
 on any failure.

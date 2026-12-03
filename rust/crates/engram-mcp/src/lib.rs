@@ -2,7 +2,10 @@
 //!
 //! Issue #211 slice 1 owns transport/session lifecycle. Slice 2 adds HTTP
 //! backend routing, catalog aggregation, and Hindsight scope enforcement.
-//! The Python gateway remains the production path and is not imported here.
+//! The Rust gateway is the production path; the Python gateway is deprecated.
+
+#[cfg(test)]
+pub(crate) static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub mod aggregate;
 pub mod audit;
@@ -10,6 +13,7 @@ pub mod backend;
 pub mod catalog;
 pub mod error;
 pub mod freshness;
+pub mod log_rotation;
 pub mod metrics;
 pub mod protocol;
 pub mod registry;
@@ -29,6 +33,7 @@ pub use backend::{
 pub use catalog::{build_catalog, Catalog};
 pub use error::{ErrorKind, TypedError};
 pub use freshness::{FreshnessEnvelope, FRESHNESS_SCHEMA_VERSION};
+pub use log_rotation::{append_jsonl, RetentionPolicy};
 pub use metrics::{estimate_tokens, extract_result_text, CallObservation, MetricsLog};
 pub use protocol::{initialize_result, tools_list_result};
 pub use registry::{BackendKind, BackendSpec, ProjectSpec, Registry, SerenaSupervisorSpec};

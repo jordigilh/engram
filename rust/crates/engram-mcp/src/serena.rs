@@ -567,14 +567,15 @@ struct Entry {
 /// has not connected yet. Its port stays reserved until those leases drop.
 struct RetiredLease {
     port: u16,
-    generation: u64,
     in_flight: usize,
+    /// Recovery/termination finished; the last lease may now release the port.
+    cleanup_done: bool,
 }
 
 #[derive(Default)]
 struct SupervisorState {
     processes: HashMap<String, Entry>,
-    retiring: HashMap<String, RetiredLease>,
+    retiring: HashMap<(String, u64), RetiredLease>,
     reserved_ports: HashSet<u16>,
     starting: usize,
     /// Hung enteries whose cleanup/recovery task is still being registered or
@@ -629,22 +630,20 @@ impl SerenaLease {
 }
 
 fn release_lease(state: &mut SupervisorState, key: &str, generation: u64) {
+    let retired_key = (key.to_string(), generation);
+    if let Some(retired) = state.retiring.get_mut(&retired_key) {
+        retired.in_flight = retired.in_flight.saturating_sub(1);
+        if retired.in_flight == 0 && retired.cleanup_done {
+            let port = retired.port;
+            state.retiring.remove(&retired_key);
+            state.reserved_ports.remove(&port);
+        }
+        return;
+    }
     if let Some(entry) = state.processes.get_mut(key) {
         if entry.generation == generation {
             entry.in_flight = entry.in_flight.saturating_sub(1);
         }
-        return;
-    }
-    let release_port = match state.retiring.get_mut(key) {
-        Some(retired) if retired.generation == generation => {
-            retired.in_flight = retired.in_flight.saturating_sub(1);
-            (retired.in_flight == 0).then_some(retired.port)
-        }
-        _ => None,
-    };
-    if let Some(port) = release_port {
-        state.retiring.remove(key);
-        state.reserved_ports.remove(&port);
     }
 }
 
@@ -815,6 +814,8 @@ impl SerenaSupervisor {
     fn begin_recovery(&self, key: &str, entry: Entry) {
         let workspace = key.to_string();
         let port = entry.port;
+        let generation = entry.generation;
+        let retired_key = (workspace.clone(), generation);
         // A reaped child reports pid 0. Never render `{pid}` as 0: `kill 0`
         // signals the caller's whole process group, including the gateway.
         let pid = entry.process.pid();
@@ -850,9 +851,17 @@ impl SerenaSupervisor {
             {
                 let mut state = state.lock().await;
                 state.retirements = state.retirements.saturating_sub(1);
-                // With a live stale lease, release_lease owns the port after
-                // that lease drops; otherwise this cleanup releases it.
-                if !state.retiring.contains_key(&task_workspace) {
+                // Keep the port until both cleanup and every stale lease are
+                // done. With no stale lease, cleanup releases it now.
+                let release_now = match state.retiring.get_mut(&retired_key) {
+                    Some(retired) => {
+                        retired.cleanup_done = true;
+                        retired.in_flight == 0
+                    }
+                    None => true,
+                };
+                if release_now {
+                    state.retiring.remove(&retired_key);
                     state.reserved_ports.remove(&port);
                 }
             }
@@ -890,11 +899,11 @@ impl SerenaSupervisor {
             state.reserved_ports.insert(entry.port);
             if entry.in_flight > 0 {
                 state.retiring.insert(
-                    key.to_string(),
+                    (key.to_string(), entry.generation),
                     RetiredLease {
                         port: entry.port,
-                        generation: entry.generation,
                         in_flight: entry.in_flight,
+                        cleanup_done: false,
                     },
                 );
             }
@@ -943,6 +952,16 @@ impl SerenaSupervisor {
                 {
                     let entry = state.processes.remove(&key).expect("matched entry");
                     state.reserved_ports.insert(entry.port);
+                    if entry.in_flight > 0 {
+                        state.retiring.insert(
+                            (key.clone(), entry.generation),
+                            RetiredLease {
+                                port: entry.port,
+                                in_flight: entry.in_flight,
+                                cleanup_done: false,
+                            },
+                        );
+                    }
                     Some(entry)
                 } else {
                     None
@@ -1014,7 +1033,12 @@ impl SerenaSupervisor {
             .collect()
     }
 
-    fn next_port(state: &SupervisorState, base: u16, span: u16) -> Option<u16> {
+    fn next_port(
+        state: &SupervisorState,
+        base: u16,
+        span: u16,
+        excluded: &HashSet<u16>,
+    ) -> Option<u16> {
         let used: HashSet<u16> = state
             .processes
             .values()
@@ -1023,7 +1047,7 @@ impl SerenaSupervisor {
             .collect();
         (0..span)
             .map(|offset| base.saturating_add(offset))
-            .find(|port| !used.contains(port))
+            .find(|port| !used.contains(port) && !excluded.contains(port))
     }
 
     async fn wait_ready(&self, url: &Url, process: &mut dyn ManagedProcess) -> bool {
@@ -1112,6 +1136,17 @@ impl SerenaSupervisor {
                 eprintln!("engram-mcp: Serena recovery command timed out for {workspace}");
             }
         }
+        // A successful leader can still leave workers in its process group.
+        // Reap the whole group so a replacement is never started alongside it.
+        if pgid > 0 {
+            unsafe {
+                libc::kill(-pgid, libc::SIGTERM);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
     }
 
     async fn retire(entry: &mut Entry) {
@@ -1194,11 +1229,11 @@ impl SerenaSupervisor {
                 state.reserved_ports.insert(entry.port);
                 if entry.in_flight > 0 {
                     state.retiring.insert(
-                        key.clone(),
+                        (key.clone(), entry.generation),
                         RetiredLease {
                             port: entry.port,
-                            generation: entry.generation,
                             in_flight: entry.in_flight,
+                            cleanup_done: false,
                         },
                     );
                 }
@@ -1254,8 +1289,10 @@ impl SerenaSupervisor {
 
         let port = {
             let mut state = self.state.lock().await;
+            let mut unavailable = HashSet::new();
             loop {
-                let Some(candidate) = Self::next_port(&state, self.port_base, self.port_span)
+                let Some(candidate) =
+                    Self::next_port(&state, self.port_base, self.port_span, &unavailable)
                 else {
                     return Err(SupervisorError::NoPortAvailable);
                 };
@@ -1270,7 +1307,10 @@ impl SerenaSupervisor {
                         break candidate;
                     }
                     Err(_) => {
-                        state.reserved_ports.insert(candidate);
+                        // An external listener owns this port. Exclude it for
+                        // this allocation attempt only, so a later launch can
+                        // retry it after the listener exits.
+                        unavailable.insert(candidate);
                     }
                 }
             }
@@ -1603,6 +1643,8 @@ struct SessionCleanup {
     client: reqwest::Client,
     url: Url,
     id: String,
+    /// Keeps the endpoint generation pinned until the detached DELETE ends.
+    lease: Option<SerenaLease>,
 }
 
 impl Drop for SessionCleanup {
@@ -1610,8 +1652,10 @@ impl Drop for SessionCleanup {
         let client = self.client.clone();
         let url = self.url.clone();
         let id = self.id.clone();
+        let lease = self.lease.take();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
+                let _lease = lease;
                 let _ = client
                     .delete(url)
                     .header("mcp-session-id", id)
@@ -1775,6 +1819,13 @@ impl SerenaWorkspaceAdapter {
         {
             return Err("Serena invalidation requires readiness_symbol or readiness_file".into());
         }
+        let spool_dir = spec.freshness.spool_dir.as_deref().map(expand_home);
+        let barrier_dir = spec
+            .freshness
+            .barrier_dir
+            .as_deref()
+            .map(expand_home)
+            .or_else(|| spool_dir.as_ref().map(|spool| spool.join(".barrier")));
         let freshness = WorkspaceRuntimeConfig {
             settle_s: spec.freshness.settle_s,
             // A recycle may wait for the supervised child to exit and a cold
@@ -1791,8 +1842,9 @@ impl SerenaWorkspaceAdapter {
             ),
             queue_timeout_s: spec.freshness.queue_timeout_s,
             barrier_timeout_s: spec.freshness.barrier_timeout_s,
-            barrier_dir: spec.freshness.barrier_dir.as_deref().map(expand_home),
-            spool_dir: spec.freshness.spool_dir.as_deref().map(expand_home),
+            probe_timeout_s: spec.freshness.probe_timeout_s,
+            barrier_dir,
+            spool_dir,
         };
         let adapter = Self {
             supervisor,
@@ -1842,11 +1894,16 @@ impl SerenaWorkspaceAdapter {
             return;
         };
         let roots = self.authorizer.roots().to_vec();
-        let applied = drain_spool_for_authorized(directory, &roots, &mut |workspace| {
+        match drain_spool_for_authorized(directory, &roots, &mut |workspace| {
             self.runtime_for(workspace)
-        });
-        if applied > 0 {
-            eprintln!("engram-mcp: drained {applied} startup Serena invalidation event(s)");
+        }) {
+            Ok(applied) if applied > 0 => {
+                eprintln!("engram-mcp: drained {applied} startup Serena invalidation event(s)");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!("engram-mcp: startup Serena spool drain failed (will retry on admission): {error}");
+            }
         }
     }
 
@@ -1974,7 +2031,12 @@ impl SerenaWorkspaceAdapter {
         !text.is_empty() && !matches!(text, "[]" | "{}" | "null")
     }
 
-    async fn readiness_call(&self, url: &Url, workspace: &str) -> Result<(), UpstreamFailure> {
+    async fn readiness_call(
+        &self,
+        url: &Url,
+        workspace: &str,
+        lease: Option<SerenaLease>,
+    ) -> Result<(), UpstreamFailure> {
         let (name, arguments) = if let Some(symbol) = &self.readiness_symbol {
             (
                 "find_symbol",
@@ -1993,6 +2055,7 @@ impl SerenaWorkspaceAdapter {
                 arguments,
                 self.activation_required,
                 self.readiness_timeout,
+                lease,
             )
             .await?
         {
@@ -2104,7 +2167,12 @@ impl SerenaWorkspaceAdapter {
         Ok((status, headers, body))
     }
 
-    async fn open(&self, url: &Url, timeout: Duration) -> Result<UpstreamSession, UpstreamFailure> {
+    async fn open(
+        &self,
+        url: &Url,
+        timeout: Duration,
+        mut lease: Option<SerenaLease>,
+    ) -> Result<(UpstreamSession, Option<SerenaLease>), UpstreamFailure> {
         let response = self
             .post(
                 url,
@@ -2134,6 +2202,7 @@ impl SerenaWorkspaceAdapter {
             client: self.client.clone(),
             url: url.clone(),
             id: id.clone(),
+            lease: lease.take(),
         });
         let mut session = UpstreamSession {
             id: session_id,
@@ -2154,7 +2223,7 @@ impl SerenaWorkspaceAdapter {
                 status.as_u16()
             )));
         }
-        Ok(session)
+        Ok((session, lease))
     }
 
     async fn serena_session_id(
@@ -2231,7 +2300,7 @@ impl SerenaWorkspaceAdapter {
                 "Serena process was replaced during the readiness probe",
             ));
         }
-        self.readiness_call(&url, workspace).await
+        self.readiness_call(&url, workspace, Some(lease)).await
     }
 
     async fn call_once(
@@ -2241,11 +2310,21 @@ impl SerenaWorkspaceAdapter {
         name: &str,
         arguments: Value,
         activate: bool,
+        lease: SerenaLease,
     ) -> Result<UpstreamResponse, UpstreamFailure> {
-        self.call_once_with_timeout(url, workspace, name, arguments, activate, self.timeout)
-            .await
+        self.call_once_with_timeout(
+            url,
+            workspace,
+            name,
+            arguments,
+            activate,
+            self.timeout,
+            Some(lease),
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn call_once_with_timeout(
         &self,
         url: &Url,
@@ -2254,8 +2333,9 @@ impl SerenaWorkspaceAdapter {
         arguments: Value,
         activate: bool,
         timeout: Duration,
+        lease: Option<SerenaLease>,
     ) -> Result<UpstreamResponse, UpstreamFailure> {
-        let session = self.open(url, timeout).await?;
+        let (session, _fallback_lease) = self.open(url, timeout, lease).await?;
         let outcome = async {
             if activate {
                 let serena_session_id = self.serena_session_id(url, &session, timeout).await;
@@ -2334,33 +2414,13 @@ impl SerenaWorkspaceAdapter {
                     arguments,
                     read_only,
                     serving_generation,
+                    None,
                 )
                 .await;
         }
         let runtime = self.runtime_for(workspace);
         self.reconcile_generation(&runtime, workspace).await?;
-        let drain_runtime = Arc::clone(&runtime);
-        match tokio::task::spawn_blocking(move || drain_runtime.drain_spool()).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(message)) => {
-                return Err(BackendError::transient(message).typed(
-                    TypedError::flushing()
-                        .in_workspace(workspace.to_string())
-                        .with_epoch(runtime.epoch()),
-                ));
-            }
-            Err(_) => {
-                return Err(
-                    BackendError::transient("Serena invalidation spool drain task failed").typed(
-                        TypedError::flushing()
-                            .in_workspace(workspace.to_string())
-                            .with_epoch(runtime.epoch()),
-                    ),
-                );
-            }
-        }
-
-        let mut admission = runtime.admit().await.map_err(busy_to_backend)?;
+        let mut admission = runtime.admit_reconciled().await.map_err(busy_to_backend)?;
         if runtime.needs_refresh(&admission) {
             let prepare = self.prepare_workspace(&runtime, workspace);
             runtime
@@ -2456,6 +2516,7 @@ impl SerenaWorkspaceAdapter {
                 arguments,
                 read_only,
                 serving_generation,
+                Some(pinned_lease.generation()),
             )
             .await;
         drop(barrier);
@@ -2477,6 +2538,7 @@ impl SerenaWorkspaceAdapter {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn forward_scoped(
         &self,
         runtime: Option<&WorkspaceRuntime>,
@@ -2485,6 +2547,7 @@ impl SerenaWorkspaceAdapter {
         arguments: Value,
         read_only: bool,
         serving_generation: &mut Option<u64>,
+        expected_generation: Option<u64>,
     ) -> Result<Value, BackendError> {
         // Project-agnostic tools name their target in their own arguments and
         // never need the process's active project (Python forwards them
@@ -2503,6 +2566,9 @@ impl SerenaWorkspaceAdapter {
                 ))
                 .typed(TypedError::flushing().in_workspace(workspace.to_string()))
             })?;
+            if expected_generation.is_some_and(|expected| lease.generation() != expected) {
+                return Err(busy_to_backend(WorkspaceBusy::flushing(workspace, Some(0))));
+            }
             if let Some(runtime) = runtime {
                 if self.observe_generation(runtime, workspace, lease.generation()) {
                     // The supervisor replaced the process after admission.
@@ -2524,14 +2590,14 @@ impl SerenaWorkspaceAdapter {
                     return Err(busy_to_backend(WorkspaceBusy::flushing(workspace, Some(0))));
                 }
                 *serving_generation = Some(lease.generation());
-                self.call_once(&url, workspace, name, arguments.clone(), true)
+                self.call_once(&url, workspace, name, arguments.clone(), true, lease)
                     .await
             } else {
                 if self.supervisor.generation(workspace).await != Some(lease.generation()) {
                     return Err(busy_to_backend(WorkspaceBusy::flushing(workspace, Some(0))));
                 }
                 *serving_generation = Some(lease.generation());
-                self.call_once(&url, workspace, name, arguments.clone(), false)
+                self.call_once(&url, workspace, name, arguments.clone(), false, lease)
                     .await
             };
 
@@ -2576,13 +2642,16 @@ impl SerenaWorkspaceAdapter {
         }
     }
 
-    async fn fetch_tools(&self, url: &Url) -> Result<Vec<Value>, BackendError> {
-        let session = self.open(url, self.timeout).await.map_err(|failure| {
-            BackendError::transient(format!(
-                "Serena tools/list session failed: {}",
-                failure.message
-            ))
-        })?;
+    async fn fetch_tools(&self, url: &Url, lease: SerenaLease) -> Result<Vec<Value>, BackendError> {
+        let (session, _fallback_lease) =
+            self.open(url, self.timeout, Some(lease))
+                .await
+                .map_err(|failure| {
+                    BackendError::transient(format!(
+                        "Serena tools/list session failed: {}",
+                        failure.message
+                    ))
+                })?;
         let mut tools = Vec::new();
         let mut cursor: Option<String> = None;
         let mut pages = 0;
@@ -2622,19 +2691,18 @@ impl SerenaWorkspaceAdapter {
                     status.as_u16()
                 )));
             }
-            let result = match parse_body(&body) {
-                Ok(payload) => payload.get("result").cloned().unwrap_or_else(|| json!({})),
-                Err(message) => {
-                    return Err(BackendError::permanent(message));
-                }
+            let result = match parse_rpc(&body, request_id, "tools/list") {
+                Ok(result) => result,
+                Err(failure) => return Err(BackendError::permanent(failure.message)),
             };
-            tools.extend(
-                result
-                    .get("tools")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default(),
-            );
+            let page_tools = result
+                .get("tools")
+                .and_then(Value::as_array)
+                .cloned()
+                .ok_or_else(|| {
+                    BackendError::permanent("Serena tools/list result is missing a tools array")
+                })?;
+            tools.extend(page_tools);
             match result
                 .get("nextCursor")
                 .and_then(Value::as_str)
@@ -2672,7 +2740,7 @@ impl BackendAdapter for SerenaWorkspaceAdapter {
         if let Some(tools) = self.tools.lock().await.clone() {
             return Ok(tools);
         }
-        let (url, _lease) = self
+        let (url, lease) = self
             .supervisor
             .lease(&self.catalog_workspace)
             .await
@@ -2682,7 +2750,7 @@ impl BackendAdapter for SerenaWorkspaceAdapter {
                     error.message()
                 ))
             })?;
-        let tools = self.fetch_tools(&url).await?;
+        let tools = self.fetch_tools(&url, lease).await?;
         *self.tools.lock().await = Some(tools.clone());
         Ok(tools)
     }
@@ -3311,12 +3379,13 @@ mod tests {
         let launches = launcher.launches();
         assert_eq!(launches.len(), 2);
         assert_eq!(launches[0].workspace, "/workspace/alpha");
-        assert!(launches[0]
-            .command
-            .contains(&settings.port_base.to_string()));
-        assert!(launches[1]
-            .command
-            .contains(&(settings.port_base + 1).to_string()));
+        // The allocator skips a port another test already bound, so assert the
+        // command carries the endpoint's own port instead of assuming the
+        // first two candidates were free.
+        let alpha_port = alpha.port().expect("alpha port").to_string();
+        let beta_port = beta.port().expect("beta port").to_string();
+        assert!(launches[0].command.contains(&alpha_port));
+        assert!(launches[1].command.contains(&beta_port));
     }
 
     #[tokio::test]
@@ -3481,7 +3550,7 @@ mod tests {
                 .lock()
                 .await
                 .retiring
-                .contains_key("/workspace/alpha"),
+                .contains_key(&("/workspace/alpha".to_string(), 1)),
             "retired generation with a live lease must keep its port"
         );
         drop(lease);
@@ -3516,7 +3585,7 @@ mod tests {
             .lock()
             .await
             .retiring
-            .contains_key("/workspace/alpha"));
+            .contains_key(&("/workspace/alpha".to_string(), 1)));
         assert_eq!(lease.generation(), 1);
         drop(lease);
     }
@@ -3686,6 +3755,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recovery_command_reaps_workers_after_the_leader_exits() {
+        let dir = temp_dir("recovery-worker");
+        let pidfile = dir.join("worker.pid");
+        let script = format!("sleep 30 & echo $! > {}", pidfile.display());
+        SerenaSupervisor::run_recovery_command_command(
+            vec!["/bin/sh".into(), "-c".into(), script],
+            "/workspace/alpha",
+            20_000,
+            None,
+        )
+        .await;
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("recovery worker {pid} survived leader exit");
+    }
+
+    #[tokio::test]
     async fn recovery_command_spawn_and_exit_failures_never_panic() {
         for command in [
             vec!["/nonexistent/serena-recovery".to_string()],
@@ -3812,6 +3908,20 @@ mod tests {
         assert!(missing.contains("could not spawn Serena"));
     }
 
+    #[test]
+    fn next_port_skips_ports_occupied_externally_for_this_scan_only() {
+        let state = SupervisorState::default();
+        let excluded = HashSet::from([20_000, 20_001]);
+        assert_eq!(
+            SerenaSupervisor::next_port(&state, 20_000, 3, &excluded),
+            Some(20_002)
+        );
+        assert_eq!(
+            SerenaSupervisor::next_port(&state, 20_000, 3, &HashSet::new()),
+            Some(20_000)
+        );
+    }
+
     #[tokio::test]
     async fn an_unknown_workspace_has_no_endpoint_or_generation() {
         let launcher = FakeLauncher::new();
@@ -3920,7 +4030,7 @@ mod tests {
     async fn readiness_call_without_a_configured_probe_is_a_noop() {
         let (adapter, _) = scripted_adapter(Vec::new()).await;
         let url = url::Url::parse("http://127.0.0.1:9/mcp").unwrap();
-        match adapter.readiness_call(&url, "/workspace/alpha").await {
+        match adapter.readiness_call(&url, "/workspace/alpha", None).await {
             Ok(()) => {}
             Err(error) => panic!("unconfigured readiness must be a no-op: {}", error.message),
         }
@@ -4051,6 +4161,25 @@ mod tests {
         assert!(
             adapter.freshness.activation_deadline_s >= 85.0,
             "the activation budget must include spawn, termination, settle, and a probe margin"
+        );
+    }
+
+    #[test]
+    fn programmatic_invalidation_derives_the_default_barrier_directory() {
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.freshness.spool_dir = Some("/tmp/engram-spool".into());
+        settings.freshness.readiness_symbol = Some("Ready".into());
+        let adapter = SerenaWorkspaceAdapter::from_spec(&settings, 5.0).unwrap();
+        assert_eq!(
+            adapter.freshness.barrier_dir,
+            Some(PathBuf::from("/tmp/engram-spool/.barrier"))
+        );
+
+        settings.freshness.barrier_dir = Some("/tmp/explicit-barrier".into());
+        let adapter = SerenaWorkspaceAdapter::from_spec(&settings, 5.0).unwrap();
+        assert_eq!(
+            adapter.freshness.barrier_dir,
+            Some(PathBuf::from("/tmp/explicit-barrier"))
         );
     }
 
@@ -4775,6 +4904,16 @@ mod tests {
         launcher.alive.lock().unwrap()[0].store(false, Ordering::SeqCst);
         supervisor.ensure("/workspace/alpha").await.unwrap();
         assert_eq!(launcher.launches().len(), 2);
+    }
+
+    #[test]
+    fn tools_list_rpc_skips_a_preceding_notification() {
+        let body = b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"tools\":[{\"name\":\"find_symbol\"}]}}\n\n";
+        let result = match parse_rpc(body, 7, "tools/list") {
+            Ok(result) => result,
+            Err(error) => panic!("{}", error.message),
+        };
+        assert_eq!(result["tools"][0]["name"], "find_symbol");
     }
 
     #[test]

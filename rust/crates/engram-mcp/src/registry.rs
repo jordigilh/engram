@@ -61,6 +61,7 @@ pub struct SerenaFreshnessSpec {
     pub queue_timeout_s: f64,
     pub barrier_timeout_s: f64,
     pub readiness_timeout_s: f64,
+    pub probe_timeout_s: f64,
     pub barrier_dir: Option<String>,
     pub spool_dir: Option<String>,
     pub readiness_symbol: Option<String>,
@@ -75,6 +76,7 @@ impl Default for SerenaFreshnessSpec {
             queue_timeout_s: 30.0,
             barrier_timeout_s: 5.0,
             readiness_timeout_s: 120.0,
+            probe_timeout_s: 1.0,
             barrier_dir: None,
             spool_dir: None,
             readiness_symbol: None,
@@ -617,6 +619,13 @@ fn parse_freshness(
         "readiness_timeout_s",
         SerenaFreshnessSpec::default().readiness_timeout_s,
     )?;
+    let probe_timeout_s = optional_positive_f64(
+        project,
+        backend,
+        settings,
+        "probe_timeout_s",
+        SerenaFreshnessSpec::default().probe_timeout_s,
+    )?;
     let spool_dir =
         optional_non_empty_string(project, backend, settings, "invalidation_spool_dir")?;
     let barrier_dir = optional_non_empty_string(project, backend, settings, "barrier_dir")?
@@ -652,6 +661,7 @@ fn parse_freshness(
         queue_timeout_s,
         barrier_timeout_s,
         readiness_timeout_s,
+        probe_timeout_s,
         barrier_dir,
         spool_dir,
         readiness_symbol,

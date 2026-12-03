@@ -1,0 +1,163 @@
+name: Release Rust gateway binaries
+
+on:
+  push:
+    tags:
+      - "rust-v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-amd64
+            runner: ubuntu-24.04
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+          - platform: macos-arm64
+            runner: macos-15
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify native runner architecture
+        run: |
+          set -euo pipefail
+          case "${{ matrix.platform }}" in
+            linux-amd64) expected=x86_64 ;;
+            linux-arm64) expected=aarch64 ;;
+            macos-arm64) expected=arm64 ;;
+            *) echo "unknown platform ${{ matrix.platform }}" >&2; exit 1 ;;
+          esac
+          actual="$(uname -m)"
+          echo "expected=${expected} actual=${actual}"
+          test "${actual}" = "${expected}"
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Verify release tag matches workspace version
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag_version="${RELEASE_TAG#rust-v}"
+          workspace_version="$(cargo metadata --locked --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "engram-mcp") | .version')"
+          if [[ -z "${workspace_version}" || "${tag_version}" != "${workspace_version}" ]]; then
+            echo "Release tag '${RELEASE_TAG}' does not match workspace version '${workspace_version}'." >&2
+            echo "Bump rust/Cargo.toml [workspace.package].version before tagging." >&2
+            exit 1
+          fi
+          echo "VERSION=${workspace_version}" >> "${GITHUB_ENV}"
+
+      - name: Build release binaries
+        run: cargo build --release --locked -p engram-mcp -p engram-ingest -p engram-proxy
+
+      - name: Smoke-test binaries
+        run: |
+          set -euo pipefail
+          for bin in engram-mcp engram-ingest engram-proxy; do
+            output="$(./target/release/"${bin}" --version)"
+            echo "${bin}: ${output}"
+            grep -F "${VERSION}" <<<"${output}"
+            ./target/release/"${bin}" --help >/dev/null
+          done
+
+      - name: Package release artifacts
+        run: |
+          set -euo pipefail
+          dist="${GITHUB_WORKSPACE}/dist/${{ matrix.platform }}"
+          stage="engram-${VERSION}-${{ matrix.platform }}"
+          mkdir -p "${dist}/${stage}"
+
+          for bin in engram-mcp engram-ingest engram-proxy; do
+            cp "target/release/${bin}" "${dist}/${stage}/${bin}"
+            cp "target/release/${bin}" "${dist}/${bin}-${{ matrix.platform }}"
+          done
+
+          tar -C "${dist}" -czf "${dist}/${stage}.tar.gz" "${stage}"
+
+          cd "${dist}"
+          assets=(
+            "${stage}.tar.gz"
+            "engram-mcp-${{ matrix.platform }}"
+            "engram-ingest-${{ matrix.platform }}"
+            "engram-proxy-${{ matrix.platform }}"
+          )
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${assets[@]}" > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          else
+            shasum -a 256 "${assets[@]}" > SHA256SUMS
+            shasum -a 256 -c SHA256SUMS
+          fi
+
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.platform }}
+          path: |
+            dist/${{ matrix.platform }}/engram-*.tar.gz
+            dist/${{ matrix.platform }}/engram-mcp-${{ matrix.platform }}
+            dist/${{ matrix.platform }}/engram-ingest-${{ matrix.platform }}
+            dist/${{ matrix.platform }}/engram-proxy-${{ matrix.platform }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download platform artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Assemble combined checksums
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          cp artifacts/engram-* release-assets/
+          cd release-assets
+          sha256sum engram-* > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          ls -l
+
+      - name: Create GitHub release with checksummed binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#rust-v}"
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" release-assets/* --clobber
+          else
+            gh release create "${RELEASE_TAG}" release-assets/* \
+              --verify-tag \
+              --title "Engram Rust gateway ${version}" \
+              --generate-notes
+          fi

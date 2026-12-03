@@ -55,6 +55,19 @@ pub struct AuditEvent<'a> {
     pub epoch: Option<u64>,
 }
 
+/// Owned audit event for a non-blocking writer task.
+#[derive(Debug, Clone)]
+pub struct AuditEventOwned {
+    pub action: String,
+    pub workspace: String,
+    pub project: Option<String>,
+    pub cleared_transactions: Vec<String>,
+    pub force: bool,
+    pub reason: String,
+    pub outcome: String,
+    pub epoch: Option<u64>,
+}
+
 /// Append-only JSONL sink for control-plane audit events.
 #[derive(Debug, Clone)]
 pub struct AuditLog {
@@ -98,6 +111,19 @@ impl AuditLog {
 
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    pub fn record_owned(&self, event: AuditEventOwned) {
+        self.record(&AuditEvent {
+            action: &event.action,
+            workspace: &event.workspace,
+            project: event.project.as_deref(),
+            cleared_transactions: &event.cleared_transactions,
+            force: event.force,
+            reason: &event.reason,
+            outcome: &event.outcome,
+            epoch: event.epoch,
+        });
     }
 
     pub fn record(&self, event: &AuditEvent<'_>) {
@@ -152,7 +178,7 @@ impl AuditLog {
                 use std::os::unix::fs::PermissionsExt;
                 // Tighten a pre-existing file too; create mode alone would
                 // leave an older 0644 sink world-readable.
-                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
             }
             file.write_all(&record)?;
             file.sync_data()

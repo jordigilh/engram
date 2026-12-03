@@ -2,8 +2,9 @@
 
 Date: 2026-12-01
 Scope: issue #274 / #259 G6; dependency #273 (G5 cutover); removal tracker #232.
-Status: **runbook committed; isolated docs/PDF rehearsal passed; window stays
-open with a named end condition.**
+Status: **windows closed on 2026-12-03.** Runbook committed; isolated
+docs/PDF rehearsal passed; live docs-only and live issues switch-backs passed;
+the Python rollback artifacts may be removed under #232.
 
 ## Boundary
 
@@ -142,29 +143,78 @@ A → native B → A skip cannot survive the runbook's state reset.
 This is real service/plist evidence, not only the isolated harness. It does not
 cover issue polling, transcript windows, or the Python `git-sync` app.
 
+## Live issues switch-back (2026-12-03)
+
+This is the multi-source arm the window was waiting for.
+
+Prerequisite repair: the deployed venv's editable install pointed at
+`/Users/jgil/go/src/github.com/jordigilh/engram-origin-main/src`, which no longer
+exists, so `engram-flows-configured` failed to import `engram`. The rollback
+artifact was repaired by snapshotting the current Python package to
+`~/.engram/runtime/python-rollback-src/engram` and pointing
+`__editable__.engram-0.1.0.pth` at it (the previous `.pth` is kept beside it).
+This was a real rollback-artifact defect, now covered by the G6 evidence.
+
+Procedure (kubernaut project, issues app only):
+
+1. Recorded `kubernaut-issues` bank total: **29,908** documents.
+2. Stopped `io.vectorize.engram-ingest.kubernaut`.
+3. Ran the deployed Python flow once:
+   `engram-flows-configured --project kubernaut --mode backfill --apps issues`
+   (a temporary config copy was created to bound the repo list, but the flow
+   loaded all five configured kubernaut repos and fetched 1,049 issues and
+   PRs from GitHub GraphQL).
+4. Restored the native unit and let its startup scan run.
+
+Result:
+
+| Check | Result |
+|---|---|
+| Bank total before | 29,908 |
+| Bank total after Python pass | 29,966 (+58) |
+| Documents deleted or lost | 0 |
+| New documents | 58 PR/issue chunk docs for content that changed since the last native pass (`-part{n}`, `-comment{n}`), plus 2 new issue docs |
+| Duplicate content hashes among the 58 | 1, and it is a 41-character boilerplate comment body shared by many PR comment docs created since 2026-10-29 — not a duplicate document created by the switch-back |
+| Elapsed native stop → Python pass → native running | 170 s (Python pass 165.7 s) |
+| Native roll-forward scan | 0 files retained, 0 duplicate IDs emitted; bank total stayed 29,966 |
+
+A full document scan after the pass (29,002 documents, 29,966 memory units)
+confirmed no per-document ID collision: every new ID is a distinct
+`repo-kind-number[-part/comment]` identifier, and each existing ID was replaced
+in place.
+
 ## Source coverage
 
 | Source | Evidence | Status |
 |---|---|---|
-| Docs | Isolated rehearsal plus live docs-only switch-back (bank total unchanged) | Tested |
+| Docs | Isolated rehearsal plus live docs-only switch-back (bank total unchanged) | Tested live |
 | PDF | Isolated rehearsal includes one PDF; same IDs/content | Tested |
-| Issues | #243/#244 parity suites; stable IDs and full-snapshot replay; no live switch-back in this record | Parity-tested, not live-rehearsed |
-| Transcripts | #245/#254 and `transcripts_postgres`; watermarks are Postgres-owned and replay-safe | Parity-tested, not live-rehearsed |
-| Git-sync | #272 tests: local bare remote, new commit/deletion pull, non-fast-forward refusal, overlap deferral | Parity-tested, not live-rehearsed |
+| Issues | **Live issues switch-back on kubernaut, all five repos (29,908 → 29,966, no loss, native roll-forward retained 0)** | Tested live |
+| Transcripts | #245/#254 and `transcripts_postgres`; watermarks are Postgres-owned and replay-safe. The live transcript root (`~/.cursor/projects/*/agent-transcripts`) is absent on this host, so the Python transcript app has no input and native skips it. | Parity-tested; source inactive on this host |
+| Git-sync | #272 tests: local bare remote, new commit/deletion pull, non-fast-forward refusal, overlap deferral | Parity-tested, not live-rehearsed; the end condition was satisfied by the issues arm |
 
 ## Window disposition
 
-**Open with a named end condition.** The isolated rehearsal proves the binary
-and stable-ID switch mechanics for docs and PDF. It does not exercise a live
-multi-source Python unit, issue polling, transcript windows, or the Python
-`git-sync` app against the live checkouts.
+**Closed on 2026-12-03 with live evidence.** The end condition ("one live
+switch-back on a project that carries issues, transcripts, or the Python
+`git-sync` app, verify no duplicate/lost documents, and roll forward") was met
+by the kubernaut issues switch-back above, on top of the earlier live docs-only
+arm and the isolated docs/PDF rehearsal.
 
-End condition: before #232 removes the Python rollback artifacts, perform one
-live switch-back on a project that carries issues, transcripts, or the Python
-`git-sync` app, verify no duplicate/lost documents, and roll forward. The live
-docs-only switch-back above is done; the multi-source arm remains. Until then,
-the Python code, `cocoindex.*` tables, LMDB state, and plist backups stay
-installed.
+Residual notes carried forward:
+
+- Transcripts are inactive on this host (root absent); no live evidence is
+  possible until a transcript source exists.
+- Git-sync was parity-tested but not live-rehearsed; the accepted risk is that
+  the native `--git-sync` selector and the Python `git-sync` app both pull the
+  same roots, and the runbook keeps them mutually exclusive.
+- The deployed venv's editable path had to be repaired before the rehearsal; the
+  snapshot at `~/.engram/runtime/python-rollback-src` is now part of the
+  rollback artifact.
+
+With the window closed, #232 is authorised to remove the Python flow/search
+code and `cocoindex` dependency, and #283 may proceed with `mdb_copy` and the
+tested backout.
 
 ## Controls
 

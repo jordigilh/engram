@@ -244,8 +244,8 @@ backout before dropping anything.
 2. Prove parity on a frozen fixture: emitted operations, stable IDs, chunk
    text, and metadata; then shadow-run against the Python flows.
 3. Switch ingestion services to Rust and keep Python flows as the rollback for
-   one soak window. **Done for the recorded deployment (#273); the soak and
-   rollback rehearsal stay open under G6.**
+   one soak window. **Done for the recorded deployment (#273); the G6 window
+   closed on 2026-12-03 after live docs and issues switch-backs.**
 4. Disable the flow, watchdog, and watch-sync services; stop running
    `engram-flows-configured` and `engram-search-configured`. **Flow and watchdog
    are retired; the watch-mirror refresher stays because docs sources read its
@@ -288,8 +288,9 @@ backout before dropping anything.
   processes never pull one checkout.
 - Rollback to the last Python artifact is documented and tested, or the window
   is explicitly closed. The G6 record is
-  `docs/audits/2026-12-01-274-rollback-rehearsal.md`; the window stays open
-  until a live multi-source switch-back passes before #232.
+  `docs/audits/2026-12-01-274-rollback-rehearsal.md`; **the window closed on
+  2026-12-03** after isolated docs/PDF, live docs-only, and live issues
+  switch-backs with no lost documents. Removal (#232/#283) may proceed.
 
 ## Open risks
 

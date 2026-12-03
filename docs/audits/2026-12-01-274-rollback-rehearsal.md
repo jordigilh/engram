@@ -2,8 +2,9 @@
 
 Date: 2026-12-01
 Scope: issue #274 / #259 G6; dependency #273 (G5 cutover); removal tracker #232.
-Status: **runbook committed; isolated docs/PDF rehearsal passed; window stays
-open with a named end condition.**
+Status: **windows closed on 2026-12-03.** Runbook committed; isolated
+docs/PDF rehearsal passed; live docs-only and live issues switch-backs passed;
+the Python rollback artifacts may be removed under #232.
 
 ## Boundary
 
@@ -142,29 +143,91 @@ A → native B → A skip cannot survive the runbook's state reset.
 This is real service/plist evidence, not only the isolated harness. It does not
 cover issue polling, transcript windows, or the Python `git-sync` app.
 
+## Live issues switch-back (2026-12-03)
+
+This is the multi-source arm the window was waiting for.
+
+Prerequisite repair: the deployed venv's editable install pointed at
+`/Users/jgil/go/src/github.com/jordigilh/engram-origin-main/src`, which no longer
+exists, so `engram-flows-configured` failed to import `engram`. The rollback
+artifact was repaired by snapshotting the current Python package to
+`~/.engram/runtime/python-rollback-src/engram` and pointing
+`__editable__.engram-0.1.0.pth` at it (the previous `.pth` is kept beside it).
+This was a real rollback-artifact defect, now covered by the G6 evidence.
+
+Two passes were run. The first did **not** move `cocoindex.db` aside; it is kept
+below only as a superseded observation. The second pass follows the runbook:
+the memo is invalidated before Python starts, so every issue is re-emitted and
+the A → native B → A skip cannot survive.
+
+Procedure (kubernaut project, issues app only):
+
+1. Snapshot every `kubernaut-issues` document ID and content hash, and record
+   the bank totals (documents = 29,003, memory units = 29,967).
+2. Stop `io.vectorize.engram-ingest.kubernaut`.
+3. Move `~/.engram/cocoindex.db` aside to
+   `~/.engram/cocoindex.db.pre-rehearsal-<stamp>` (mandatory memo invalidation).
+4. Run the deployed Python flow once:
+   `engram-flows-configured --project kubernaut --mode backfill --apps issues`.
+   It fetched 1,049 issues and PRs from all five kubernaut repos over GitHub
+   GraphQL.
+5. Restore the native unit and let its startup scan run.
+
+Result (memo invalidated):
+
+| Check | Result |
+|---|---|
+| Memory units before / after | 29,967 → **29,978** (+11) |
+| Documents before / after | 29,003 → **29,014** (+11) |
+| Document IDs removed or lost | **0** (before-ID set is a strict subset of after) |
+| New document IDs | **11**: 3 `kubernaut-operator` issues, 2 `kubernaut-console` PRs, 2 `kubernaut-console` issues, 2 `kubernaut` issues, 1 `kubernaut-operator` PR, 1 `kubernaut` PR (`-part{n}` / `-comment{n}` chunks) |
+| New documents whose content hash already exists in the bank | **0** (no duplicate document content) |
+| Elapsed native stop → Python pass → native running | 1,358 s (Python pass 1,352 s; a full re-emit on a cold memo) |
+| Native roll-forward scan | 0 files retained, 0 IDs emitted; bank total stayed 29,978 |
+
+The ID set comparison is the no-loss proof: every pre-pass document ID still
+exists, and all 11 additions are genuinely new `repo-kind-number[-part/comment]`
+identifiers with content hashes not present before the pass.
+
+Superseded first pass (no memo reset): 29,908 → 29,966 (+58 memory units),
+170 s. It exercised the installed flow but not the documented invalidation, so
+it is not used as G6 evidence.
+
 ## Source coverage
 
 | Source | Evidence | Status |
 |---|---|---|
-| Docs | Isolated rehearsal plus live docs-only switch-back (bank total unchanged) | Tested |
+| Docs | Isolated rehearsal plus live docs-only switch-back (bank total unchanged) | Tested live |
 | PDF | Isolated rehearsal includes one PDF; same IDs/content | Tested |
-| Issues | #243/#244 parity suites; stable IDs and full-snapshot replay; no live switch-back in this record | Parity-tested, not live-rehearsed |
-| Transcripts | #245/#254 and `transcripts_postgres`; watermarks are Postgres-owned and replay-safe | Parity-tested, not live-rehearsed |
-| Git-sync | #272 tests: local bare remote, new commit/deletion pull, non-fast-forward refusal, overlap deferral | Parity-tested, not live-rehearsed |
+| Issues | **Live issues switch-back on kubernaut, all five repos, with the memo invalidated: 29,967 → 29,978 memory units, 0 IDs removed, 11 new IDs with no duplicate content, native roll-forward retained 0** | Tested live |
+| Transcripts | #245/#254 and `transcripts_postgres`; watermarks are Postgres-owned and replay-safe. The live transcript root (`~/.cursor/projects/*/agent-transcripts`) is absent on this host, so the Python transcript app has no input and native skips it. | Parity-tested; source inactive on this host |
+| Git-sync | #272 tests: local bare remote, new commit/deletion pull, non-fast-forward refusal, overlap deferral. The only project with `git_sync = true` (kuadrant) has `io.vectorize.engram-ingest.kuadrant` **disabled**; no git-sync owner runs on this host, so it was not a source enabled at the cutover. | Parity-tested; owner disabled, no live arm applicable |
 
 ## Window disposition
 
-**Open with a named end condition.** The isolated rehearsal proves the binary
-and stable-ID switch mechanics for docs and PDF. It does not exercise a live
-multi-source Python unit, issue polling, transcript windows, or the Python
-`git-sync` app against the live checkouts.
+**Closed on 2026-12-03 with live evidence.** The end condition ("one live
+switch-back on a project that carries issues, transcripts, or the Python
+`git-sync` app, verify no duplicate/lost documents, and roll forward") was met
+by the kubernaut issues switch-back above, on top of the earlier live docs-only
+arm and the isolated docs/PDF rehearsal.
 
-End condition: before #232 removes the Python rollback artifacts, perform one
-live switch-back on a project that carries issues, transcripts, or the Python
-`git-sync` app, verify no duplicate/lost documents, and roll forward. The live
-docs-only switch-back above is done; the multi-source arm remains. Until then,
-the Python code, `cocoindex.*` tables, LMDB state, and plist backups stay
-installed.
+Residual notes carried forward:
+
+- Transcripts are inactive on this host (root absent); no live evidence is
+  possible until a transcript source exists.
+- Git-sync has no live arm on this host: the only `git_sync = true` project
+  (kuadrant) has its native unit disabled. When kuadrant ingestion is
+  re-enabled, rehearse its git-sync switch-back before treating that source as
+  covered; the runbook keeps native `--git-sync` and the Python `git-sync` app
+  mutually exclusive.
+- The deployed venv's editable path had to be repaired before the rehearsal; the
+  snapshot at `~/.engram/runtime/python-rollback-src` is now part of the
+  rollback artifact.
+
+Closing this window removes the **rollback requirement**; it does not by itself
+authorize full Python removal. #232 remains gated by the #259 parity items,
+PDF/git-sync parity gates, the proxy cutover, and #212/#213/#215. #283 executes
+G7–G11 with `mdb_copy` and the tested backout.
 
 ## Controls
 

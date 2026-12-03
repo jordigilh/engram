@@ -260,6 +260,27 @@ For self-healing checkout hooks, use the generic or family templates in
 [`git-hooks/README.md`](../git-hooks/README.md). Replace the family restart
 commands with `systemctl --user restart <unit-name>.service` for Linux.
 
+## 10. Run the native MCP gateway (optional)
+
+When the Rust gateway is the production path, run `engram-mcp` as a user-level
+systemd service instead of starting it by hand. The unit is
+[`systemd/engram-mcp.service`](../systemd/engram-mcp.service) and mirrors
+`launchd/io.vectorize.engram-mcp.plist`:
+
+```bash
+mkdir -p ~/.config/systemd/user ~/.engram/logs
+cp systemd/engram-mcp.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now engram-mcp.service
+systemctl --user status engram-mcp.service
+journalctl --user -u engram-mcp.service -f
+```
+
+The unit expects `/usr/local/bin/engram-mcp` and the registry at
+`~/.engram/runtime/native-instances.toml`; edit `ExecStart` when installing the
+release binary elsewhere. Prebuilt binaries and checksum verification are
+documented in [`RELEASE-RUST-BINARIES.md`](RELEASE-RUST-BINARIES.md).
+
 ## Continue with the platform-agnostic steps
 
 Continue with the platform-agnostic setup in [`INSTALL.md`](INSTALL.md), then

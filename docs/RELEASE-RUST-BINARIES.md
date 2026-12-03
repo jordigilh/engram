@@ -81,16 +81,38 @@ The reported version must match the release tag.
 ## Service setup
 
 The binaries are plain executables and do not change how the services are
-supervised:
+supervised.
 
-- **macOS**: use the launchd plists under [`launchd/`](../launchd) as described
-  in [`INSTALL.md`](INSTALL.md).
-- **Linux/Fedora/RHEL**: use the systemd units as described in
-  [`INSTALL-linux.md`](INSTALL-linux.md).
+### macOS (launchd)
 
-Point the unit or plist `ExecStart` at the installed binary path
-(for example `/usr/local/bin/engram-mcp`) and restart the service after
-upgrading a binary.
+Use the launchd plists under [`launchd/`](../launchd) as described in
+[`INSTALL.md`](INSTALL.md). A launchd job selects the executable with `Program`
+or the first entry of `ProgramArguments`; it does not use `ExecStart`. Update
+that entry to the installed binary path, for example
+`/usr/local/bin/engram-mcp`, then reload the job.
+
+### Linux (systemd)
+
+The repository ships a user-level gateway unit at
+[`systemd/engram-mcp.service`](../systemd/engram-mcp.service). Install it with:
+
+```bash
+mkdir -p ~/.config/systemd/user ~/.engram/logs
+cp systemd/engram-mcp.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now engram-mcp.service
+systemctl --user status engram-mcp.service
+```
+
+The unit expects `~/.engram/runtime/native-instances.toml` and
+`/usr/local/bin/engram-mcp`. Edit its `ExecStart` if the registry or binary
+lives elsewhere. See
+[`INSTALL-linux.md`](INSTALL-linux.md#10-run-the-native-mcp-gateway-optional)
+for the surrounding Linux setup.
+
+For systemd, point the unit's `ExecStart` at the installed binary path and
+restart the service after upgrading a binary; for launchd, update `Program` or
+`ProgramArguments` instead.
 
 ## Upgrading
 

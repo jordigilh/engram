@@ -194,6 +194,12 @@ class DownstreamSession:
     workspace: str | None = None
     upstream_url: str | None = None
     serena_session_id: str | None = None
+    migration_lock: asyncio.Lock | None = None
+
+    def lock_for_migration(self):
+        if self.migration_lock is None:
+            self.migration_lock = asyncio.Lock()
+        return self.migration_lock
 
 
 class SessionProjectMismatch(Exception):
@@ -756,7 +762,7 @@ def build_app(
         may cover only some roots; an unmapped root still falls back to the
         shared upstream, so it must use the real activation call.
         """
-        if supervisor is not None:
+        if supervisor is not None and workspace is not None:
             return _already_pinned
         if workspace is not None:
             key = WorkspaceRegistry.canonicalize(workspace)
@@ -1153,11 +1159,26 @@ def build_app(
             if requested_workspace is not None:
                 if not await sessions.bind_workspace(downstream_session_id, entry, requested_workspace):
                     return Response(status_code=409, content=b"MCP session is bound to another workspace")
-                target_url = await _url_for_workspace(entry.workspace)
-                if entry.upstream_url != target_url:
-                    # A session may initialize without ?workspace and bind a
-                    # mapped workspace later. Move the upstream session to the
-                    # endpoint that owns that workspace before forwarding.
+
+            async def current_url() -> str:
+                if entry.workspace is not None:
+                    # Re-resolve every forward: a supervisor may have recycled
+                    # the process/port, and a workspace map may have a pinned
+                    # endpoint different from the session's initial URL.
+                    return await _url_for_workspace(entry.workspace)
+                return entry.upstream_url or await _url_for_workspace(None)
+
+            async def reconcile_endpoint() -> Response | None:
+                """Move a bound session to the endpoint that owns its workspace."""
+                if entry.workspace is None:
+                    return None
+                async with entry.lock_for_migration():
+                    try:
+                        target_url = await current_url()
+                    except WorkspaceBusy as busy:
+                        return _busy_response(busy, message)
+                    if entry.upstream_url == target_url:
+                        return None
                     old_url = entry.upstream_url or upstream_url
                     old_session = entry.upstream_session_id
                     try:
@@ -1171,7 +1192,7 @@ def build_app(
                     except Exception as exc:
                         log.warning(
                             "could not rebind %s to %s: %s",
-                            requested_workspace,
+                            entry.workspace,
                             target_url,
                             exc,
                         )
@@ -1183,14 +1204,24 @@ def build_app(
                             headers={"Retry-After": "1"},
                             media_type="application/json",
                         )
-                    await _close_upstream_session(old_url, old_session)
-                    await sessions.replace_upstream(
-                        downstream_session_id,
-                        entry,
-                        upstream_session_id,
-                        serena_session_id,
-                        upstream_url=target_url,
-                    )
+                    # Close only the session this migration replaced; another
+                    # request may already have committed a newer one.
+                    if entry.upstream_session_id == old_session:
+                        await _close_upstream_session(old_url, old_session)
+                        await sessions.replace_upstream(
+                            downstream_session_id,
+                            entry,
+                            upstream_session_id,
+                            serena_session_id,
+                            upstream_url=target_url,
+                        )
+                    else:
+                        await _close_upstream_session(target_url, upstream_session_id)
+                    return None
+
+            reconcile_error = await reconcile_endpoint()
+            if reconcile_error is not None:
+                return reconcile_error
 
             async def forward_raw() -> Response:
                 headers = {
@@ -1199,15 +1230,13 @@ def build_app(
                     if k.lower() not in _DROP_REQUEST_HEADERS and k.lower() != "mcp-session-id"
                 }
                 headers["mcp-session-id"] = entry.upstream_session_id
-                url = entry.upstream_url or await _url_for_workspace(entry.workspace)
+                url = await current_url()
                 return await _upstream_request(
                     url, "POST", body, _upstream_headers(headers)
                 )
 
             async def refresh_session() -> None:
-                session_url = entry.upstream_url or await _url_for_workspace(
-                    entry.workspace
-                )
+                session_url = await current_url()
                 (
                     upstream_session_id,
                     serena_session_id,
@@ -1335,6 +1364,8 @@ def build_app(
 
             try:
                 return _with_downstream_session(await forward_with_recovery(), downstream_session_id)
+            except WorkspaceBusy as busy:
+                return _busy_response(busy, message)
             except Exception as exc:
                 import httpx
 

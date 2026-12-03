@@ -804,7 +804,11 @@ async fn python_and_rust_multiplexes_match_the_fixture() {
         .stderr(Stdio::null());
     let mut rust_child = ChildGuard::new(rust_command);
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("parity HTTP client");
     wait_for_port(python_port, python_child.child_mut(), "python multiplex");
     wait_for_port(rust_port, rust_child.child_mut(), "rust gateway");
     wait_for_mcp(

@@ -44,18 +44,24 @@ part of the deployment.
 
 > **Serena from a container (#289).** The host `engram-mcp` binds loopback
 > only (`127.0.0.1:8898`), so `host.containers.internal` cannot reach it by
-> itself. Put a loopback bridge on the host and point the Serena backend at
-> `host.containers.internal:18898`:
+> itself. Use one of these modes:
 >
-> ```bash
-> socat TCP-LISTEN:18898,bind=0.0.0.0,reuseaddr,fork TCP:127.0.0.1:8898
-> ```
+> - **Host networking (Linux):** run the container with `--network host` and
+>   use `http://127.0.0.1:8898/mcp/...` (no bridge, no port 18898).
+> - **Bridge:** bind the bridge to the host-only address that
+>   `host.containers.internal` resolves to, never `0.0.0.0`:
 >
-> The registry examples use that bridge port. Where host networking is
-> available, `--network host` with `http://127.0.0.1:8898/mcp/...` is the
-> alternative. Do not reinstall the Python multiplex just to cross the
-> container boundary; the canonical native topology is the Rust supervisor
-> behind :8898.
+>   ```bash
+>   BRIDGE_IP="<host-only bridge address>"   # e.g. Podman's host-gateway IP
+>   socat TCP-LISTEN:18898,bind="$BRIDGE_IP",reuseaddr,fork TCP:127.0.0.1:8898
+>   ```
+>
+>   The bridge registry examples use `host.containers.internal:18898`. Add a
+>   host firewall rule so that bridge address is reachable only from the
+>   container network, not from remote hosts.
+>
+> Do not reinstall the Python multiplex just to cross the container boundary;
+> the canonical native topology is the Rust supervisor behind :8898.
 
 The existing GitHub Actions workflow publishes a new multi-architecture
 `runtime-<commit>` image and updates `runtime-latest` whenever

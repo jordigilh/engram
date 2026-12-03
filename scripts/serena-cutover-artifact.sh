@@ -92,9 +92,9 @@ prepare_stage() {
         mkdir -p "$stage/deployed/$(dirname "$relative")"
         cp "$source" "$stage/deployed/$relative"
     done
-    if ! find "$stage/deployed" -type f | grep -q .; then
-        # No live definition was present (fresh/staged host). Fall back to the
-        # archived repository templates so the restore has something to run.
+    if ! find "$stage/deployed" -type f -name '*serena-multiplex*' | grep -q .; then
+        # No live multiplex definition was present (fresh/staged host). A
+        # liveness-only live home must not suppress this fallback.
         mkdir -p "$stage/deployed/Library/LaunchAgents" \
             "$stage/deployed/.config/systemd/user"
         cp "$stage/launchd/io.vectorize.serena-multiplex.kubernaut-family.plist" \
@@ -290,6 +290,15 @@ selftest() {
     tar -tzf "$tmp/fallback/fallback.tar.gz" \
         | grep -q 'deployed/Library/LaunchAgents/io.vectorize.serena-multiplex.kubernaut-family.plist' \
         || die "empty live-home fallback did not stage a launchd plist"
+    liveness_only="$tmp/liveness-only"
+    mkdir -p "$liveness_only/Library/LaunchAgents"
+    printf '<plist/>\n' > \
+        "$liveness_only/Library/LaunchAgents/io.vectorize.serena-liveness.kubernaut-family.plist"
+    create_archive --home "$home" --user-home "$liveness_only" --repo "$repo" \
+        --ref HEAD --dest "$tmp/liveness-fallback" --name liveness.tar.gz >/dev/null
+    tar -tzf "$tmp/liveness-fallback/liveness.tar.gz" \
+        | grep -q 'deployed/Library/LaunchAgents/io.vectorize.serena-multiplex.kubernaut-family.plist' \
+        || die "liveness-only live home did not stage the multiplex fallback"
 
     # Negative checks: traversal names, unsafe archive members, tampered manifest.
     if ( create_archive --home "$home" --user-home "$user_home" --repo "$repo" \

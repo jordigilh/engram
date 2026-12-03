@@ -50,6 +50,12 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/serena-latency.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT INT TERM
 headers="$tmp/headers"
 
+result_ok() {
+    grep -q '"result"' "$tmp/body" \
+        && grep -q '"content"' "$tmp/body" \
+        && ! grep -Eq '"isError"[[:space:]]*:[[:space:]]*true' "$tmp/body"
+}
+
 post() {
     body=$1
     shift
@@ -74,13 +80,13 @@ post_session '{"jsonrpc":"2.0","method":"notifications/initialized"}'
 
 if [ -n "$activate" ]; then
     post_session "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"activate_project\",\"arguments\":{\"project\":\"$activate\"}}}"
-    grep -q '"result"' "$tmp/body" || die "activate_project returned no result"
+    result_ok || die "activate_project returned an error or no result"
 fi
 
 call_body="{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$arguments}}"
 # Warm-up so the first call's LSP/process activation is not in the samples.
 post_session "$call_body"
-grep -q '"result"' "$tmp/body" || die "$tool warm-up returned no result"
+result_ok || die "$tool warm-up returned an error or no result"
 
 samples_file="$tmp/samples"
 : > "$samples_file"
@@ -98,7 +104,7 @@ while [ "$index" -lt "$samples" ]; do
             -H 'Accept: application/json, text/event-stream' \
             --data "$call_body")
     fi
-    grep -q '"result"' "$tmp/body" || die "$tool sample returned no result"
+    result_ok || die "$tool sample returned an error or no result"
     awk -v seconds="$elapsed" 'BEGIN {printf "%.3f\n", seconds * 1000}' >> "$samples_file"
     index=$((index + 1))
 done

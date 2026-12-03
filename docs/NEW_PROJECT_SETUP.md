@@ -608,6 +608,11 @@ daemon to install: the gateway reads `[instances.*.backends.serena]` from
 `~/.engram/runtime/native-instances.toml` and spawns Serena from the configured
 command template.
 
+Each family route runs its own supervisor and reserves ports independently, so
+route ranges must not overlap. With `port_base = P` and `port_span = S`, a
+route owns `P .. P + S - 1`; give every route a disjoint range (for example
+19000/200, 19200/200, 19400/200) and keep `P + S - 1 <= 65535`.
+
 Add the supervisor block to each family route:
 
 ```toml

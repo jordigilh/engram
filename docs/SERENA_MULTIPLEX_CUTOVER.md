@@ -244,13 +244,17 @@ Keep the rollback artifact and the pre-cutover config backup for the full
 window. Do not delete the Python source or console script until #232 closes the
 window.
 
-Metrics source: `$HOME/.engram/logs/gateway-calls.jsonl`. Compute the same
-window before and after cutover (replace dates):
+Metrics source: `$HOME/.engram/logs/gateway-calls.jsonl`. Use equal-duration
+baseline and post-cutover windows and replace the boundaries explicitly; do
+not aggregate the whole retained log:
 
 ```bash
 LOG="$HOME/.engram/logs/gateway-calls.jsonl"
+START="${START:?set the window start ISO timestamp}"
+END="${END:?set the window end ISO timestamp}"
 ROWS=$(mktemp)
-jq -c 'select(.backend == "serena")' "$LOG" > "$ROWS"
+jq -c --arg start "$START" --arg end "$END" \
+  'select(.backend == "serena" and .ts >= $start and .ts < $end)' "$LOG" > "$ROWS"
 calls=$(wc -l < "$ROWS" | tr -d ' ')
 errors=$(jq -r 'select(.outcome != "ok") | .outcome' "$ROWS" | wc -l | tr -d ' ')
 latencies=$(mktemp)
@@ -347,7 +351,10 @@ for plist in "$REHEARSAL"/deployed/Library/LaunchAgents/io.vectorize.serena-mult
 done
 ready=0
 for _ in $(seq 1 30); do
-  if curl -fsS --max-time 2 "http://127.0.0.1:8893/mcp/<project>" >/dev/null; then
+  if curl -fsS --max-time 2 -X POST "http://127.0.0.1:8893/mcp/<project>" \
+      -H 'Content-Type: application/json' \
+      -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
+      | grep -q '"result"'; then
     ready=1
     break
   fi
@@ -366,9 +373,12 @@ into a non-existent `site-packages/engram` tree is not a supported rollback.
 Replace the supervisor block in `native-instances.toml` with the URL relay from
 [`native-instances.python-rollback.toml.example`](native-instances.python-rollback.toml.example)
 **before** bootstrapping the gateway. Remove `command`/`args`/`allowed_roots`;
-keep `workspace_routing = true`. Repeat the section 6 verification. Drain or
-archive the invalidation spool and reset workspace state before relying on the
-legacy path (see `SERENA_INVALIDATION_ROLLOUT.md` section 6).
+keep `workspace_routing = true`. Then verify the rollback topology, not the
+Rust topology: the Python multiplex is listening on `:8893` and healthy, the
+Rust gateway relays to it, the catalog contains all 17 Serena tools, and one
+read/write call succeeds; there should be no Rust-supervised Serena children.
+Drain or archive the invalidation spool and reset workspace state before
+relying on the legacy path (see `SERENA_INVALIDATION_ROLLOUT.md` section 6).
 
 Linux: repeat with the archived
 `$REHEARSAL/deployed/.config/systemd/user/*serena-multiplex*.service` and

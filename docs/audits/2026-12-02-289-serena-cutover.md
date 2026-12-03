@@ -156,6 +156,15 @@ slice does not claim ASVS clauses beyond those concrete checks.
   workspace now moves to that endpoint before forwarding), corrected the
   rollback readiness probe, added negative artifact/parity tests, and aligned
   the Python supervisor `--project {workspace}` requirement in the docs.
+- Review pass 4 (CodeRabbit, 15 threads): addressed all 15. Docs now require
+  disjoint supervisor port ranges, document bridge vs host-network URLs and a
+  host-only bridge bind, bound the soak window explicitly, use POST readiness
+  after rollback, and list rollback-specific checks. The artifact checks
+  multiplex coverage independently from liveness, the latency probe rejects
+  `isError`/missing results, and the Rust parity client has finite timeouts.
+  The Python rollback path keeps shared activation for unbound sessions,
+  reconciles each bound session before forwarding, serializes per-session
+  migration, and re-resolves supervisor endpoints on every forward.
 
 ## Residual risks
 

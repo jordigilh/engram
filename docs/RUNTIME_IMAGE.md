@@ -46,8 +46,18 @@ part of the deployment.
 > only (`127.0.0.1:8898`), so `host.containers.internal` cannot reach it by
 > itself. Use one of these modes:
 >
-> - **Host networking (Linux):** run the container with `--network host` and
->   use `http://127.0.0.1:8898/mcp/...` (no bridge, no port 18898).
+> - **Host networking (Linux):** run the container with `--network host`, and
+>   override the image command so the public runtime gateway also stays on
+>   loopback:
+>
+>   ```bash
+>   podman run --rm --network host \
+>     -v "$HOME/.engram/runtime/instances.toml:/etc/engram/instances.toml:ro" \
+>     quay.io/jordigilh/engram:runtime-latest \
+>     --config /etc/engram/instances.toml --host 127.0.0.1
+>   ```
+>
+>   Use `http://127.0.0.1:8898/mcp/...` for Serena (no bridge, no port 18898).
 > - **Bridge:** bind the bridge to the host-only address that
 >   `host.containers.internal` resolves to, never `0.0.0.0`:
 >
@@ -56,9 +66,11 @@ part of the deployment.
 >   socat TCP-LISTEN:18898,bind="$BRIDGE_IP",reuseaddr,fork TCP:127.0.0.1:8898
 >   ```
 >
->   The bridge registry examples use `host.containers.internal:18898`. Add a
->   host firewall rule so that bridge address is reachable only from the
->   container network, not from remote hosts.
+>   The bridge registry examples use `host.containers.internal:18898`. Set
+>   `headers = { Host = "127.0.0.1:8898" }` on the Serena bridge backend; the
+>   Rust gateway rejects a non-loopback Host header. Add a host firewall rule
+>   so that bridge address is reachable only from the container network, not
+>   from remote hosts.
 >
 > Do not reinstall the Python multiplex just to cross the container boundary;
 > the canonical native topology is the Rust supervisor behind :8898.

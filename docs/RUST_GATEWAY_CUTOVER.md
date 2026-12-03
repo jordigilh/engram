@@ -24,7 +24,7 @@ Target: replace the Python `engram-gateway` on `127.0.0.1:8898` with
 
 ```sh
 mkdir -p ~/.engram/bin
-cargo build --release -p engram-mcp --locked
+cargo build --release --manifest-path rust/Cargo.toml -p engram-mcp --locked
 install -m 0755 rust/target/release/engram-mcp ~/.engram/bin/engram-mcp
 sed "s#__HOME__#$HOME#g" launchd/io.vectorize.engram-mcp.plist \
   > ~/Library/LaunchAgents/io.vectorize.engram-mcp.plist
@@ -65,7 +65,12 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.vectorize.engram-gate
 launchctl print gui/$(id -u)/io.vectorize.engram-gateway-native | head -10
 ```
 
-Python reads the same `native-instances.toml`; no config change is needed.
+Before bootstrapping the Python gateway, restore the Python-compatible URL
+relay for every Serena route: the post-cutover supervisor form
+(`kind = "http"` with `command` and no `url`) is rejected by the Python
+registry parser. Use `docs/native-instances.python-rollback.toml.example` (or
+equivalent `url` entries) and remove `command`/`args`/`allowed_roots`. The
+"same config" statement applies only before the supervisor form is installed.
 The OAuth-free local routes recover without re-authentication.
 
 ## Soak checks

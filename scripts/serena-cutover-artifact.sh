@@ -10,7 +10,8 @@
 # Usage:
 #   scripts/serena-cutover-artifact.sh create \
 #     --home "$HOME/.engram" --user-home "$HOME" --repo . \
-#     --ref <pre-cutover-ref> --dest "$HOME/.engram/artifacts"
+#     --ref <pre-cutover-ref> --code-ref <cutover-ref> \
+#     --dest "$HOME/.engram/artifacts"
 #   scripts/serena-cutover-artifact.sh verify --artifact FILE [--sha256 HEX]
 #   scripts/serena-cutover-artifact.sh restore --artifact FILE \
 #     --home DIR [--sha256 HEX] [--rehearse]
@@ -62,16 +63,20 @@ prepare_stage() {
     ref=$3
     home=$4
     user_home=$5
+    code_ref=$6
 
     mkdir -p "$stage/venv/bin" "$stage/deployed"
     git -C "$repo" archive "$ref" \
         src/engram/__init__.py \
-        src/engram/pipeline/serena_multiplex.py \
         src/engram/pipeline/serena_supervisor.py \
         src/engram/pipeline/serena_workspaces.py \
         src/engram/pipeline/serena_liveness.py \
         src/engram/pipeline/zvec_policy.py \
         launchd systemd scripts/serena-launchd-supervisor.py \
+        | tar -x -C "$stage"
+    # serena_multiplex.py carries rollback-path fixes made after the templates
+    # were removed; take it from the cutover commit, not the old template ref.
+    git -C "$repo" archive "$code_ref" src/engram/pipeline/serena_multiplex.py \
         | tar -x -C "$stage"
     required_member "$stage/src/engram/__init__.py"
     required_member "$stage/src/engram/pipeline/serena_multiplex.py"
@@ -109,6 +114,7 @@ create_archive() {
     user_home=
     repo=
     ref=
+    code_ref=
     dest=
     name=
     while [ "$#" -gt 0 ]; do
@@ -117,6 +123,7 @@ create_archive() {
             --user-home) user_home=$2; shift 2 ;;
             --repo) repo=$2; shift 2 ;;
             --ref) ref=$2; shift 2 ;;
+            --code-ref) code_ref=$2; shift 2 ;;
             --dest) dest=$2; shift 2 ;;
             --name) name=$2; shift 2 ;;
             *) die "unknown create option: $1" ;;
@@ -126,6 +133,7 @@ create_archive() {
         || die "create requires --home, --user-home, --repo, --ref, and --dest"
     [ -d "$home" ] || die "home not found: $home"
     [ -d "$repo" ] || die "repo not found: $repo"
+    [ -n "$code_ref" ] || code_ref=$ref
     mkdir -p "$dest"
     stamp=$(date -u +%Y%m%dT%H%M%SZ)
     [ -n "$name" ] || name="serena-python-rollback-$stamp.tar.gz"
@@ -135,7 +143,7 @@ create_archive() {
     archive="$dest/$name"
     stage=$(mktemp -d "${TMPDIR:-/tmp}/serena-cutover-artifact.XXXXXX")
     trap 'rm -rf "$stage"' EXIT INT TERM
-    prepare_stage "$stage" "$repo" "$ref" "$home" "$user_home"
+    prepare_stage "$stage" "$repo" "$ref" "$home" "$user_home" "$code_ref"
 
     (
         cd "$stage"

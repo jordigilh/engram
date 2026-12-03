@@ -77,6 +77,8 @@ Result on 2026-12-02:
   visible, and `tools/list` is compared as a first-class result.
 - The test exits non-zero on any unexplained diff or a read identity below
   95% (current fixture: 10/10, 100%). It runs in the `serena-parity` CI job.
+- **Scope:** parity covers the URL-relay path. Supervisor spawn/eviction and
+  liveness are covered by `serena_workspace_routing`, not this fixture.
 
 ## Test and evidence
 
@@ -91,7 +93,7 @@ cargo test --manifest-path rust/Cargo.toml -p engram-mcp registry::tests
 
 Result: parity integration test passed; rollback artifact selftest passed;
 27 workspace-routing tests and 11 registry tests passed. The Python Serena
-suite (including the pinned-endpoint regression and late-bind routing) is 106 passed.
+suite (including the pinned-endpoint regression and late-bind routing) is 108 passed.
 
 There are no Python cutover-tooling modules or coverage gates to maintain after
 the direction change; the harness and artifact checks are Rust/shell artifacts
@@ -165,6 +167,13 @@ slice does not claim ASVS clauses beyond those concrete checks.
   The Python rollback path keeps shared activation for unbound sessions,
   reconciles each bound session before forwarding, serializes per-session
   migration, and re-resolves supervisor endpoints on every forward.
+- Review pass 5 (PR #303 CodeRabbit, 11 threads): corrected project-server
+  filenames, Cargo manifest path, Python-compatible registry rollback,
+  cutover-commit module archive (`--code-ref`), isolated validation spool,
+  same-upstream latency measurement, parity relay-scope statement, and curl
+  transfer bounds. Python now rejects shared-fallback mappings, activates
+  explicit mapped endpoints, reports failed session replacement, and closes a
+  replacement session when its downstream session disappears.
 
 ## Residual risks
 

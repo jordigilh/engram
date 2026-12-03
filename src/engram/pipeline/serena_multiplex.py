@@ -267,7 +267,7 @@ class DownstreamSessionRegistry:
         upstream_session_id: str,
         serena_session_id: str | None = None,
         upstream_url: str | None = None,
-    ) -> None:
+    ) -> bool:
         async with self._lock:
             if self._sessions.get(session_id) is entry:
                 entry.upstream_session_id = upstream_session_id
@@ -275,6 +275,8 @@ class DownstreamSessionRegistry:
                 if upstream_url is not None:
                     entry.upstream_url = upstream_url
                 entry.last_used = self._clock()
+                return True
+            return False
 
     async def bind_workspace(self, session_id: str, entry: DownstreamSession, workspace: str) -> bool:
         async with self._lock:
@@ -754,20 +756,26 @@ def build_app(
     async def _already_pinned(_project: str) -> None:
         return None
 
-    def activation_for(workspace: str | None):
-        """Pin only when the target endpoint owns this workspace already.
+    activate_by_url: dict[str, Callable[[str], Awaitable[None]]] = {}
 
-        A supervisor spawns a process per workspace (and startup requires the
-        command to pass ``--project {workspace}``). A workspace_upstreams map
-        may cover only some roots; an unmapped root still falls back to the
-        shared upstream, so it must use the real activation call.
+    def activation_for(workspace: str | None):
+        """Choose the activation callable for the workspace's real endpoint.
+
+        Supervisor processes are started with ``--project {workspace}`` and are
+        already pinned. An explicit workspace_upstreams endpoint is not proven
+        pinned, so activate it on that endpoint (never on the shared fallback).
         """
         if supervisor is not None and workspace is not None:
             return _already_pinned
         if workspace is not None:
             key = WorkspaceRegistry.canonicalize(workspace)
-            if key in workspace_upstreams:
-                return _already_pinned
+            mapped_url = workspace_upstreams.get(key)
+            if mapped_url is not None:
+                if mapped_url not in activate_by_url:
+                    activate_by_url[mapped_url] = _make_activate(
+                        mapped_url, upstream_host_header
+                    )
+                return activate_by_url[mapped_url]
         return activate
 
     registry = WorkspaceRegistry()
@@ -780,6 +788,11 @@ def build_app(
     }
     if len(set(workspace_upstreams.values())) != len(workspace_upstreams):
         raise ValueError("each workspace must map to a distinct Serena endpoint")
+    if upstream_url in workspace_upstreams.values():
+        raise ValueError(
+            "workspace_upstreams must not reuse the shared upstream_url; "
+            "an unmapped workspace would race the same daemon"
+        )
     if workspace_barrier_dir is None and invalidation_spool_dir:
         workspace_barrier_dir = str(
             pathlib.Path(invalidation_spool_dir).expanduser() / ".barrier"
@@ -1207,14 +1220,21 @@ def build_app(
                     # Close only the session this migration replaced; another
                     # request may already have committed a newer one.
                     if entry.upstream_session_id == old_session:
-                        await _close_upstream_session(old_url, old_session)
-                        await sessions.replace_upstream(
+                        installed = await sessions.replace_upstream(
                             downstream_session_id,
                             entry,
                             upstream_session_id,
                             serena_session_id,
                             upstream_url=target_url,
                         )
+                        if installed:
+                            await _close_upstream_session(old_url, old_session)
+                        else:
+                            # The downstream session was deleted while the
+                            # replacement was opening; do not leak it.
+                            await _close_upstream_session(
+                                target_url, upstream_session_id
+                            )
                     else:
                         await _close_upstream_session(target_url, upstream_session_id)
                     return None

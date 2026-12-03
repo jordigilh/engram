@@ -6,7 +6,8 @@
 #
 #   scripts/serena-latency-probe.sh --url http://127.0.0.1:8892/mcp \
 #     --samples 30 --tool find_symbol \
-#     --arguments '{"name_path_pattern":"Widget"}' --activate-project kubernaut
+#     --arguments '{"name_path_pattern":"Widget"}' --activate-project kubernaut \
+#     --timeout 10
 #
 #   scripts/serena-latency-probe.sh \
 #     --url "http://127.0.0.1:8898/mcp/kubernaut?workspace=/abs/checkout" \
@@ -30,6 +31,7 @@ url=
 tool=find_symbol
 arguments='{"name_path_pattern":"Widget"}'
 samples=20
+timeout_s=10
 activate=
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -37,6 +39,7 @@ while [ "$#" -gt 0 ]; do
         --tool) tool=$2; shift 2 ;;
         --arguments) arguments=$2; shift 2 ;;
         --samples) samples=$2; shift 2 ;;
+        --timeout) timeout_s=$2; shift 2 ;;
         --activate-project) activate=$2; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown option: $1" ;;
@@ -45,6 +48,8 @@ done
 [ -n "$url" ] || die "--url is required"
 case "$samples" in ''|*[!0-9]*) die "--samples must be a positive integer" ;; esac
 [ "$samples" -gt 0 ] || die "--samples must be positive"
+case "$timeout_s" in ''|*[!0-9]*) die "--timeout must be a positive integer" ;; esac
+[ "$timeout_s" -gt 0 ] || die "--timeout must be positive"
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/serena-latency.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT INT TERM
@@ -59,7 +64,8 @@ result_ok() {
 post() {
     body=$1
     shift
-    curl -fsS -D "$headers" -o "$tmp/body" "$@" \
+    curl -fsS --connect-timeout 2 --max-time "$timeout_s" \
+        -D "$headers" -o "$tmp/body" "$@" \
         -H 'Content-Type: application/json' \
         -H 'Accept: application/json, text/event-stream' \
         --data "$body" "$url"
@@ -93,13 +99,15 @@ samples_file="$tmp/samples"
 index=0
 while [ "$index" -lt "$samples" ]; do
     if [ -n "$session" ]; then
-        elapsed=$(curl -fsS -o "$tmp/body" -w '%{time_total}' "$url" \
+        elapsed=$(curl -fsS --connect-timeout 2 --max-time "$timeout_s" \
+            -o "$tmp/body" -w '%{time_total}' "$url" \
             -H 'Content-Type: application/json' \
             -H 'Accept: application/json, text/event-stream' \
             -H "mcp-session-id: $session" \
             --data "$call_body")
     else
-        elapsed=$(curl -fsS -o "$tmp/body" -w '%{time_total}' "$url" \
+        elapsed=$(curl -fsS --connect-timeout 2 --max-time "$timeout_s" \
+            -o "$tmp/body" -w '%{time_total}' "$url" \
             -H 'Content-Type: application/json' \
             -H 'Accept: application/json, text/event-stream' \
             --data "$call_body")

@@ -70,6 +70,10 @@ The test starts the Python multiplex and the `engram-mcp` binary on free test
 ports, points both at the same fixture Serena upstream, replays all 17 tools
 plus the overflow and `tools/list` cases, and fails on any unexplained diff or
 a read-tool normalized identity below 95% (current fixture: 10/10, 100%).
+**Scope:** this gate covers the URL-relay path on both sides. Supervisor
+lifecycle, per-workspace spawn, eviction, and liveness are covered by
+`serena_workspace_routing`; the runbook must not claim this harness validates
+the supervisor form.
 
 ## 3. Build and install the Rust binary (no traffic change)
 
@@ -110,6 +114,7 @@ sh scripts/serena-cutover-artifact.sh create \
   --user-home "$HOME" \
   --repo /path/to/engram \
   --ref "<pre-cutover-ref>" \
+  --code-ref "<cutover-commit>" \
   --dest "$ARTIFACT_DIR" \
   --name "serena-python-rollback-$STAMP.tar.gz" \
   | tee "$ARTIFACT_DIR/create.log"
@@ -171,9 +176,11 @@ imported from the live checkout fails the gate.
 4. Validate the config before touching the live gateway:
 
    ```bash
-   "$HOME/.engram/bin/engram-mcp" \
-     --config "$HOME/.engram/runtime/native-instances.toml" \
-     --port 8899 >/tmp/engram-mcp-validate.log 2>&1 &
+   VALIDATE_CONFIG=$(mktemp /tmp/engram-validate.XXXXXX.toml)
+   sed -E '/^(invalidation_spool_dir|barrier_dir|readiness_symbol|readiness_file|settle_s|activation_deadline_s|queue_timeout_s|barrier_timeout_s|readiness_timeout_s)[[:space:]]*=/d' \
+     "$HOME/.engram/runtime/native-instances.toml" > "$VALIDATE_CONFIG"
+   "$HOME/.engram/bin/engram-mcp" --config "$VALIDATE_CONFIG" --port 8899 \
+     >/tmp/engram-mcp-validate.log 2>&1 &
    VALIDATE_PID=$!
    sleep 2
    status=$(curl -sS -o /tmp/engram-catalog.json -w '%{http_code}' \
@@ -183,6 +190,7 @@ imported from the live checkout fails the gate.
    [ "$status" = 200 ] || { cat /tmp/engram-catalog.json >&2; kill "$VALIDATE_PID"; exit 1; }
    kill "$VALIDATE_PID"
    wait "$VALIDATE_PID" 2>/dev/null || true
+   rm -f "$VALIDATE_CONFIG"
    ```
 
    A startup error here means the supervisor block is invalid; do not stop the
@@ -271,9 +279,16 @@ rm -f "$ROWS" "$latencies"
 Direct-vs-gateway warm overhead (same idempotent call, warm upstream):
 
 ```bash
+# Direct probe must target the same per-workspace supervisor endpoint
+# (19000+), not the old shared daemon on :8892. Resolve its port from the
+# supervisor child for this workspace, e.g.:
+#   for pid in $(pgrep -f "serena start-mcp-server.*--project <workspace>"); do
+#     lsof -Pan -p "$pid" -iTCP -sTCP:LISTEN
+#   done
 sh scripts/serena-latency-probe.sh \
-  --url http://127.0.0.1:8892/mcp --samples 30 --tool find_symbol \
-  --arguments '{"name_path_pattern":"Widget"}' --activate-project <project> \
+  --url "http://127.0.0.1:<workspace-supervisor-port>/mcp" \
+  --samples 30 --tool find_symbol \
+  --arguments '{"name_path_pattern":"Widget"}' \
   | tee /tmp/serena-direct-latency.txt
 WORKSPACE_ENC="$(printf '%s' "<absolute-checkout>" | jq -sRr @uri)"
 sh scripts/serena-latency-probe.sh \

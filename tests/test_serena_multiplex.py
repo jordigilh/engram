@@ -1254,6 +1254,11 @@ def test_pinned_workspace_endpoints_do_not_activate_the_shared_upstream(
             response.request = httpx.Request("POST", url)
             return response
 
+        async def delete(self, url, **kwargs):
+            response = httpx.Response(200, content=b"")
+            response.request = httpx.Request("DELETE", url)
+            return response
+
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: FakeClient())
     app = serena_multiplex.build_app(
         ["kubernaut"],
@@ -1281,6 +1286,10 @@ def test_pinned_workspace_endpoints_do_not_activate_the_shared_upstream(
     assert response.status_code == 200
     assert calls
     assert {url for _method, url, _content, _headers in calls} == {pinned_url}
+    assert any(
+        b"activate_project" in (content or b"")
+        for _method, _url, content, _headers in calls
+    )
 
 
 def test_unmapped_workspace_still_activates_the_shared_upstream(
@@ -1337,6 +1346,11 @@ def test_unmapped_workspace_still_activates_the_shared_upstream(
                 headers=kwargs.get("headers"),
             )
             response.request = httpx.Request("POST", url)
+            return response
+
+        async def delete(self, url, **kwargs):
+            response = httpx.Response(200, content=b"")
+            response.request = httpx.Request("DELETE", url)
             return response
 
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: FakeClient())
@@ -1442,6 +1456,11 @@ def test_late_bound_workspace_rebinds_to_its_mapped_endpoint(
             response.request = httpx.Request("POST", url)
             return response
 
+        async def delete(self, url, **kwargs):
+            response = httpx.Response(200, content=b"")
+            response.request = httpx.Request("DELETE", url)
+            return response
+
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: FakeClient())
     app = serena_multiplex.build_app(
         ["kubernaut"],
@@ -1473,3 +1492,28 @@ def test_late_bound_workspace_rebinds_to_its_mapped_endpoint(
         method == "DELETE" and url == "http://default-upstream/mcp"
         for method, url, _content, _headers in calls
     )
+
+
+
+def test_workspace_upstreams_reject_the_shared_fallback(serena_multiplex, tmp_path):
+    with pytest.raises(ValueError, match="must not reuse the shared upstream"):
+        serena_multiplex.build_app(
+            ["kubernaut"],
+            "http://shared/mcp",
+            allowed_roots=[tmp_path],
+            workspace_upstreams={str(tmp_path): "http://shared/mcp"},
+        )
+
+
+def test_replace_upstream_reports_a_deleted_downstream_session(serena_multiplex):
+    registry = serena_multiplex.DownstreamSessionRegistry()
+
+    async def run():
+        session_id, entry = await registry.create("proj", "upstream-1")
+        assert await registry.remove(session_id, "proj") is entry
+        assert (
+            await registry.replace_upstream(session_id, entry, "upstream-2")
+            is False
+        )
+
+    asyncio.run(run())

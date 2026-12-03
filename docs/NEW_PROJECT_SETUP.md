@@ -946,7 +946,7 @@ self-healing to fire first. Use the **family** variant instead of generic
 | `[instances.*.backends.serena]` supervisor block (step 8a) | Rust gateway spawns one Serena per workspace; no Python multiplex service is installed |
 | `docs/native-instances.toml.example` | Canonical native registry template with the Serena supervisor block |
 | `docs/native-instances.python-rollback.toml.example` | Rollback-only URL relay for the documented soak window |
-| `systemd/engram-{serena,serena-project-server}-kubernaut-family.service` | (Optional, steps 8) Linux (`systemd --user`) analogs of the shared-daemon launchd plists above — see `docs/INSTALL-linux.md` step 9 |
+| `systemd/engram-serena-kubernaut-family.service` and `systemd/engram-serena-project-server.service` | (Optional, steps 8) Linux (`systemd --user`) analogs of the shared-daemon launchd plists above — see `docs/INSTALL-linux.md` step 9 |
 | `hooks/install.sh` | Installs the Deterministic Correction Enforcement hook family (optional, step 13) |
 | Each opted-in repo's `.cursor/hooks.json` | Harness-enforced plan-kickoff detector + contradiction-check enforcer (+ checklist reminder for non-kubernaut repos) |
 | `hooks/review-checklists/<repo>.md` | Per-repo PR review checklist content, injected by the checklist-reminder hook when present |

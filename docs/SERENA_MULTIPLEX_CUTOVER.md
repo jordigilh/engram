@@ -350,13 +350,26 @@ for plist in "$REHEARSAL"/deployed/Library/LaunchAgents/io.vectorize.serena-mult
   launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/$label.plist"
 done
 ready=0
+headers=$(mktemp)
+trap 'rm -f "$headers"' EXIT
 for _ in $(seq 1 30); do
-  if curl -fsS --max-time 2 -X POST "http://127.0.0.1:8893/mcp/<project>" \
+  if curl -fsS --max-time 2 -D "$headers" -o /tmp/serena-ready-init.json \
+      -X POST "http://127.0.0.1:8893/mcp/<project>" \
       -H 'Content-Type: application/json' \
-      -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
-      | grep -q '"result"'; then
-    ready=1
-    break
+      -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"rollback-ready","version":"0.0.1"}}}' \
+      && grep -q '"result"' /tmp/serena-ready-init.json; then
+    session=$(awk 'tolower($1)=="mcp-session-id:" {print $2}' "$headers" | tr -d '\r' | tail -n 1)
+    if [ -n "$session" ] \
+        && curl -fsS --max-time 2 -o /dev/null -X POST "http://127.0.0.1:8893/mcp/<project>" \
+           -H 'Content-Type: application/json' -H "mcp-session-id: $session" \
+           -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+        && curl -fsS --max-time 2 -X POST "http://127.0.0.1:8893/mcp/<project>" \
+           -H 'Content-Type: application/json' -H "mcp-session-id: $session" \
+           -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+           | grep -q '"result"'; then
+      ready=1
+      break
+    fi
   fi
   sleep 1
 done

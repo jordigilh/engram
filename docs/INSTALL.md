@@ -1,5 +1,11 @@
 # Installation Guide
 
+> **Installing a prebuilt gateway?** GitHub Releases ship standalone
+> `engram-mcp`, `engram-ingest`, and `engram-proxy` binaries for linux/amd64,
+> linux/arm64, and macos/arm64, with SHA-256 checksums. See
+> [`RELEASE-RUST-BINARIES.md`](RELEASE-RUST-BINARIES.md) for download,
+> verification, and install steps.
+
 > **On Linux/Fedora/RHEL?** This guide covers the macOS-native install
 > (Hindsight runs as a bare process, no container). See
 > [`INSTALL-linux.md`](INSTALL-linux.md) instead for the platform-specific

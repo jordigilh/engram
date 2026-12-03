@@ -9,7 +9,7 @@ if ! command -v codex >/dev/null 2>&1; then
   exit 127
 fi
 
-gateway=${ENGRAM_GATEWAY_URL:-http://127.0.0.1:8896}
+gateway=${ENGRAM_GATEWAY_URL:-http://127.0.0.1:8898}
 case "$gateway" in
   *[!A-Za-z0-9:/._-]*)
     printf '%s\n' "engram-codex: ENGRAM_GATEWAY_URL contains unsupported characters" >&2
@@ -67,5 +67,26 @@ case "$route" in
 esac
 
 override="mcp_servers.engram.url=\"$gateway/mcp/$route\""
+
+# A client pointed at a port with no listener loses the whole MCP namespace
+# instead of reporting an error, so fail here with the URL that was tried.
+# Set ENGRAM_CODEX_ALLOW_UNREACHABLE=1 to launch anyway (offline work).
+if [ "${ENGRAM_CODEX_ALLOW_UNREACHABLE:-0}" != "1" ] && command -v curl >/dev/null 2>&1; then
+  status=$(curl -sS -m 3 -o /dev/null -w '%{http_code}' -X POST "$gateway/mcp/$route" \
+    -H 'Content-Type: application/json' \
+    -H 'Accept: application/json, text/event-stream' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"engram-codex","version":"1"}}}' \
+    2>/dev/null || printf '%s' 000)
+  case "$status" in
+    000*|"")
+      printf '%s\n' "engram-codex: no Engram gateway answered at $gateway/mcp/$route" >&2
+      printf '%s\n' "engram-codex: the client-facing gateway is 127.0.0.1:8898 (native engram-mcp);" >&2
+      printf '%s\n' "engram-codex: 127.0.0.1:8896 only exists while the legacy runtime container runs." >&2
+      printf '%s\n' "engram-codex: set ENGRAM_GATEWAY_URL, or ENGRAM_CODEX_ALLOW_UNREACHABLE=1 to launch anyway." >&2
+      exit 75
+      ;;
+  esac
+fi
+
 printf '%s\n' "[engram-codex] project=$route directory=$directory gateway=$gateway" >&2
 exec codex -c "$override" "$@"

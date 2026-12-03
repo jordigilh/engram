@@ -247,7 +247,7 @@ unknown methods, while Python returns a minimal initialize-shaped success for
 any request id. Rust also refuses non-loopback binds and Host/Origin values.
 
 Cutover status: the Rust gateway is live on `:8898` and Python is the
-documented rollback (`docs/RUST_GATEWAY_CUTOVER.md`). Still deferred from the
+documented rollback . Still deferred from the
 gateway work: `shadow_http` retires with CocoIndex (#214), and Serena's
 `search_for_pattern` overflow shaping moves to the Serena retirement slice
 (#213). Deleting the Python code is blocked on the remaining runtime slices

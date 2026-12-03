@@ -151,10 +151,10 @@ worktree changes are uncommitted spikes. The branches and worktrees are:
 
 | Proposal | Branch | Experiment commit | Worktree |
 | --- | --- | --- | --- |
-| 1 | `spike/proposal-1-source-evidence` | `9b6d0e4` | `/Users/jgil/go/src/github.com/jordigilh/zvec-grep-proposal-1-source-evidence` |
-| 2 | `spike/proposal-2-relationship-rerank` | `d1b6263` | `/Users/jgil/go/src/github.com/jordigilh/zvec-grep-proposal-2-relationship-rerank` |
-| 3 | `spike/proposal-3-gated-relationship-tiebreak` | `4132459` | `/Users/jgil/go/src/github.com/jordigilh/zvec-grep-proposal-3-gated-relationship-tiebreak` |
-| 4 | `spike/proposal-4-graph-assisted-recall` | `7c17b79` | `/Users/jgil/go/src/github.com/jordigilh/zvec-grep-proposal-4-graph-assisted-recall` |
+| 1 | `spike/proposal-1-source-evidence` | `9b6d0e4` | `$HOME/go/src/github.com/jordigilh/zvec-grep-proposal-1-source-evidence` |
+| 2 | `spike/proposal-2-relationship-rerank` | `d1b6263` | `$HOME/go/src/github.com/jordigilh/zvec-grep-proposal-2-relationship-rerank` |
+| 3 | `spike/proposal-3-gated-relationship-tiebreak` | `4132459` | `$HOME/go/src/github.com/jordigilh/zvec-grep-proposal-3-gated-relationship-tiebreak` |
+| 4 | `spike/proposal-4-graph-assisted-recall` | `7c17b79` | `$HOME/go/src/github.com/jordigilh/zvec-grep-proposal-4-graph-assisted-recall` |
 
 The experiment commits are local to their proposal branches and have not been
 pushed. The shared integration worktree was left for concurrent work. Earlier

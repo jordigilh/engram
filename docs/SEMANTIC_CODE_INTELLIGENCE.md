@@ -273,7 +273,7 @@ worktree or any agent configuration:
 
 ```text
 package: open-codebase-index@0.31.1
-project: /Users/jgil/go/src/github.com/jordigilh/kubernaut
+project: $HOME/src/kubernaut
 branch: fix/2442-workflow-discovery-membership
 HEAD: 946d117d9db345344a17762e190d9c317ff83ee0
 mode: structural (provider-free), scope: global

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "suite_id": "synthetic-go-multichunk-workflow",
-  "description": "Source-authored relevance truth for the multi-chunk Go workflow catalog fixture. Every judgment cites fixture source. Draft judgments for human adjudication; not a benchmark result.",
+  "description": "Source-authored, adjudicated relevance truth for the multi-chunk Go workflow catalog fixture. Every judgment cites fixture source.",
   "queries": [
     {
       "id": "decode-to-validated-workflow",

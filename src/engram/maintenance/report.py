@@ -187,31 +187,55 @@ def extract_mcp_tool_call(block: dict) -> tuple[str, str] | None:
     return None
 
 
+_ARCHIVE_SUFFIX = re.compile(r"^(\d{8}T\d{6}Z)(?:-(\d+))?$")
+
+
+def _jsonl_family(path: Path) -> list[Path]:
+    """Archives oldest-first, then the active file (includes rotated records)."""
+    if not path.parent.exists():
+        return []
+    prefix = f"{path.name}."
+    archives = []
+    for candidate in path.parent.glob(f"{path.name}.*"):
+        if not candidate.is_file():
+            continue
+        match = _ARCHIVE_SUFFIX.match(candidate.name[len(prefix):])
+        if match is not None:
+            archives.append((match.group(1), int(match.group(2) or 0), candidate))
+    archives.sort(key=lambda item: (item[0], item[1]))
+    files = [candidate for _, _, candidate in archives]
+    if path.exists():
+        files.append(path)
+    return files
+
+
 def load_jsonl(path: Path, days: int = 7) -> list[dict]:
-    """Load JSONL entries from the last N days."""
-    if not path.exists():
+    """Load JSONL entries from the last N days, including rotated archives."""
+    files = _jsonl_family(path)
+    if not files:
         return []
     cutoff = datetime.now() - timedelta(days=days)
     entries = []
-    with open(path) as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                entry = json.loads(line)
-                ts_str = entry.get("ts") or entry.get("date", "")
+    for source in files:
+        with open(source) as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
                 try:
-                    if "T" in ts_str:
-                        ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00").replace("+00:00", ""))
-                    else:
-                        ts = datetime.strptime(ts_str, "%Y-%m-%d")
-                except (ValueError, TypeError):
-                    ts = datetime.now()
-                if ts >= cutoff:
-                    entries.append(entry)
-            except json.JSONDecodeError:
-                continue
+                    entry = json.loads(line)
+                    ts_str = entry.get("ts") or entry.get("date", "")
+                    try:
+                        if "T" in ts_str:
+                            ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00").replace("+00:00", ""))
+                        else:
+                            ts = datetime.strptime(ts_str, "%Y-%m-%d")
+                    except (ValueError, TypeError):
+                        ts = datetime.now()
+                    if ts >= cutoff:
+                        entries.append(entry)
+                except json.JSONDecodeError:
+                    continue
     return entries
 
 

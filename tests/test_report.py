@@ -487,3 +487,25 @@ class TestAnalyzeTokenConsumptionRecallDetection:
 
         assert result["with_recall"]["sessions"] == 0
         assert result["without_recall"]["sessions"] == 1
+
+
+def test_load_jsonl_reads_rotated_generations_in_order(tmp_path):
+    import datetime as dt
+
+    path = tmp_path / "gateway-calls.jsonl"
+    stamp = "20261201T000000Z"
+    now = dt.datetime.now().isoformat()
+    (tmp_path / f"gateway-calls.jsonl.{stamp}-10").write_text(
+        json.dumps({"ts": now, "tool": "g10"}) + "\n"
+    )
+    (tmp_path / f"gateway-calls.jsonl.{stamp}-2").write_text(
+        json.dumps({"ts": now, "tool": "g2"}) + "\n"
+    )
+    (tmp_path / f"gateway-calls.jsonl.{stamp}").write_text(
+        json.dumps({"ts": now, "tool": "g0"}) + "\n"
+    )
+    path.write_text(json.dumps({"ts": now, "tool": "active"}) + "\n")
+
+    tools = [entry["tool"] for entry in report.load_jsonl(path, days=7)]
+
+    assert tools == ["g0", "g2", "g10", "active"]

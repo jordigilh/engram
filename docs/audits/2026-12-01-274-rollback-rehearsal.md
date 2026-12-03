@@ -155,33 +155,43 @@ artifact was repaired by snapshotting the current Python package to
 `__editable__.engram-0.1.0.pth` at it (the previous `.pth` is kept beside it).
 This was a real rollback-artifact defect, now covered by the G6 evidence.
 
+Two passes were run. The first did **not** move `cocoindex.db` aside; it is kept
+below only as a superseded observation. The second pass follows the runbook:
+the memo is invalidated before Python starts, so every issue is re-emitted and
+the A → native B → A skip cannot survive.
+
 Procedure (kubernaut project, issues app only):
 
-1. Recorded `kubernaut-issues` bank total: **29,908** documents.
-2. Stopped `io.vectorize.engram-ingest.kubernaut`.
-3. Ran the deployed Python flow once:
-   `engram-flows-configured --project kubernaut --mode backfill --apps issues`
-   (a temporary config copy was created to bound the repo list, but the flow
-   loaded all five configured kubernaut repos and fetched 1,049 issues and
-   PRs from GitHub GraphQL).
-4. Restored the native unit and let its startup scan run.
+1. Snapshot every `kubernaut-issues` document ID and content hash, and record
+   the bank totals (documents = 29,003, memory units = 29,967).
+2. Stop `io.vectorize.engram-ingest.kubernaut`.
+3. Move `~/.engram/cocoindex.db` aside to
+   `~/.engram/cocoindex.db.pre-rehearsal-<stamp>` (mandatory memo invalidation).
+4. Run the deployed Python flow once:
+   `engram-flows-configured --project kubernaut --mode backfill --apps issues`.
+   It fetched 1,049 issues and PRs from all five kubernaut repos over GitHub
+   GraphQL.
+5. Restore the native unit and let its startup scan run.
 
-Result:
+Result (memo invalidated):
 
 | Check | Result |
 |---|---|
-| Bank total before | 29,908 |
-| Bank total after Python pass | 29,966 (+58) |
-| Documents deleted or lost | 0 |
-| New documents | 58 PR/issue chunk docs for content that changed since the last native pass (`-part{n}`, `-comment{n}`), plus 2 new issue docs |
-| Duplicate content hashes among the 58 | 1, and it is a 41-character boilerplate comment body shared by many PR comment docs created since 2026-10-29 — not a duplicate document created by the switch-back |
-| Elapsed native stop → Python pass → native running | 170 s (Python pass 165.7 s) |
-| Native roll-forward scan | 0 files retained, 0 duplicate IDs emitted; bank total stayed 29,966 |
+| Memory units before / after | 29,967 → **29,978** (+11) |
+| Documents before / after | 29,003 → **29,014** (+11) |
+| Document IDs removed or lost | **0** (before-ID set is a strict subset of after) |
+| New document IDs | **11**: 3 `kubernaut-operator` issues, 2 `kubernaut-console` PRs, 2 `kubernaut-console` issues, 2 `kubernaut` issues, 1 `kubernaut-operator` PR, 1 `kubernaut` PR (`-part{n}` / `-comment{n}` chunks) |
+| New documents whose content hash already exists in the bank | **0** (no duplicate document content) |
+| Elapsed native stop → Python pass → native running | 1,358 s (Python pass 1,352 s; a full re-emit on a cold memo) |
+| Native roll-forward scan | 0 files retained, 0 IDs emitted; bank total stayed 29,978 |
 
-A full document scan after the pass (29,002 documents, 29,966 memory units)
-confirmed no per-document ID collision: every new ID is a distinct
-`repo-kind-number[-part/comment]` identifier, and each existing ID was replaced
-in place.
+The ID set comparison is the no-loss proof: every pre-pass document ID still
+exists, and all 11 additions are genuinely new `repo-kind-number[-part/comment]`
+identifiers with content hashes not present before the pass.
+
+Superseded first pass (no memo reset): 29,908 → 29,966 (+58 memory units),
+170 s. It exercised the installed flow but not the documented invalidation, so
+it is not used as G6 evidence.
 
 ## Source coverage
 
@@ -189,9 +199,9 @@ in place.
 |---|---|---|
 | Docs | Isolated rehearsal plus live docs-only switch-back (bank total unchanged) | Tested live |
 | PDF | Isolated rehearsal includes one PDF; same IDs/content | Tested |
-| Issues | **Live issues switch-back on kubernaut, all five repos (29,908 → 29,966, no loss, native roll-forward retained 0)** | Tested live |
+| Issues | **Live issues switch-back on kubernaut, all five repos, with the memo invalidated: 29,967 → 29,978 memory units, 0 IDs removed, 11 new IDs with no duplicate content, native roll-forward retained 0** | Tested live |
 | Transcripts | #245/#254 and `transcripts_postgres`; watermarks are Postgres-owned and replay-safe. The live transcript root (`~/.cursor/projects/*/agent-transcripts`) is absent on this host, so the Python transcript app has no input and native skips it. | Parity-tested; source inactive on this host |
-| Git-sync | #272 tests: local bare remote, new commit/deletion pull, non-fast-forward refusal, overlap deferral | Parity-tested, not live-rehearsed; the end condition was satisfied by the issues arm |
+| Git-sync | #272 tests: local bare remote, new commit/deletion pull, non-fast-forward refusal, overlap deferral. The only project with `git_sync = true` (kuadrant) has `io.vectorize.engram-ingest.kuadrant` **disabled**; no git-sync owner runs on this host, so it was not a source enabled at the cutover. | Parity-tested; owner disabled, no live arm applicable |
 
 ## Window disposition
 
@@ -205,16 +215,19 @@ Residual notes carried forward:
 
 - Transcripts are inactive on this host (root absent); no live evidence is
   possible until a transcript source exists.
-- Git-sync was parity-tested but not live-rehearsed; the accepted risk is that
-  the native `--git-sync` selector and the Python `git-sync` app both pull the
-  same roots, and the runbook keeps them mutually exclusive.
+- Git-sync has no live arm on this host: the only `git_sync = true` project
+  (kuadrant) has its native unit disabled. When kuadrant ingestion is
+  re-enabled, rehearse its git-sync switch-back before treating that source as
+  covered; the runbook keeps native `--git-sync` and the Python `git-sync` app
+  mutually exclusive.
 - The deployed venv's editable path had to be repaired before the rehearsal; the
   snapshot at `~/.engram/runtime/python-rollback-src` is now part of the
   rollback artifact.
 
-With the window closed, #232 is authorised to remove the Python flow/search
-code and `cocoindex` dependency, and #283 may proceed with `mdb_copy` and the
-tested backout.
+Closing this window removes the **rollback requirement**; it does not by itself
+authorize full Python removal. #232 remains gated by the #259 parity items,
+PDF/git-sync parity gates, the proxy cutover, and #212/#213/#215. #283 executes
+G7–G11 with `mdb_copy` and the tested backout.
 
 ## Controls
 

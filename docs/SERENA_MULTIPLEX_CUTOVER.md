@@ -176,7 +176,8 @@ imported from the live checkout fails the gate.
 4. Validate the config before touching the live gateway:
 
    ```bash
-   VALIDATE_CONFIG=$(mktemp /tmp/engram-validate.XXXXXX.toml)
+   VALIDATE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/engram-validate.XXXXXX")
+   VALIDATE_CONFIG="$VALIDATE_DIR/config.toml"
    sed -E '/^(invalidation_spool_dir|barrier_dir|readiness_symbol|readiness_file|settle_s|activation_deadline_s|queue_timeout_s|barrier_timeout_s|readiness_timeout_s)[[:space:]]*=/d' \
      "$HOME/.engram/runtime/native-instances.toml" > "$VALIDATE_CONFIG"
    "$HOME/.engram/bin/engram-mcp" --config "$VALIDATE_CONFIG" --port 8899 \
@@ -190,7 +191,7 @@ imported from the live checkout fails the gate.
    [ "$status" = 200 ] || { cat /tmp/engram-catalog.json >&2; kill "$VALIDATE_PID"; exit 1; }
    kill "$VALIDATE_PID"
    wait "$VALIDATE_PID" 2>/dev/null || true
-   rm -f "$VALIDATE_CONFIG"
+   rm -rf "$VALIDATE_DIR"
    ```
 
    A startup error here means the supervisor block is invalid; do not stop the

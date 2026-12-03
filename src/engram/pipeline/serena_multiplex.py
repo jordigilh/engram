@@ -1256,19 +1256,26 @@ def build_app(
                 )
 
             async def refresh_session() -> None:
-                session_url = await current_url()
-                (
-                    upstream_session_id,
-                    serena_session_id,
-                    _,
-                ) = await _open_upstream_session(session_url)
-                await sessions.replace_upstream(
-                    downstream_session_id,
-                    entry,
-                    upstream_session_id,
-                    serena_session_id,
-                    upstream_url=session_url,
-                )
+                # Serialize with workspace migration: a refresh must not record
+                # the old shared URL while a rebind is opening the mapped one.
+                async with entry.lock_for_migration():
+                    session_url = await current_url()
+                    (
+                        upstream_session_id,
+                        serena_session_id,
+                        _,
+                    ) = await _open_upstream_session(session_url)
+                    installed = await sessions.replace_upstream(
+                        downstream_session_id,
+                        entry,
+                        upstream_session_id,
+                        serena_session_id,
+                        upstream_url=session_url,
+                    )
+                    if not installed:
+                        await _close_upstream_session(
+                            session_url, upstream_session_id
+                        )
 
             async def forward_with_recovery() -> Response:
                 tool_name = (message.get("params") or {}).get("name", "")

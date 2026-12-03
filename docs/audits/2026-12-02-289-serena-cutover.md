@@ -93,7 +93,7 @@ cargo test --manifest-path rust/Cargo.toml -p engram-mcp registry::tests
 
 Result: parity integration test passed; rollback artifact selftest passed;
 27 workspace-routing tests and 11 registry tests passed. The Python Serena
-suite (including the pinned-endpoint regression and late-bind routing) is 108 passed.
+suite (including the pinned-endpoint regression and late-bind routing) is 109 passed.
 
 There are no Python cutover-tooling modules or coverage gates to maintain after
 the direction change; the harness and artifact checks are Rust/shell artifacts
@@ -174,6 +174,11 @@ slice does not claim ASVS clauses beyond those concrete checks.
   transfer bounds. Python now rejects shared-fallback mappings, activates
   explicit mapped endpoints, reports failed session replacement, and closes a
   replacement session when its downstream session disappears.
+- Review pass 6 (PR #303 follow-up): validation temp config now lives in a
+  `mktemp -d` directory ending in XXXXXX, and `refresh_session` shares the
+  per-session migration lock with workspace rebinds. A regression test forces
+  session-loss refresh during a mapped-workspace request and asserts the lock
+  is re-entered without interleaving.
 
 ## Residual risks
 

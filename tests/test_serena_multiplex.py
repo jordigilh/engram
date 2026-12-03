@@ -1517,3 +1517,111 @@ def test_replace_upstream_reports_a_deleted_downstream_session(serena_multiplex)
         )
 
     asyncio.run(run())
+
+
+def test_refresh_session_serializes_with_workspace_migration(
+    serena_multiplex, tmp_path, monkeypatch
+):
+    import json as _json
+
+    import httpx
+    from starlette.testclient import TestClient
+
+    mapped = tmp_path / "mapped"
+    mapped.mkdir()
+    pinned = "http://pinned/mcp"
+    lock_calls = []
+    tool_calls = []
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def request(self, method, url, content=None, headers=None):
+            body = content or b""
+            if b'"method": "initialize"' in body or b'"method":"initialize"' in body:
+                return httpx.Response(
+                    200,
+                    headers={
+                        "mcp-session-id": "upstream-1",
+                        "content-type": "application/json",
+                    },
+                    content=b'{"jsonrpc":"2.0","id":1,"result":{}}',
+                )
+            if b"notifications/initialized" in body:
+                return httpx.Response(202, content=b"")
+            if b"initial_instructions" in body:
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "application/json"},
+                    content=b'{"jsonrpc":"2.0","id":2,"result":{"content":[]}}',
+                )
+            if b"activate_project" in body:
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "application/json"},
+                    content=b'{"jsonrpc":"2.0","id":2,"result":{"content":[],"isError":false}}',
+                )
+            tool_calls.append(url)
+            if len(tool_calls) == 1:
+                return httpx.Response(404, content=b'{"error":"session not found"}')
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                content=b'{"jsonrpc":"2.0","id":3,"result":{"content":[]}}',
+            )
+
+        async def post(self, url, **kwargs):
+            response = await self.request(
+                "POST",
+                url,
+                content=_json.dumps(kwargs.get("json", {})).encode(),
+                headers=kwargs.get("headers"),
+            )
+            response.request = httpx.Request("POST", url)
+            return response
+
+        async def delete(self, url, **kwargs):
+            response = httpx.Response(200, content=b"")
+            response.request = httpx.Request("DELETE", url)
+            return response
+
+    original_lock = serena_multiplex.DownstreamSession.lock_for_migration
+
+    def counted_lock(entry):
+        lock_calls.append(entry.workspace)
+        return original_lock(entry)
+
+    monkeypatch.setattr(
+        serena_multiplex.DownstreamSession, "lock_for_migration", counted_lock
+    )
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: FakeClient())
+    app = serena_multiplex.build_app(
+        ["kubernaut"],
+        "http://default-upstream/mcp",
+        allowed_roots=[mapped],
+        workspace_upstreams={str(mapped.resolve()): pinned},
+    )
+    client = TestClient(app)
+    initialized = client.post(
+        f"/mcp/kubernaut?workspace={urllib.parse.quote(str(mapped))}",
+        json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+    )
+    session = initialized.headers["mcp-session-id"]
+    response = client.post(
+        f"/mcp/kubernaut?workspace={urllib.parse.quote(str(mapped))}",
+        headers={"mcp-session-id": session},
+        json={
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "find_symbol", "arguments": {"name_path_pattern": "X"}},
+        },
+    )
+
+    assert response.status_code == 200
+    assert tool_calls == [pinned, pinned]
+    assert len(lock_calls) >= 2

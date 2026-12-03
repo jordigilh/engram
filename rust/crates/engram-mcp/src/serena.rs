@@ -3311,12 +3311,13 @@ mod tests {
         let launches = launcher.launches();
         assert_eq!(launches.len(), 2);
         assert_eq!(launches[0].workspace, "/workspace/alpha");
-        assert!(launches[0]
-            .command
-            .contains(&settings.port_base.to_string()));
-        assert!(launches[1]
-            .command
-            .contains(&(settings.port_base + 1).to_string()));
+        // The allocator skips a port another test already bound, so assert the
+        // command carries the endpoint's own port instead of assuming the
+        // first two candidates were free.
+        let alpha_port = alpha.port().expect("alpha port").to_string();
+        let beta_port = beta.port().expect("beta port").to_string();
+        assert!(launches[0].command.contains(&alpha_port));
+        assert!(launches[1].command.contains(&beta_port));
     }
 
     #[tokio::test]

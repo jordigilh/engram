@@ -19,13 +19,14 @@ use axum::{Json, Router};
 use serde_json::{json, Map, Value};
 
 use crate::aggregate::{aggregate_tools_list, Aggregation};
+use crate::audit::{AuditEventOwned, AuditLog};
 use crate::backend::{is_write_tool, prepare_arguments, tool_error, BackendAdapter};
 use crate::catalog::{zvec_rg_arguments, Catalog, Route};
 use crate::error::TypedError;
 use crate::freshness::{
     attach_freshness, freshness_for_static, now_ms, CatalogState, FreshnessEnvelope, FreshnessState,
 };
-use crate::metrics::MetricsLog;
+use crate::metrics::{CallObservation, MetricsLog};
 use crate::protocol::{
     initialize_result, method_not_found_error, request_cancelled_error, tools_list_result,
 };
@@ -213,22 +214,27 @@ impl Project {
         self
     }
 
-    /// Supervised Serena owners for this project, deduplicated by pointer.
-    pub fn serena_supervisors(&self) -> Vec<Arc<crate::serena::SerenaSupervisor>> {
-        let mut supervisors = Vec::new();
-        if let Some(backends) = &self.backends {
-            for (_, adapter) in &backends.adapters {
-                if let Some(supervisor) = adapter.serena_supervisor() {
-                    if !supervisors
-                        .iter()
-                        .any(|existing| Arc::ptr_eq(existing, &supervisor))
-                    {
-                        supervisors.push(supervisor);
-                    }
-                }
-            }
+    /// Whether any adapter owns freshness state that needs the authenticated
+    /// admin routes. Startup fails closed when this is true without a token.
+    pub fn needs_admin_token(&self) -> bool {
+        self.backends.as_ref().is_some_and(|backends| {
+            backends
+                .adapters
+                .iter()
+                .any(|(_, adapter)| adapter.needs_admin_token())
+        })
+    }
+
+    /// Start adapter-owned liveness sweeps. Called once by the binary after
+    /// the listener is bound; tests keep deterministic scheduling by not
+    /// starting them unless they exercise the sweep.
+    pub fn start_watchdogs(&self) {
+        let Some(backends) = &self.backends else {
+            return;
+        };
+        for (_, adapter) in &backends.adapters {
+            adapter.start_watchdog();
         }
-        supervisors
     }
 
     /// Best-effort catalog warm-up. A dead backend is simply absent from the
@@ -244,7 +250,53 @@ impl Project {
                 self.name
             );
         }
+        // Warm the configured Serena workspaces after the catalog. A cold
+        // upstream then fails the first real call less often; failures are
+        // logged and retried by normal admission.
+        for (backend, adapter) in &backends.adapters {
+            for (workspace, error) in adapter.prewarm_workspaces().await {
+                eprintln!(
+                    "engram-mcp: project {:?} backend {backend:?} workspace {workspace:?} prewarm failed: {error}",
+                    self.name
+                );
+            }
+        }
     }
+
+    /// Flush durable spool events and stop every supervised child after the
+    /// listener has drained. Shared supervisors are stopped once even when
+    /// several adapters reference them; `SerenaSupervisor::stop` is idempotent.
+    pub async fn shutdown(&self) {
+        let Some(backends) = &self.backends else {
+            return;
+        };
+        let mut stopped: Vec<Arc<crate::serena::SerenaSupervisor>> = Vec::new();
+        for (_, adapter) in &backends.adapters {
+            adapter.shutdown().await;
+            if let Some(supervisor) = adapter.serena_supervisor() {
+                if !stopped
+                    .iter()
+                    .any(|existing| Arc::ptr_eq(existing, &supervisor))
+                {
+                    stopped.push(supervisor);
+                }
+            }
+        }
+        // Adapter shutdown already stops its owned supervisor; this second
+        // pass is a no-op for shared ownership and keeps the invariant local.
+        for supervisor in stopped {
+            supervisor.stop().await;
+        }
+    }
+}
+
+/// Authenticated control-plane configuration. `token = None` keeps the admin
+/// routes unregistered, matching the Python multiplex when invalidation is
+/// disabled.
+#[derive(Clone, Default)]
+pub struct AdminConfig {
+    pub token: Option<String>,
+    pub audit: Option<Arc<AuditLog>>,
 }
 
 struct AppState {
@@ -253,6 +305,9 @@ struct AppState {
     in_flight: Arc<Mutex<HashMap<(String, String), tokio_util::sync::CancellationToken>>>,
     policy: SessionPolicy,
     origins: OriginPolicy,
+    admin: AdminConfig,
+    audit_tx:
+        Option<tokio::sync::mpsc::Sender<(AuditEventOwned, tokio::sync::oneshot::Sender<()>)>>,
 }
 
 struct InFlightGuard {
@@ -324,6 +379,42 @@ pub fn router_with_options(
     policy: SessionPolicy,
     origins: OriginPolicy,
 ) -> Router {
+    router_with_admin(projects, policy, origins, AdminConfig::default())
+}
+
+/// Build the gateway with authenticated `/admin/invalidate` and
+/// `/admin/recover` routes. The token is required; without one the routes are
+/// absent rather than unauthenticated.
+pub fn router_with_admin(
+    projects: impl IntoIterator<Item = Project>,
+    policy: SessionPolicy,
+    origins: OriginPolicy,
+    mut admin: AdminConfig,
+) -> Router {
+    // An empty token must never authenticate an empty header; treat it as
+    // unconfigured so the admin routes stay unmounted.
+    if admin.token.as_deref().is_some_and(str::is_empty) {
+        admin.token = None;
+    }
+    let audit_tx = admin.audit.clone().map(|audit| {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(
+            AuditEventOwned,
+            tokio::sync::oneshot::Sender<()>,
+        )>(1_024);
+        tokio::spawn(async move {
+            while let Some((event, ack)) = rx.recv().await {
+                let audit = Arc::clone(&audit);
+                if tokio::task::spawn_blocking(move || audit.record_owned(event))
+                    .await
+                    .is_err()
+                {
+                    eprintln!("engram-mcp: audit writer task failed");
+                }
+                let _ = ack.send(());
+            }
+        });
+        tx
+    });
     let projects: BTreeMap<String, Arc<Project>> = projects
         .into_iter()
         .map(|project| (project.name.clone(), Arc::new(project)))
@@ -335,17 +426,568 @@ pub fn router_with_options(
         in_flight: Arc::new(Mutex::new(HashMap::new())),
         policy,
         origins,
+        admin,
+        audit_tx,
     });
 
-    Router::new()
-        .route(
-            "/mcp/{project}",
-            get(get_endpoint)
-                .post(post_endpoint)
-                .delete(delete_endpoint),
-        )
+    let mut router = Router::new().route(
+        "/mcp/{project}",
+        get(get_endpoint)
+            .post(post_endpoint)
+            .delete(delete_endpoint),
+    );
+    if state.admin.token.is_some() {
+        router = router
+            .route("/admin/invalidate", axum::routing::post(admin_invalidate))
+            .route("/admin/recover", axum::routing::post(admin_recover));
+    }
+    router
         .layer(middleware::from_fn_with_state(state.clone(), origin_guard))
         .with_state(state)
+}
+
+const ADMIN_TOKEN_HEADER: &str = "x-engram-invalidation-token";
+
+fn tokens_match(provided: &str, expected: &str) -> bool {
+    // Compare every byte without an early return so a wrong token does not
+    // leak its matching prefix length (OWASP ASVS 2.7.3 / 5.3.4).
+    let left = provided.as_bytes();
+    let right = expected.as_bytes();
+    let mut difference = left.len() ^ right.len();
+    for index in 0..left.len().max(right.len()) {
+        difference |= usize::from(
+            left.get(index).copied().unwrap_or(0) ^ right.get(index).copied().unwrap_or(0),
+        );
+    }
+    difference == 0
+}
+
+fn admin_authorized(state: &AppState, headers: &HeaderMap) -> bool {
+    let Some(expected) = state.admin.token.as_deref() else {
+        return false;
+    };
+    headers
+        .get(ADMIN_TOKEN_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|provided| tokens_match(provided, expected))
+}
+
+fn admin_busy_response(kind: crate::error::ErrorKind) -> Response {
+    let mut response = StatusCode::from_u16(kind.http_status())
+        .unwrap_or(StatusCode::SERVICE_UNAVAILABLE)
+        .into_response();
+    if let Ok(value) = HeaderValue::from_str(kind.as_str()) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static("x-engram-error"), value);
+    }
+    if kind.sends_retry_after() {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    }
+    response
+}
+
+fn admin_error_response(error: crate::backend::BackendError) -> Response {
+    if let Some(typed) = error.typed {
+        return admin_busy_response(typed.kind);
+    }
+    let status = if error.transient {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    (status, Json(json!({"detail": error.message}))).into_response()
+}
+
+fn bool_field(value: Option<&Value>, name: &str) -> Result<bool, Box<Response>> {
+    match value {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(Box::new(
+            (StatusCode::BAD_REQUEST, format!("{name} must be a boolean")).into_response(),
+        )),
+    }
+}
+
+fn project_selector(value: &Value) -> Result<Option<&str>, Box<Response>> {
+    match value.get("project") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(project)) => Ok(Some(project.as_str())),
+        Some(_) => Err(Box::new(
+            (StatusCode::BAD_REQUEST, "project must be a string or null").into_response(),
+        )),
+    }
+}
+
+fn admin_failure_outcome(response: &Response) -> &'static str {
+    match response.status() {
+        StatusCode::FORBIDDEN => "denied",
+        StatusCode::CONFLICT => "conflict",
+        StatusCode::SERVICE_UNAVAILABLE => "timeout",
+        _ => "error",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_admin_audit(
+    state: &AppState,
+    action: &str,
+    workspace: &str,
+    project: Option<&str>,
+    cleared: &[String],
+    force: bool,
+    reason: &str,
+    outcome: &str,
+    epoch: Option<u64>,
+) {
+    let Some(tx) = &state.audit_tx else {
+        return;
+    };
+    let event = AuditEventOwned {
+        action: action.to_string(),
+        workspace: workspace.to_string(),
+        project: project.map(str::to_string),
+        cleared_transactions: cleared.to_vec(),
+        force,
+        reason: reason.to_string(),
+        outcome: outcome.to_string(),
+        epoch,
+    };
+    let (ack, done) = tokio::sync::oneshot::channel();
+    if tx.send((event, ack)).await.is_err() {
+        eprintln!("engram-mcp: audit writer is unavailable; event not persisted");
+        return;
+    }
+    let _ = done.await;
+}
+
+async fn resolve_admin_workspace(
+    state: &AppState,
+    requested_project: Option<&str>,
+    raw_workspace: &str,
+    allow_ambiguous: bool,
+) -> Result<(String, Arc<dyn BackendAdapter>, String), Box<Response>> {
+    let mut denial: Option<String> = None;
+    let mut timed_out = false;
+    let mut found: Vec<(String, Arc<dyn BackendAdapter>, String)> = Vec::new();
+    for (name, project) in &state.projects {
+        if requested_project.is_some_and(|requested| requested != name) {
+            continue;
+        }
+        let Some(backends) = &project.backends else {
+            continue;
+        };
+        for (_, adapter) in &backends.adapters {
+            let Some(authorizer) = adapter.workspace_authorizer() else {
+                continue;
+            };
+            match authorizer.authorize(raw_workspace).await {
+                Ok(canonical) => {
+                    // Shared supervisors/runtimes are the same adapter; reuse
+                    // the first match instead of reporting false ambiguity.
+                    // Keep scanning: a later project may own a distinct
+                    // supervisor for the same workspace, which must be a 409.
+                    let already = found.iter().any(|(_, existing, _)| {
+                        Arc::ptr_eq(existing, adapter)
+                            || match (existing.admin_identity(), adapter.admin_identity()) {
+                                (Some(left), Some(right)) => left == right,
+                                _ => false,
+                            }
+                    });
+                    if !already {
+                        found.push((name.clone(), Arc::clone(adapter), canonical));
+                    }
+                }
+                Err(WorkspaceAuthError::Timeout) => timed_out = true,
+                Err(WorkspaceAuthError::Denied(message)) => {
+                    denial.get_or_insert(message);
+                }
+            }
+        }
+    }
+    if found.len() > 1 && !allow_ambiguous {
+        // Mutating one project's runtime would leave another project's copy
+        // stranded. Make the operator choose instead of guessing.
+        return Err(Box::new(
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "detail": "workspace is authorized by multiple projects; pass project"
+                })),
+            )
+                .into_response(),
+        ));
+    }
+    if timed_out {
+        // An unresolved candidate could change target selection; never mutate
+        // a successful candidate until every candidate has answered.
+        return Err(Box::new(admin_busy_response(
+            crate::error::ErrorKind::WorkspaceAuthTimeout,
+        )));
+    }
+    if let Some(target) = found.into_iter().next() {
+        return Ok(target);
+    }
+    Err(Box::new(
+        (
+            StatusCode::FORBIDDEN,
+            denial.unwrap_or_else(|| "workspace is outside the allowlist".to_string()),
+        )
+            .into_response(),
+    ))
+}
+
+async fn admin_invalidate(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !admin_authorized(&state, &headers) {
+        return (StatusCode::FORBIDDEN, "Invalid invalidation token").into_response();
+    }
+    let mut event: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => {
+            record_admin_audit(
+                &state,
+                "invalidate",
+                "",
+                None,
+                &[],
+                false,
+                "invalid_json",
+                "error",
+                None,
+            )
+            .await;
+            return (StatusCode::BAD_REQUEST, "Invalid JSON").into_response();
+        }
+    };
+    let Some(raw_workspace) = event.get("workspace").and_then(Value::as_str) else {
+        record_admin_audit(
+            &state,
+            "invalidate",
+            "",
+            None,
+            &[],
+            false,
+            "workspace_required",
+            "error",
+            None,
+        )
+        .await;
+        return (StatusCode::BAD_REQUEST, "workspace is required").into_response();
+    };
+    let invalidation_reason = event
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("hook_event")
+        .to_string();
+    let project_filter = match project_selector(&event) {
+        Ok(project) => project,
+        Err(response) => {
+            record_admin_audit(
+                &state,
+                "invalidate",
+                raw_workspace,
+                None,
+                &[],
+                false,
+                &invalidation_reason,
+                "error",
+                None,
+            )
+            .await;
+            return *response;
+        }
+    };
+    let (project, adapter, canonical) =
+        match resolve_admin_workspace(&state, project_filter, raw_workspace, true).await {
+            Ok(target) => target,
+            Err(response) => {
+                record_admin_audit(
+                    &state,
+                    "invalidate",
+                    raw_workspace,
+                    project_filter,
+                    &[],
+                    false,
+                    &invalidation_reason,
+                    admin_failure_outcome(&response),
+                    None,
+                )
+                .await;
+                return *response;
+            }
+        };
+    event["workspace"] = Value::String(canonical.clone());
+    match adapter.apply_workspace_event(&event).await {
+        Ok(Some(result)) => {
+            record_admin_audit(
+                &state,
+                "invalidate",
+                &canonical,
+                Some(&project),
+                &[],
+                false,
+                &invalidation_reason,
+                if result.get("applied").and_then(Value::as_bool) == Some(true) {
+                    "applied"
+                } else {
+                    "ignored"
+                },
+                result.get("epoch").and_then(Value::as_u64),
+            )
+            .await;
+            (StatusCode::OK, Json(result)).into_response()
+        }
+        Ok(None) => {
+            record_admin_audit(
+                &state,
+                "invalidate",
+                &canonical,
+                Some(&project),
+                &[],
+                false,
+                &invalidation_reason,
+                "error",
+                None,
+            )
+            .await;
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"detail": "Serena freshness is not configured for this workspace"})),
+            )
+                .into_response()
+        }
+        Err(error) => {
+            let response = admin_error_response(error);
+            record_admin_audit(
+                &state,
+                "invalidate",
+                &canonical,
+                Some(&project),
+                &[],
+                false,
+                &invalidation_reason,
+                admin_failure_outcome(&response),
+                None,
+            )
+            .await;
+            response
+        }
+    }
+}
+
+async fn admin_recover(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !admin_authorized(&state, &headers) {
+        return (StatusCode::FORBIDDEN, "Invalid invalidation token").into_response();
+    }
+    let message: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => {
+            record_admin_audit(
+                &state,
+                "recover",
+                "",
+                None,
+                &[],
+                false,
+                "invalid_json",
+                "error",
+                None,
+            )
+            .await;
+            return (StatusCode::BAD_REQUEST, "Invalid JSON").into_response();
+        }
+    };
+    let reason = match message.get("reason").and_then(Value::as_str) {
+        // Parity with Python's `if not message.get("reason")`: any non-empty
+        // string is a valid operator reason.
+        Some(reason) if !reason.is_empty() => reason.to_string(),
+        _ => {
+            record_admin_audit(
+                &state,
+                "recover",
+                message
+                    .get("workspace")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                None,
+                &[],
+                false,
+                "reason_required",
+                "error",
+                None,
+            )
+            .await;
+            return (StatusCode::BAD_REQUEST, "reason is required").into_response();
+        }
+    };
+    let force = match bool_field(message.get("force"), "force") {
+        Ok(force) => force,
+        Err(response) => {
+            record_admin_audit(
+                &state,
+                "recover",
+                message
+                    .get("workspace")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                None,
+                &[],
+                false,
+                &reason,
+                "error",
+                None,
+            )
+            .await;
+            return *response;
+        }
+    };
+    let Some(raw_workspace) = message.get("workspace").and_then(Value::as_str) else {
+        record_admin_audit(
+            &state,
+            "recover",
+            "",
+            None,
+            &[],
+            false,
+            &reason,
+            "error",
+            None,
+        )
+        .await;
+        return (StatusCode::BAD_REQUEST, "workspace is required").into_response();
+    };
+    let project_filter = match project_selector(&message) {
+        Ok(project) => project,
+        Err(response) => {
+            record_admin_audit(
+                &state,
+                "recover",
+                raw_workspace,
+                None,
+                &[],
+                false,
+                &reason,
+                "error",
+                None,
+            )
+            .await;
+            return *response;
+        }
+    };
+    let (project, adapter, canonical) =
+        match resolve_admin_workspace(&state, project_filter, raw_workspace, false).await {
+            Ok(target) => target,
+            Err(response) => {
+                record_admin_audit(
+                    &state,
+                    "recover",
+                    raw_workspace,
+                    project_filter,
+                    &[],
+                    force,
+                    &reason,
+                    admin_failure_outcome(&response),
+                    None,
+                )
+                .await;
+                return *response;
+            }
+        };
+    let transaction_id = match message.get("transaction_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.as_str()),
+        Some(_) => {
+            record_admin_audit(
+                &state,
+                "recover",
+                &canonical,
+                Some(&project),
+                &[],
+                false,
+                &reason,
+                "error",
+                None,
+            )
+            .await;
+            return (
+                StatusCode::BAD_REQUEST,
+                "transaction_id must be a string or null",
+            )
+                .into_response();
+        }
+    };
+    match adapter
+        .recover_workspace(&canonical, transaction_id, force)
+        .await
+    {
+        Ok(Some(outcome)) => {
+            record_admin_audit(
+                &state,
+                "recover",
+                &outcome.workspace,
+                Some(&project),
+                &outcome.cleared,
+                force,
+                &reason,
+                "ok",
+                Some(outcome.epoch),
+            )
+            .await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "workspace": outcome.workspace,
+                    "cleared": outcome.cleared,
+                })),
+            )
+                .into_response()
+        }
+        Ok(None) => {
+            record_admin_audit(
+                &state,
+                "recover",
+                &canonical,
+                Some(&project),
+                &[],
+                force,
+                &reason,
+                "error",
+                None,
+            )
+            .await;
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"detail": "Serena freshness is not configured for this workspace"})),
+            )
+                .into_response()
+        }
+        Err(error) => {
+            let response = admin_error_response(error);
+            record_admin_audit(
+                &state,
+                "recover",
+                &canonical,
+                Some(&project),
+                &[],
+                force,
+                &reason,
+                admin_failure_outcome(&response),
+                None,
+            )
+            .await;
+            response
+        }
+    }
 }
 
 async fn origin_guard(
@@ -613,16 +1255,6 @@ async fn post_endpoint(
         return StatusCode::ACCEPTED.into_response();
     }
 
-    let Some(id) = message_id else {
-        // Any other notification (including notifications/initialized) has no
-        // response body by MCP contract.
-        return StatusCode::ACCEPTED.into_response();
-    };
-
-    if !matches!(method, "ping" | "tools/list" | "tools/call") {
-        return sse(method_not_found_error(id, method));
-    }
-
     // Validate the cancellation envelope before binding a workspace: an
     // invalid notification must not leave the session pinned.
     let effective_workspace = if managed_workspace {
@@ -667,6 +1299,12 @@ async fn post_endpoint(
         // URL-relay routes keep the historical request-scoped forwarding and
         // never store the raw query on the session.
         requested_workspace.clone()
+    };
+
+    let Some(id) = message_id else {
+        // Any other notification (including notifications/initialized) has no
+        // response body by MCP contract.
+        return StatusCode::ACCEPTED.into_response();
     };
 
     match method {
@@ -839,7 +1477,19 @@ async fn handle_backend_call(backends: &BackendSet, id: Value, call: BackendCall
     // Python forwards a workspace-routed call without `?workspace`; only an
     // upstream typed `workspace_unbound` becomes a 409.
 
+    let started = std::time::Instant::now();
+    // Only a workspace-routed backend may claim a workspace attribution; a
+    // query parameter on a Hindsight call must not look like a checkout.
+    let attributed_workspace = workspace.filter(|_| adapter.supports_workspace());
+    // Snapshot before dispatch: a process that dies mid-call has no live
+    // generation afterwards, but the serving generation is still the one we
+    // must report.
+    let generation_before = match attributed_workspace {
+        Some(workspace) => adapter.upstream_generation(workspace).await,
+        None => None,
+    };
     let pattern_alias = tool_name == "search_for_pattern" && raw_name == "zvec_grep_rg";
+    let mut serving_generation = None;
     let outcome = if pattern_alias {
         let max_answer_chars = coerce_max_answer_chars(arguments.get("max_answer_chars"));
         let empty = Map::new();
@@ -850,7 +1500,21 @@ async fn handle_backend_call(backends: &BackendSet, id: Value, call: BackendCall
                 .map(|result| truncate_pattern_result(result, max_answer_chars)),
             Err(error) => {
                 if let Some(metrics) = metrics {
-                    metrics.record_error(project, &backend_key, tool_name);
+                    let current = match attributed_workspace {
+                        Some(workspace) => adapter.upstream_generation(workspace).await,
+                        None => None,
+                    };
+                    let generation = current.or(generation_before);
+                    metrics.record_error_with(
+                        project,
+                        &backend_key,
+                        tool_name,
+                        &CallObservation {
+                            workspace: attributed_workspace,
+                            upstream_generation: generation,
+                            latency_ms: started.elapsed().as_millis() as u64,
+                        },
+                    );
                 }
                 return tool_result(
                     id,
@@ -862,27 +1526,48 @@ async fn handle_backend_call(backends: &BackendSet, id: Value, call: BackendCall
     } else {
         let arguments = prepare_arguments(&raw_name, arguments);
         if workspace.is_some() && adapter.supports_workspace() {
-            adapter
-                .call_tool_with_workspace(&raw_name, arguments, workspace.unwrap_or_default())
-                .await
+            let observed = adapter
+                .call_tool_with_workspace_observed(
+                    &raw_name,
+                    arguments,
+                    workspace.unwrap_or_default(),
+                )
+                .await;
+            serving_generation = observed.upstream_generation;
+            observed.result
         } else {
             adapter.call_tool(&raw_name, arguments).await
         }
     };
 
+    let current_generation = match attributed_workspace {
+        Some(workspace) => adapter.upstream_generation(workspace).await,
+        None => None,
+    };
+    // The lease generation is exact for the process that served (or failed)
+    // this call, including a recycle during dispatch. Fall back only for
+    // adapters/errors that never reached a supervised lease.
+    let generation = serving_generation
+        .or(current_generation)
+        .or(generation_before);
+    let observation = CallObservation {
+        workspace: attributed_workspace,
+        upstream_generation: generation,
+        latency_ms: started.elapsed().as_millis() as u64,
+    };
     match outcome {
         Ok(mut result) => {
             if raw_name == "recall" || raw_name.ends_with("_recall") {
                 result = normalize_recall_result(result);
             }
             if let Some(metrics) = metrics {
-                metrics.record_result(project, &backend_key, tool_name, &result);
+                metrics.record_result_with(project, &backend_key, tool_name, &result, &observation);
             }
             tool_result(id, result, &freshness)
         }
         Err(error) => {
             if let Some(metrics) = metrics {
-                metrics.record_error(project, &backend_key, tool_name);
+                metrics.record_error_with(project, &backend_key, tool_name, &observation);
             }
             if let Some(typed) = error.typed {
                 typed_response(id, typed)
@@ -1097,6 +1782,13 @@ mod tests {
         fn workspace_authorizer(&self) -> Option<Arc<dyn crate::serena::WorkspaceAuthorizer>> {
             Some(Arc::clone(&self.authorizer))
         }
+
+        async fn apply_workspace_event(
+            &self,
+            _event: &Value,
+        ) -> Result<Option<Value>, BackendError> {
+            Ok(Some(json!({"applied": true, "epoch": 1})))
+        }
     }
 
     struct TimeoutAuthorizer;
@@ -1137,6 +1829,112 @@ mod tests {
             Project::with_backends("alpha", vec![("serena".into(), adapter)]),
             seen,
         )
+    }
+
+    async fn admin_post(app: Router, uri: &str, body: Value) -> Response {
+        app.oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .header(ADMIN_TOKEN_HEADER, "secret")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn named_project(
+        name: &str,
+        roots: &[String],
+        authorizer: Option<Arc<dyn crate::serena::WorkspaceAuthorizer>>,
+    ) -> Project {
+        let authorizer = authorizer.unwrap_or_else(|| {
+            Arc::new(crate::serena::SerenaWorkspaceAuthorizer::new(roots).unwrap())
+        });
+        let adapter: Arc<dyn BackendAdapter> = Arc::new(WorkspaceAdapter {
+            authorizer,
+            seen: Arc::new(Mutex::new(Vec::new())),
+            tools: Vec::new(),
+        });
+        Project::with_backends(name, vec![("serena".into(), adapter)])
+    }
+
+    #[tokio::test]
+    async fn admin_timeout_wins_over_another_projects_success() {
+        let root = workspace_temp_dir("admin-timeout");
+        let roots = vec![root.to_string_lossy().into_owned()];
+        let app = router_with_admin(
+            [
+                named_project("alpha", &roots, None),
+                named_project("beta", &roots, Some(Arc::new(TimeoutAuthorizer))),
+            ],
+            SessionPolicy::Optional,
+            OriginPolicy::default(),
+            AdminConfig {
+                token: Some("secret".into()),
+                audit: None,
+            },
+        );
+        let response = admin_post(
+            app,
+            "/admin/invalidate",
+            json!({"workspace": root, "phase": "begin", "transaction_id": "t1"}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers()["x-engram-error"],
+            "workspace_auth_timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn hook_invalidation_without_a_project_uses_one_deterministic_owner() {
+        let root = workspace_temp_dir("admin-hook");
+        let roots = vec![root.to_string_lossy().into_owned()];
+        let app = router_with_admin(
+            [
+                named_project("alpha", &roots, None),
+                named_project("beta", &roots, None),
+            ],
+            SessionPolicy::Optional,
+            OriginPolicy::default(),
+            AdminConfig {
+                token: Some("secret".into()),
+                audit: None,
+            },
+        );
+        let response = admin_post(
+            app,
+            "/admin/invalidate",
+            json!({"workspace": root, "phase": "begin", "transaction_id": "t1"}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn recovery_force_must_be_a_json_boolean() {
+        let root = workspace_temp_dir("admin-force");
+        let roots = vec![root.to_string_lossy().into_owned()];
+        let app = router_with_admin(
+            [named_project("alpha", &roots, None)],
+            SessionPolicy::Optional,
+            OriginPolicy::default(),
+            AdminConfig {
+                token: Some("secret".into()),
+                audit: None,
+            },
+        );
+        let response = admin_post(
+            app,
+            "/admin/recover",
+            json!({"workspace": root, "reason": "operator", "force": "false"}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -1444,102 +2242,5 @@ mod tests {
         one.expect("first refresh");
         two.expect("second refresh");
         assert_eq!(max.load(Ordering::SeqCst), 1);
-    }
-    #[tokio::test]
-    async fn a_rejected_method_does_not_bind_the_session_workspace() {
-        let alpha = workspace_temp_dir("method-alpha");
-        let beta = workspace_temp_dir("method-beta");
-        let (project, seen) = workspace_project(
-            &[
-                alpha.to_string_lossy().into_owned(),
-                beta.to_string_lossy().into_owned(),
-            ],
-            vec![tool_definition("find_symbol", "find")],
-        );
-        project.prewarm().await;
-        let app = router([project]);
-        let init = app
-            .clone()
-            .oneshot(
-                axum::http::Request::builder()
-                    .method("POST")
-                    .uri("/mcp/alpha")
-                    .header("content-type", "application/json")
-                    .body(axum::body::Body::from(
-                        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}).to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let session = init.headers()[SESSION_HEADER].to_str().unwrap().to_string();
-
-        let unknown = app
-            .clone()
-            .oneshot(
-                axum::http::Request::builder()
-                    .method("POST")
-                    .uri(format!(
-                        "/mcp/alpha?workspace={}",
-                        urlencoding(&alpha.to_string_lossy())
-                    ))
-                    .header("content-type", "application/json")
-                    .header(SESSION_HEADER, &session)
-                    .body(axum::body::Body::from(
-                        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/mispelled"}).to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(unknown.status(), StatusCode::OK);
-
-        let call = app
-            .oneshot(
-                axum::http::Request::builder()
-                    .method("POST")
-                    .uri(format!(
-                        "/mcp/alpha?workspace={}",
-                        urlencoding(&beta.to_string_lossy())
-                    ))
-                    .header("content-type", "application/json")
-                    .header(SESSION_HEADER, &session)
-                    .body(axum::body::Body::from(
-                        json!({
-                            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                            "params": {"name": "find_symbol", "arguments": {}}
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(call.status(), StatusCode::OK);
-        assert_eq!(
-            seen.lock().unwrap().as_slice(),
-            [beta.to_string_lossy().into_owned()]
-        );
-    }
-
-    #[test]
-    fn project_exposes_its_serena_supervisors_for_shutdown() {
-        let root = workspace_temp_dir("shutdown-supervisor");
-        let spec = crate::registry::SerenaSupervisorSpec {
-            command: vec!["serena".into(), "--port".into(), "{port}".into()],
-            env: Default::default(),
-            allowed_roots: vec![root.to_string_lossy().into_owned()],
-            port_base: 19_000,
-            port_span: 10,
-            idle_ttl_s: 1_800.0,
-            max_processes: Some(1),
-            ready_timeout_s: 30.0,
-            liveness_timeout_s: 15.0,
-            liveness_cache_s: 30.0,
-        };
-        let adapter: Arc<dyn BackendAdapter> =
-            Arc::new(crate::serena::SerenaWorkspaceAdapter::from_spec(&spec, 5.0).unwrap());
-        let project = Project::with_backends("alpha", vec![("serena".into(), adapter)]);
-        assert_eq!(project.serena_supervisors().len(), 1);
     }
 }

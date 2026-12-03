@@ -103,6 +103,15 @@ Each line contains:
 }
 ```
 
+The Rust gateway's call rows add `latency_ms` and `outcome` (`ok`,
+`tool_error`, or `error`); the Python gateway still writes the original fields
+only. Workspace-routed Serena calls in the Rust gateway additionally carry
+`workspace` (the requested checkout) and `upstream_generation` (supervisor
+process generation, so a recycle/respawn is visible). Operator recovery and
+invalidation audit rows are written to
+`~/.engram/logs/serena-admin-audit.jsonl` (override with
+`ENGRAM_SERENA_ADMIN_AUDIT_LOG`).
+
 The Rust gateway covers this format at 300 MiB / 30 days per family; see
 [LOG_RETENTION.md](LOG_RETENTION.md).
 

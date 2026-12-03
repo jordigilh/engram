@@ -53,6 +53,38 @@ pub struct BackendSpec {
     pub supervisor: Option<SerenaSupervisorSpec>,
 }
 
+/// Freshness/barrier settings for the per-workspace Serena supervisor (#287).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SerenaFreshnessSpec {
+    pub settle_s: f64,
+    pub activation_deadline_s: f64,
+    pub queue_timeout_s: f64,
+    pub barrier_timeout_s: f64,
+    pub readiness_timeout_s: f64,
+    pub probe_timeout_s: f64,
+    pub barrier_dir: Option<String>,
+    pub spool_dir: Option<String>,
+    pub readiness_symbol: Option<String>,
+    pub readiness_file: Option<String>,
+}
+
+impl Default for SerenaFreshnessSpec {
+    fn default() -> Self {
+        Self {
+            settle_s: 0.0,
+            activation_deadline_s: 20.0,
+            queue_timeout_s: 30.0,
+            barrier_timeout_s: 5.0,
+            readiness_timeout_s: 120.0,
+            probe_timeout_s: 1.0,
+            barrier_dir: None,
+            spool_dir: None,
+            readiness_symbol: None,
+            readiness_file: None,
+        }
+    }
+}
+
 /// Per-workspace Serena supervisor settings. All values are optional in the
 /// registry and default to the Python multiplex's deployed defaults.
 #[derive(Debug, Clone, PartialEq)]
@@ -60,6 +92,14 @@ pub struct SerenaSupervisorSpec {
     /// Command template: the first element is the program, the rest are
     /// arguments. `{workspace}` and `{port}` are substituted per spawn.
     pub command: Vec<String>,
+    /// Optional deployment recovery argv run when the bounded liveness probe
+    /// fails. The failed child is retired first, then the command runs before
+    /// a replacement can be used. `{workspace}`, `{port}`, and `{pid}` are
+    /// substituted. The supervisor always starts the replacement itself, so a
+    /// hook must kill/clean up the old generation, not launch a second daemon
+    /// on the same port. Python's `--on-hang` equivalent without a shell, so
+    /// config cannot inject by accident.
+    pub recovery_command: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub allowed_roots: Vec<String>,
     pub port_base: u16,
@@ -69,6 +109,7 @@ pub struct SerenaSupervisorSpec {
     pub ready_timeout_s: f64,
     pub liveness_timeout_s: f64,
     pub liveness_cache_s: f64,
+    pub freshness: SerenaFreshnessSpec,
 }
 
 impl SerenaSupervisorSpec {
@@ -239,6 +280,24 @@ fn parse_backend(project: &str, backend: &str, settings: &Value) -> Result<Backe
     let supervisor = if backend == "serena" && kind == BackendKind::Http {
         parse_supervisor(project, backend, settings)?
     } else {
+        for key in [
+            "invalidation_spool_dir",
+            "barrier_dir",
+            "readiness_symbol",
+            "readiness_file",
+            "settle_s",
+            "activation_deadline_s",
+            "queue_timeout_s",
+            "barrier_timeout_s",
+            "readiness_timeout_s",
+            "recovery_command",
+        ] {
+            if settings.contains_key(key) {
+                return Err(format!(
+                    "Backend {project:?}/{backend:?} {key} is only valid for a Serena supervisor workspace backend"
+                ));
+            }
+        }
         if settings.contains_key("allowed_roots") {
             return Err(format!(
                 "Backend {project:?}/{backend:?} allowed_roots is only valid for a Serena workspace backend"
@@ -365,6 +424,24 @@ fn parse_supervisor(
     settings: &toml::Table,
 ) -> Result<Option<SerenaSupervisorSpec>, String> {
     let Some(command_value) = settings.get("command") else {
+        for key in [
+            "invalidation_spool_dir",
+            "barrier_dir",
+            "readiness_symbol",
+            "readiness_file",
+            "settle_s",
+            "activation_deadline_s",
+            "queue_timeout_s",
+            "barrier_timeout_s",
+            "readiness_timeout_s",
+            "recovery_command",
+        ] {
+            if settings.contains_key(key) {
+                return Err(format!(
+                    "Backend {project:?}/{backend:?} {key} requires a supervisor command"
+                ));
+            }
+        }
         if settings.contains_key("allowed_roots") {
             return Err(format!(
                 "Backend {project:?}/{backend:?} allowed_roots requires a supervisor command"
@@ -400,6 +477,13 @@ fn parse_supervisor(
                 ));
             }
         }
+    }
+    let recovery_command =
+        parse_recovery_command(project, backend, settings.get("recovery_command"))?;
+    if !recovery_command.is_empty() && recovery_command[0].trim().is_empty() {
+        return Err(format!(
+            "Backend {project:?}/{backend:?} recovery_command program must not be empty"
+        ));
     }
     let allowed_roots = parse_string_list(project, backend, settings.get("allowed_roots"))?;
     if allowed_roots.is_empty() {
@@ -478,8 +562,10 @@ fn parse_supervisor(
         }
         None => Some(SerenaSupervisorSpec::DEFAULT_MAX_PROCESSES),
     };
+    let freshness = parse_freshness(project, backend, settings)?;
     Ok(Some(SerenaSupervisorSpec {
         command: template,
+        recovery_command,
         env: parse_headers(project, backend, settings.get("env"))?,
         allowed_roots: roots,
         port_base,
@@ -489,7 +575,142 @@ fn parse_supervisor(
         ready_timeout_s,
         liveness_timeout_s,
         liveness_cache_s,
+        freshness,
     }))
+}
+
+fn parse_freshness(
+    project: &str,
+    backend: &str,
+    settings: &toml::Table,
+) -> Result<SerenaFreshnessSpec, String> {
+    let settle_s = optional_non_negative_f64(
+        project,
+        backend,
+        settings,
+        "settle_s",
+        SerenaFreshnessSpec::default().settle_s,
+    )?;
+    let activation_deadline_s = optional_positive_f64(
+        project,
+        backend,
+        settings,
+        "activation_deadline_s",
+        SerenaFreshnessSpec::default().activation_deadline_s,
+    )?;
+    let queue_timeout_s = optional_positive_f64(
+        project,
+        backend,
+        settings,
+        "queue_timeout_s",
+        SerenaFreshnessSpec::default().queue_timeout_s,
+    )?;
+    let barrier_timeout_s = optional_positive_f64(
+        project,
+        backend,
+        settings,
+        "barrier_timeout_s",
+        SerenaFreshnessSpec::default().barrier_timeout_s,
+    )?;
+    let readiness_timeout_s = optional_positive_f64(
+        project,
+        backend,
+        settings,
+        "readiness_timeout_s",
+        SerenaFreshnessSpec::default().readiness_timeout_s,
+    )?;
+    let probe_timeout_s = optional_positive_f64(
+        project,
+        backend,
+        settings,
+        "probe_timeout_s",
+        SerenaFreshnessSpec::default().probe_timeout_s,
+    )?;
+    let spool_dir =
+        optional_non_empty_string(project, backend, settings, "invalidation_spool_dir")?;
+    let barrier_dir = optional_non_empty_string(project, backend, settings, "barrier_dir")?
+        .or_else(|| {
+            spool_dir.as_ref().map(|spool| {
+                Path::new(spool)
+                    .join(".barrier")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+        });
+    if barrier_dir.is_some() && spool_dir.is_none() {
+        return Err(format!(
+            "Backend {project:?}/{backend:?} barrier_dir requires invalidation_spool_dir"
+        ));
+    }
+    let readiness_symbol =
+        optional_non_empty_string(project, backend, settings, "readiness_symbol")?;
+    let readiness_file = optional_non_empty_string(project, backend, settings, "readiness_file")?;
+    if spool_dir.is_some() && readiness_symbol.is_none() && readiness_file.is_none() {
+        return Err(format!(
+            "Backend {project:?}/{backend:?} invalidation requires a revision-correlated readiness probe (readiness_symbol or readiness_file)"
+        ));
+    }
+    if spool_dir.is_none() && (readiness_symbol.is_some() || readiness_file.is_some()) {
+        return Err(format!(
+            "Backend {project:?}/{backend:?} readiness_symbol/readiness_file require invalidation_spool_dir"
+        ));
+    }
+    Ok(SerenaFreshnessSpec {
+        settle_s,
+        activation_deadline_s,
+        queue_timeout_s,
+        barrier_timeout_s,
+        readiness_timeout_s,
+        probe_timeout_s,
+        barrier_dir,
+        spool_dir,
+        readiness_symbol,
+        readiness_file,
+    })
+}
+
+fn optional_non_empty_string(
+    project: &str,
+    backend: &str,
+    settings: &toml::Table,
+    key: &str,
+) -> Result<Option<String>, String> {
+    match settings.get(key) {
+        Some(value) => value
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| Some(value.to_string()))
+            .ok_or_else(|| {
+                format!("Backend {project:?}/{backend:?} {key} must be a non-empty string")
+            }),
+        None => Ok(None),
+    }
+}
+
+fn optional_non_negative_f64(
+    project: &str,
+    backend: &str,
+    settings: &toml::Table,
+    key: &str,
+    default: f64,
+) -> Result<f64, String> {
+    match settings.get(key) {
+        Some(value) => value
+            .as_float()
+            .or_else(|| value.as_integer().map(|value| value as f64))
+            .filter(|value| {
+                value.is_finite()
+                    && *value >= 0.0
+                    && std::time::Duration::try_from_secs_f64(*value).is_ok()
+            })
+            .ok_or_else(|| {
+                format!(
+                    "Backend {project:?}/{backend:?} {key} must be a non-negative number representable as a duration"
+                )
+            }),
+        None => Ok(default),
+    }
 }
 
 fn optional_u16(
@@ -670,6 +891,34 @@ fn optional_bool(
             .ok_or_else(|| format!("Backend {project:?}/{backend:?} {key} must be a boolean")),
         None => Ok(None),
     }
+}
+
+/// Recovery commands are argv arrays, never a shell string: a single string
+/// such as `"pkill -9 -f {workspace}"` would be looked up as one program name
+/// and fail only at hang time.
+fn parse_recovery_command(
+    project: &str,
+    backend: &str,
+    value: Option<&Value>,
+) -> Result<Vec<String>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let array = value.as_array().ok_or_else(|| {
+        format!(
+            "Backend {project:?}/{backend:?} recovery_command must be a string array (argv), not a shell string"
+        )
+    })?;
+    let mut values = Vec::new();
+    for item in array {
+        let item = item.as_str().ok_or_else(|| {
+            format!(
+                "Backend {project:?}/{backend:?} recovery_command must be a string array (argv)"
+            )
+        })?;
+        values.push(item.to_string());
+    }
+    Ok(values)
 }
 
 fn parse_string_list(
@@ -856,6 +1105,7 @@ max_processes = 2
 ready_timeout_s = 12
 liveness_timeout_s = 3
 liveness_cache_s = 7
+recovery_command = ["/usr/bin/pkill", "-9", "-f", "{workspace}"]
 env = { SERENA_HOME = "/tmp/serena" }
 "#,
         )
@@ -877,6 +1127,18 @@ env = { SERENA_HOME = "/tmp/serena" }
         assert_eq!(supervisor.ready_timeout_s, 12.0);
         assert_eq!(supervisor.liveness_timeout_s, 3.0);
         assert_eq!(supervisor.liveness_cache_s, 7.0);
+        assert_eq!(
+            supervisor.recovery_command,
+            vec!["/usr/bin/pkill", "-9", "-f", "{workspace}"]
+        );
+        let error = parse(
+            "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/checkout\"]\nrecovery_command=\"pkill -9 -f {workspace}\"\n",
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("recovery_command must be a string array"),
+            "{error}"
+        );
         assert_eq!(supervisor.env["SERENA_HOME"], "/tmp/serena");
     }
 
@@ -907,6 +1169,104 @@ allowed_roots = ["/checkout"]
         assert_eq!(supervisor.ready_timeout_s, 30.0);
         assert_eq!(supervisor.liveness_timeout_s, 15.0);
         assert_eq!(supervisor.liveness_cache_s, 30.0);
+        assert!(supervisor.recovery_command.is_empty());
+    }
+
+    #[test]
+    fn serena_freshness_config_round_trips_and_validates() {
+        let registry = parse(
+            r#"
+[instances.demo.backends.serena]
+kind = "http"
+workspace_routing = true
+command = "/opt/serena"
+args = ["--port", "{port}", "--project", "{workspace}"]
+allowed_roots = ["/checkout"]
+invalidation_spool_dir = "/var/lib/engram/spool"
+settle_s = 0
+activation_deadline_s = 18
+queue_timeout_s = 25
+barrier_timeout_s = 4
+readiness_symbol = "StableSymbol"
+"#,
+        )
+        .unwrap();
+        let freshness = &registry
+            .get("demo")
+            .unwrap()
+            .backend("serena")
+            .unwrap()
+            .supervisor
+            .as_ref()
+            .unwrap()
+            .freshness;
+        assert_eq!(
+            freshness.spool_dir.as_deref(),
+            Some("/var/lib/engram/spool")
+        );
+        assert_eq!(
+            freshness.barrier_dir.as_deref(),
+            Some("/var/lib/engram/spool/.barrier"),
+            "barrier_dir defaults under the spool like the Python multiplex"
+        );
+        assert_eq!(freshness.settle_s, 0.0);
+        assert_eq!(freshness.activation_deadline_s, 18.0);
+        assert_eq!(freshness.queue_timeout_s, 25.0);
+        assert_eq!(freshness.barrier_timeout_s, 4.0);
+        assert_eq!(freshness.readiness_symbol.as_deref(), Some("StableSymbol"));
+
+        let error = parse(
+            "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/checkout\"]\ninvalidation_spool_dir=\"/spool\"\n",
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("requires a revision-correlated readiness probe"),
+            "{error}"
+        );
+        let error = parse(
+            "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/checkout\"]\nbarrier_dir=\"/spool/.barrier\"\n",
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("barrier_dir requires invalidation_spool_dir"),
+            "{error}"
+        );
+
+        let error = parse(
+            "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/checkout\"]\nreadiness_symbol=\"Ready\"\n",
+        )
+        .unwrap_err();
+        assert!(error.contains("require invalidation_spool_dir"), "{error}");
+        let error = parse(
+            "[instances.demo.backends.serena]\nkind=\"http\"\nurl=\"http://127.0.0.1:9/mcp\"\ninvalidation_spool_dir=\"/spool\"\n",
+        )
+        .unwrap_err();
+        assert!(error.contains("requires a supervisor command"), "{error}");
+        for (setting, expected) in [
+            ("settle_s = -1", "settle_s must be a non-negative number"),
+            (
+                "settle_s = 1e30",
+                "settle_s must be a non-negative number representable as a duration",
+            ),
+            (
+                "activation_deadline_s = 0",
+                "activation_deadline_s must be a positive number",
+            ),
+            (
+                "invalidation_spool_dir = \" \"",
+                "invalidation_spool_dir must be a non-empty string",
+            ),
+            (
+                "readiness_file = \"\"",
+                "readiness_file must be a non-empty string",
+            ),
+        ] {
+            let error = parse(&format!(
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{{port}}\"]\nallowed_roots=[\"/checkout\"]\n{setting}\n"
+            ))
+            .unwrap_err();
+            assert!(error.contains(expected), "{setting}: {error}");
+        }
     }
 
     #[test]

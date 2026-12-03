@@ -62,6 +62,15 @@ impl BackendError {
 
 pub type AdapterList = Vec<(String, Arc<dyn BackendAdapter>)>;
 
+/// Result of a dispatched workspace call plus the exact upstream generation
+/// the adapter used. Metrics use the generation even when the call failed, so
+/// a mid-call recycle points at the process that served it.
+#[derive(Debug)]
+pub struct ObservedCall {
+    pub result: Result<Value, BackendError>,
+    pub upstream_generation: Option<u64>,
+}
+
 #[async_trait]
 pub trait BackendAdapter: Send + Sync {
     async fn list_tools(&self) -> Result<Vec<Value>, BackendError>;
@@ -74,6 +83,22 @@ pub trait BackendAdapter: Send + Sync {
         _workspace: &str,
     ) -> Result<Value, BackendError> {
         self.call_tool(name, arguments).await
+    }
+
+    /// Workspace call with serving-generation attribution. Default adapters
+    /// have no supervised generation.
+    async fn call_tool_with_workspace_observed(
+        &self,
+        name: &str,
+        arguments: Value,
+        workspace: &str,
+    ) -> ObservedCall {
+        ObservedCall {
+            result: self
+                .call_tool_with_workspace(name, arguments, workspace)
+                .await,
+            upstream_generation: None,
+        }
     }
 
     fn supports_workspace(&self) -> bool {
@@ -95,6 +120,55 @@ pub trait BackendAdapter: Send + Sync {
     /// The shared Serena process owner, when this adapter supervises one.
     fn serena_supervisor(&self) -> Option<Arc<crate::serena::SerenaSupervisor>> {
         None
+    }
+
+    /// Warm every configured workspace upstream. Default adapters have none.
+    /// Returns `(workspace, error)` for failures; the caller logs them and
+    /// continues, because prewarm must never take down the listener.
+    async fn prewarm_workspaces(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// Start an out-of-band liveness sweep when the adapter owns processes.
+    fn start_watchdog(&self) {}
+
+    /// Stable identity for shared admin/runtime state. Two project routes that
+    /// reuse the same supervisor and freshness registry return the same value
+    /// even though they are distinct adapter objects.
+    fn admin_identity(&self) -> Option<(usize, usize)> {
+        None
+    }
+
+    /// Whether this adapter owns freshness state that requires the
+    /// authenticated admin surface (token + routes) to be enabled.
+    fn needs_admin_token(&self) -> bool {
+        false
+    }
+
+    /// Drain durable spool events and stop owned children. Called once on
+    /// graceful shutdown after the HTTP listener has drained.
+    async fn shutdown(&self) {}
+
+    /// Current upstream process generation for a workspace. Metrics attach it
+    /// so a failed call identifies the exact recycled/respawned upstream.
+    async fn upstream_generation(&self, _workspace: &str) -> Option<u64> {
+        None
+    }
+
+    /// Apply one hook event from the authenticated admin surface. `None` means
+    /// this adapter does not own workspace freshness.
+    async fn apply_workspace_event(&self, _event: &Value) -> Result<Option<Value>, BackendError> {
+        Ok(None)
+    }
+
+    /// Operator recovery for a stranded freshness transaction.
+    async fn recover_workspace(
+        &self,
+        _workspace: &str,
+        _transaction_id: Option<&str>,
+        _force: bool,
+    ) -> Result<Option<crate::serena_freshness::RecoveryOutcome>, BackendError> {
+        Ok(None)
     }
 }
 
@@ -922,6 +996,10 @@ pub struct AdapterCache {
 
 struct SharedSerena {
     supervisor: Arc<crate::serena::SerenaSupervisor>,
+    runtimes:
+        Arc<std::sync::Mutex<HashMap<String, Arc<crate::serena_freshness::WorkspaceRuntime>>>>,
+    generations: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+    prewarmed: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 struct SharedStdio {
@@ -1001,25 +1079,40 @@ pub fn build_project_adapters_with_cache(
             // processes for the same workspace.
             let fingerprint = format!("{supervisor:?}");
             let shared = if let Some(existing) = cache.serena_routers.get(&fingerprint) {
-                Arc::clone(&existing.supervisor)
+                (
+                    Arc::clone(&existing.supervisor),
+                    Arc::clone(&existing.runtimes),
+                    Arc::clone(&existing.generations),
+                    Arc::clone(&existing.prewarmed),
+                )
             } else {
                 let created = Arc::new(crate::serena::SerenaSupervisor::with_default_runtime(
                     supervisor,
                 )?);
+                let runtimes = Arc::new(std::sync::Mutex::new(HashMap::new()));
+                let generations = Arc::new(std::sync::Mutex::new(HashMap::new()));
+                let prewarmed = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
                 cache.serena_routers.insert(
                     fingerprint.clone(),
                     SharedSerena {
                         supervisor: Arc::clone(&created),
+                        runtimes: Arc::clone(&runtimes),
+                        generations: Arc::clone(&generations),
+                        prewarmed: Arc::clone(&prewarmed),
                     },
                 );
-                created
+                (created, runtimes, generations, prewarmed)
             };
-            let adapter: Arc<dyn BackendAdapter> =
-                Arc::new(crate::serena::SerenaWorkspaceAdapter::with_supervisor(
+            let adapter: Arc<dyn BackendAdapter> = Arc::new(
+                crate::serena::SerenaWorkspaceAdapter::with_supervisor_and_state(
                     supervisor,
-                    shared,
+                    shared.0,
                     backend.timeout_seconds,
-                )?);
+                    shared.1,
+                    shared.2,
+                    shared.3,
+                )?,
+            );
             adapters.push((key.clone(), adapter));
             continue;
         }
@@ -1481,6 +1574,7 @@ mod tests {
                     shared_key: None,
                     supervisor: Some(crate::registry::SerenaSupervisorSpec {
                         command: vec![command.into(), "--port".into(), "{port}".into()],
+                        recovery_command: Vec::new(),
                         env: BTreeMap::new(),
                         allowed_roots: vec!["/checkout".into()],
                         port_base: 19_000,
@@ -1490,6 +1584,7 @@ mod tests {
                         ready_timeout_s: 30.0,
                         liveness_timeout_s: 15.0,
                         liveness_cache_s: 30.0,
+                        freshness: Default::default(),
                     }),
                 },
             )],

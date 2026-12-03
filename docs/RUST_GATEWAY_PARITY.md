@@ -47,6 +47,9 @@ These have no Python test but pin behavior the migration must preserve:
 - `search_for_pattern` alias schema and truncation goldens.
 - Typed `workspace_unbound` / `outcome_unknown` envelopes.
 - Session lifecycle, cancellation fencing, Origin/Host policy.
+- Token-gated `/admin/invalidate` and `/admin/recover`, including Python's
+  `reason` requirement, tombstoned replay, and the structured recovery audit
+  row (`tests/serena_workspace_routing.rs`).
 
 ## Post-cutover status (2026-11-24)
 

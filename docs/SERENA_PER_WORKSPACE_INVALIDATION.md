@@ -84,9 +84,9 @@ The authoritative signal is explicit, and delivery is durable:
   and checked-out ref lock. This covers a lost hook and the pre-ref-update
   phase of a checkout. It never probes `--git-common-dir`, so sibling
   worktrees are isolated.
-- The probe has a hard deadline (default 1 s) and is single-flight per
-  workspace; a timeout returns typed flushing rather than holding the call gate
-  indefinitely.
+- Each probe git command has a hard deadline (default 1 s) and the admission
+  probe is single-flight per workspace through the call gate; a timeout returns
+  typed flushing rather than holding the call gate indefinitely.
 - Deduplication is keyed by `(transaction_id, phase, mutation_id)`, so a
   `begin` never suppresses its own terminal event.
 
@@ -309,6 +309,46 @@ Landed:
   project" or a pre-dispatch HTTP 408/425/429, never replays a write after
   uncertain dispatch, and reaps process groups on eviction/stop. The `url` relay remains as the
   rollback path; the Python multiplex is not required for the 17-tool path.
+- **Rust freshness slice (#287)**: `rust/crates/engram-mcp/src/serena_freshness.rs`
+  ports the per-workspace epoch/CAS state machine, FIFO admission gate, bounded
+  worktree probe, shared `flock` write barrier, post-call settle
+  (`workspace_flushing` for reads, `outcome_unknown` for writes), runtime
+  generation fencing, and durable spool-event drain/tombstones. The adapter
+  drains the spool at startup for authorized roots and on every admission,
+  recycles a workspace through the supervisor before a readiness proof, and
+  returns the Python `-32002` payloads/status codes unchanged. Like Python,
+  freshness admission is enabled only when `invalidation_spool_dir` is
+  configured, and enabling it requires `readiness_symbol` or `readiness_file`;
+  readiness has its own `readiness_timeout_s` (default 120 s) and is re-checked
+  by a final CAS before ready. The Rust readiness probe is a symbol/file
+  availability check; file-hash revision verification from section 3.6 is not
+  implemented (the Python reference does not implement it either).
+  The Rust activation deadline is floored to the supervisor spawn budget plus
+  a settle margin (`ready_timeout_s + terminate grace + 5 s`) so a cold start
+  cannot be cancelled and retried forever. Differential tests run the Python state machine and the Rust state machine
+  over the same admission/settle/abort matrix.
+- **Rust liveness/observability slice (#288)**: the supervisor keeps the
+  bounded MCP `initialize` liveness probe and cache, recycles a hung
+  workspace upstream, and can run a deployment `recovery_command` argv
+  (`{workspace}`/`{port}`/`{pid}`) after retiring it and before a replacement
+  is used; the hook is kill/cleanup only, because the supervisor always starts
+  the replacement itself. A periodic watchdog retires an idle hung or exited
+  child, and shutdown awaits in-flight recovery before releasing its port.
+  Token-gated `/admin/invalidate`
+  and `/admin/recover` mirror the Python parameters, enforce exact-root or
+  registered-worktree authorization, and write one JSON audit row per
+  authorized action (workspace, project, cleared transactions, force, reason,
+  outcome, epoch). Token-denied requests are rejected before an audit row is
+  written; an authorized action that resolves to a workspace without freshness
+  is audited with outcome `error`. Recovery intentionally keeps the Python
+  ordering (worktree probe outside the state lock) and the bounded 128-entry
+  tombstone window; operators should recover targeted transaction ids when a
+  batch is large or a `begin` may complete during the probe.
+  Operator recovery clears a stranded `begin` and tombstones it. Call metrics
+  add `workspace`, `upstream_generation`, `latency_ms`, and `outcome` to the
+  existing Python fields. Startup prewarms configured workspaces after the
+  catalog; graceful shutdown flushes durable spool events and stops every
+  child process group, releasing its port.
 - `src/engram/pipeline/serena_workspaces.py`: per-workspace epoch state, FIFO
   admission gate, worktree probe (deadline + process-group cleanup), typed
   busy exceptions, read-only allowlist, spool drain, shared/exclusive write

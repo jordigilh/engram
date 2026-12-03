@@ -19,7 +19,11 @@ use axum::{Json, Router};
 use engram_mcp::serena::{
     LaunchSpec, ManagedProcess, McpInitializeProbe, ProcessLauncher, SerenaSupervisor, SystemClock,
 };
-use engram_mcp::{router, Project, SerenaSupervisorSpec, SerenaWorkspaceAdapter};
+use engram_mcp::{
+    build_project_adapters_with_cache, router, router_with_admin, AdapterCache, AdminConfig,
+    AuditLog, BackendKind, BackendSpec, MetricsLog, OriginPolicy, Project, ProjectSpec,
+    SerenaSupervisorSpec, SerenaWorkspaceAdapter, SessionPolicy,
+};
 use serde_json::{json, Value};
 use tower::util::ServiceExt;
 
@@ -109,6 +113,29 @@ async fn mock_post(
             if !headers.contains_key("mcp-session-id") {
                 return StatusCode::BAD_REQUEST.into_response();
             }
+            if name == "find_symbol"
+                && arguments.get("name_path_pattern").and_then(Value::as_str) == Some("SlowReady")
+            {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            if name == "find_symbol"
+                && arguments.get("name_path_pattern").and_then(Value::as_str) == Some("FailReady")
+            {
+                return sse(json!({
+                    "jsonrpc": "2.0",
+                    "id": message.get("id").cloned().unwrap_or(Value::Null),
+                    "result": {"content": [{"type": "text", "text": "not ready"}], "isError": true}
+                }));
+            }
+            if name == "find_symbol"
+                && arguments.get("name_path_pattern").and_then(Value::as_str) == Some("EmptyReady")
+            {
+                return sse(json!({
+                    "jsonrpc": "2.0",
+                    "id": message.get("id").cloned().unwrap_or(Value::Null),
+                    "result": {"content": [{"type": "text", "text": "[]"}], "isError": false}
+                }));
+            }
             match name.as_str() {
                 "initial_instructions" => sse(json!({
                     "jsonrpc": "2.0",
@@ -191,6 +218,10 @@ impl ManagedProcess for MockProcess {
     async fn terminate(&mut self) {
         if self.alive {
             self.abort.abort();
+            // Await the aborted server task so the listener is actually
+            // dropped before the supervisor hands the port to a respawn.
+            let handle = std::mem::replace(&mut self.abort, tokio::spawn(async {}));
+            let _ = handle.await;
             self.alive = false;
         }
     }
@@ -232,9 +263,22 @@ impl MockLauncher {
 #[async_trait]
 impl ProcessLauncher for MockLauncher {
     async fn launch(&self, spec: LaunchSpec) -> Result<Box<dyn ManagedProcess>, String> {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", spec.port))
-            .await
-            .map_err(|error| format!("mock listen failed: {error}"))?;
+        // A planned recycle can take a few milliseconds to release the mocked
+        // listener under coverage instrumentation.
+        let mut listener = None;
+        for attempt in 0..100 {
+            match tokio::net::TcpListener::bind(("127.0.0.1", spec.port)).await {
+                Ok(bound) => {
+                    listener = Some(bound);
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse && attempt < 99 => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(error) => return Err(format!("mock listen failed: {error}")),
+            }
+        }
+        let listener = listener.expect("bind loop returns or errors");
         let state = MockState {
             workspace: spec.workspace.clone(),
             no_active_remaining: Arc::new(AtomicUsize::new(
@@ -276,6 +320,21 @@ impl ProcessLauncher for MockLauncher {
     }
 }
 
+const GIT_ENV_VARS: [&str; 6] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+];
+
+fn strip_git_environment(command: &mut std::process::Command) {
+    for key in GIT_ENV_VARS {
+        command.env_remove(key);
+    }
+}
+
 fn temp_dir(label: &str) -> std::path::PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
@@ -285,13 +344,70 @@ fn temp_dir(label: &str) -> std::path::PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&path);
     std::fs::create_dir_all(&path).unwrap();
+    // Freshness admission probes the worktree, so every fixture workspace is a
+    // real git checkout with a resolved HEAD (production workspaces are too).
+    let git = |args: &[&str]| {
+        let mut command = std::process::Command::new("git");
+        command.arg("-C").arg(&path).args(args);
+        strip_git_environment(&mut command);
+        assert!(command
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success());
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "init"]);
     std::fs::canonicalize(path).unwrap()
 }
 
 fn next_test_port() -> u16 {
-    static NEXT: std::sync::OnceLock<std::sync::atomic::AtomicU32> = std::sync::OnceLock::new();
-    NEXT.get_or_init(|| std::sync::atomic::AtomicU32::new(19_000 + (std::process::id() % 200) * 40))
-        .fetch_add(40, Ordering::SeqCst) as u16
+    // Allocate from a file-locked counter so lib/integration test binaries
+    // running concurrently under llvm-cov cannot pick overlapping spans.
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::unix::io::AsRawFd;
+    let path = std::env::temp_dir().join("engram-mcp-test-port-counter");
+    loop {
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap();
+        let mut base = text.trim().parse::<u32>().unwrap_or(20_000);
+        if !(20_000..49_000).contains(&base) {
+            base = 20_000;
+        }
+        let next = base + 40;
+        file.set_len(0).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        write!(file, "{next}").unwrap();
+        unsafe {
+            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
+        let mut guards = Vec::new();
+        let mut free = true;
+        for offset in 0..20 {
+            match std::net::TcpListener::bind(("127.0.0.1", base as u16 + offset)) {
+                Ok(guard) => guards.push(guard),
+                Err(_) => {
+                    free = false;
+                    break;
+                }
+            }
+        }
+        drop(guards);
+        if free {
+            return base as u16;
+        }
+    }
 }
 
 fn specification(roots: &[std::path::PathBuf], port_base: u16) -> SerenaSupervisorSpec {
@@ -303,6 +419,7 @@ fn specification(roots: &[std::path::PathBuf], port_base: u16) -> SerenaSupervis
             "--port".into(),
             "{port}".into(),
         ],
+        recovery_command: Vec::new(),
         env: BTreeMap::new(),
         allowed_roots: roots
             .iter()
@@ -315,6 +432,10 @@ fn specification(roots: &[std::path::PathBuf], port_base: u16) -> SerenaSupervis
         ready_timeout_s: 5.0,
         liveness_timeout_s: 2.0,
         liveness_cache_s: 30.0,
+        freshness: engram_mcp::registry::SerenaFreshnessSpec {
+            probe_timeout_s: 5.0,
+            ..Default::default()
+        },
     }
 }
 
@@ -395,6 +516,72 @@ async fn call_tool(
     (status, headers, payload)
 }
 
+async fn admin_post(
+    app: &Router,
+    route: &str,
+    token: Option<&str>,
+    body: Value,
+) -> (StatusCode, Value) {
+    let mut request = axum::http::Request::builder()
+        .method("POST")
+        .uri(route)
+        .header("content-type", "application/json");
+    if let Some(token) = token {
+        request = request.header("x-engram-invalidation-token", token);
+    }
+    let response = app
+        .clone()
+        .oneshot(
+            request
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let payload = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&body).unwrap_or_else(|_| json!({}))
+    };
+    (status, payload)
+}
+
+fn port_is_bindable_with_reuse(port: u16) -> bool {
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        if fd < 0 {
+            return false;
+        }
+        let one: libc::c_int = 1;
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            &one as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&one) as libc::socklen_t,
+        );
+        let mut address: libc::sockaddr_in = std::mem::zeroed();
+        #[cfg(target_os = "macos")]
+        {
+            address.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+        }
+        address.sin_family = libc::AF_INET as libc::sa_family_t;
+        address.sin_port = port.to_be();
+        address.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+        let bound = libc::bind(
+            fd,
+            &address as *const _ as *const libc::sockaddr,
+            std::mem::size_of_val(&address) as libc::socklen_t,
+        ) == 0;
+        libc::close(fd);
+        bound
+    }
+}
+
 fn urlencoding(value: &str) -> String {
     value
         .bytes()
@@ -411,6 +598,14 @@ async fn gateway(
     spec: &SerenaSupervisorSpec,
     launcher: Arc<MockLauncher>,
 ) -> (Router, Arc<SerenaSupervisor>) {
+    gateway_with_timeout(spec, launcher, 5.0).await
+}
+
+async fn gateway_with_timeout(
+    spec: &SerenaSupervisorSpec,
+    launcher: Arc<MockLauncher>,
+    timeout_seconds: f64,
+) -> (Router, Arc<SerenaSupervisor>) {
     let supervisor = Arc::new(
         SerenaSupervisor::new(
             spec,
@@ -421,7 +616,8 @@ async fn gateway(
         .unwrap(),
     );
     let adapter: Arc<dyn engram_mcp::BackendAdapter> = Arc::new(
-        SerenaWorkspaceAdapter::with_supervisor(spec, Arc::clone(&supervisor), 5.0).unwrap(),
+        SerenaWorkspaceAdapter::with_supervisor(spec, Arc::clone(&supervisor), timeout_seconds)
+            .unwrap(),
     );
     let project = Project::with_backends("family", vec![("serena".into(), adapter)]);
     project.prewarm().await;
@@ -465,7 +661,9 @@ async fn two_worktrees_get_distinct_upstreams_and_do_not_move_each_other() {
     assert_eq!(payload["result"]["isError"], false);
 
     // Catalog prewarm spawned alpha; beta got its own process and port.
-    assert_eq!(launcher.launch_count(), 2);
+    // Freshness admission may recycle the process once (planned recycle), so
+    // assert distinct endpoints rather than an exact spawn count.
+    assert!(launcher.launch_count() >= 2);
     let alpha_endpoint = supervisor.endpoint(alpha.to_str().unwrap()).await.unwrap();
     let beta_endpoint = supervisor.endpoint(beta.to_str().unwrap()).await.unwrap();
     assert_ne!(alpha_endpoint, beta_endpoint);
@@ -568,8 +766,8 @@ async fn a_read_retries_once_on_no_active_project_and_session_loss() {
         json!({"name_path_pattern": "Foo"}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(payload["result"]["isError"], false);
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(payload["result"]["isError"], false, "{payload}");
     assert_eq!(
         launcher
             .state(alpha.to_str().unwrap())
@@ -618,8 +816,8 @@ async fn a_write_after_session_loss_is_never_replayed() {
         json!({"name_path": "Foo", "new_name": "Bar"}),
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(headers["x-engram-error"], "outcome_unknown");
+    assert_eq!(status, StatusCode::CONFLICT, "{headers:?} {payload}");
+    assert_eq!(headers["x-engram-error"], "outcome_unknown", "{payload}");
     assert_eq!(payload["error"]["data"]["kind"], "outcome_unknown");
     assert_eq!(
         launcher
@@ -684,6 +882,9 @@ async fn activate_project_is_intercepted_and_project_discovery_is_forwarded() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(payload["result"]["isError"], false);
+    // Freshness admission may have recycled the upstream; read the current
+    // process state after the call.
+    let state = launcher.state(alpha.to_str().unwrap()).unwrap();
     assert!(state
         .calls
         .lock()
@@ -737,14 +938,6 @@ async fn a_real_spawned_process_serves_each_workspace_and_is_reaped() {
         .is_err()
     {
         eprintln!("python3 unavailable; skipping real spawn test");
-        return;
-    }
-    if std::process::Command::new("pgrep")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        eprintln!("pgrep unavailable; skipping real spawn test");
         return;
     }
     let alpha = temp_dir("spawn-alpha");
@@ -825,12 +1018,10 @@ async fn a_real_spawned_process_serves_each_workspace_and_is_reaped() {
 }
 
 fn git(path: &std::path::Path, args: &[&str]) {
-    let status = std::process::Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(args)
-        .status()
-        .unwrap();
+    let mut command = std::process::Command::new("git");
+    command.arg("-C").arg(path).args(args);
+    strip_git_environment(&mut command);
+    let status = command.status().unwrap();
     assert!(status.success(), "git {args:?} failed");
 }
 
@@ -934,4 +1125,1077 @@ async fn a_write_that_reports_no_active_project_twice_is_not_outcome_unknown() {
             .count(),
         2
     );
+}
+
+// ---------------------------------------------------------------------------
+// Freshness barrier / typed invalidation (#287)
+// ---------------------------------------------------------------------------
+
+fn plain_temp_dir(label: &str) -> std::path::PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "engram-287-{label}-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::canonicalize(path).unwrap()
+}
+
+#[tokio::test]
+async fn a_commit_in_one_worktree_refreshes_only_that_workspace() {
+    let alpha = temp_dir("fresh-alpha");
+    let beta = temp_dir("fresh-beta");
+    let mut spec = specification(&[alpha.clone(), beta.clone()], next_test_port());
+    spec.freshness.spool_dir = Some(plain_temp_dir("fresh-spool").to_string_lossy().into_owned());
+    spec.freshness.readiness_symbol = Some("Ready".into());
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
+    let session_alpha = initialize(&app, "family", &alpha).await;
+    let session_beta = initialize(&app, "family", &beta).await;
+
+    for (session, workspace, id) in [
+        (&session_alpha, &alpha, 2_u64),
+        (&session_beta, &beta, 3_u64),
+    ] {
+        let (status, _, p) = call_tool(
+            &app,
+            "family",
+            session,
+            Some(workspace),
+            id,
+            "find_symbol",
+            json!({"name_path_pattern": "Foo"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(p["result"]["isError"], false);
+    }
+    let alpha_generation = supervisor.generation(alpha.to_str().unwrap()).await;
+    let beta_generation = supervisor.generation(beta.to_str().unwrap()).await;
+
+    git(&alpha, &["commit", "-q", "--allow-empty", "-m", "change"]);
+    let started = std::time::Instant::now();
+    let (status, _, p) = call_tool(
+        &app,
+        "family",
+        &session_alpha,
+        Some(&alpha),
+        4,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(p["result"]["isError"], false);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "A must refresh within the 30 s acceptance window"
+    );
+    assert_ne!(
+        supervisor.generation(alpha.to_str().unwrap()).await,
+        alpha_generation,
+        "A's process is re-proven after its HEAD moved"
+    );
+    assert_eq!(
+        supervisor.generation(beta.to_str().unwrap()).await,
+        beta_generation,
+        "B's process and generation are untouched"
+    );
+
+    let launches_before_beta = launcher.launch_count();
+    let (status, _, p) = call_tool(
+        &app,
+        "family",
+        &session_beta,
+        Some(&beta),
+        5,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(p["result"]["isError"], false);
+    assert_eq!(
+        launcher.launch_count(),
+        launches_before_beta,
+        "B must not be restarted by A's commit"
+    );
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn a_write_during_a_git_hook_barrier_returns_typed_flushing() {
+    let alpha = temp_dir("barrier-alpha");
+    let barrier_dir = plain_temp_dir("barrier");
+    let mut spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    spec.freshness.spool_dir = Some(
+        plain_temp_dir("barrier-spool")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    spec.freshness.barrier_dir = Some(barrier_dir.to_string_lossy().into_owned());
+    spec.freshness.barrier_timeout_s = 0.1;
+    spec.freshness.readiness_symbol = Some("Ready".into());
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
+    let session = initialize(&app, "family", &alpha).await;
+    let (status, _, _) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let lock_path = barrier_dir.join(format!(
+        "{}.lock",
+        engram_mcp::serena_freshness::workspace_digest(alpha.to_str().unwrap())
+    ));
+    let hook = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    use std::os::unix::io::AsRawFd;
+    assert_eq!(
+        unsafe { libc::flock(hook.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+
+    let (status, headers, payload) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        3,
+        "rename_symbol",
+        json!({"name_path": "Foo", "new_name": "Bar"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers["x-engram-error"], "workspace_flushing");
+    assert_eq!(headers["retry-after"], "1");
+    assert_eq!(payload["error"]["code"], -32002);
+    assert_eq!(payload["error"]["data"]["kind"], "workspace_flushing");
+    assert_eq!(
+        payload["error"]["data"]["retryable"], true,
+        "barrier timeout is retryable and never a hung call"
+    );
+    assert_eq!(
+        launcher
+            .state(alpha.to_str().unwrap())
+            .unwrap()
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name == "rename_symbol")
+            .count(),
+        0,
+        "a write must not be dispatched while the hook barrier is held"
+    );
+    unsafe {
+        libc::flock(hook.as_raw_fd(), libc::LOCK_UN);
+    }
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn a_lost_hook_spool_event_is_reconciled_on_the_next_admission() {
+    let alpha = temp_dir("spool-alpha");
+    let spool = plain_temp_dir("spool");
+    let mut spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    spec.freshness.spool_dir = Some(spool.to_string_lossy().into_owned());
+    spec.freshness.readiness_symbol = Some("Ready".into());
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
+    let session = initialize(&app, "family", &alpha).await;
+
+    let begin = spool.join("begin.json");
+    std::fs::write(
+        &begin,
+        json!({
+            "version": 1,
+            "workspace": alpha,
+            "mutation_id": "m1",
+            "transaction_id": "t1",
+            "phase": "begin"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (status, headers, payload) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers["x-engram-error"], "workspace_flushing");
+    assert_eq!(payload["error"]["data"]["kind"], "workspace_flushing");
+    assert!(!begin.exists(), "the drained event is the durable record");
+
+    let completed = spool.join("completed.json");
+    std::fs::write(
+        &completed,
+        json!({
+            "version": 1,
+            "workspace": alpha,
+            "mutation_id": "m1",
+            "transaction_id": "t1",
+            "phase": "ref_committed"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (status, _, payload) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        3,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["result"]["isError"], false);
+    assert!(!completed.exists());
+    assert!(spool.join(".state").is_dir(), "tombstones are persisted");
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn consecutive_reads_without_a_mutation_do_not_recycle_the_upstream() {
+    let alpha = temp_dir("steady-alpha");
+    let mut spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    spec.freshness.spool_dir = Some(
+        plain_temp_dir("steady-spool")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    spec.freshness.readiness_symbol = Some("Ready".into());
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
+    let session = initialize(&app, "family", &alpha).await;
+    let (status, _, _) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let launches = launcher.launch_count();
+    let generation = supervisor.generation(alpha.to_str().unwrap()).await;
+    for id in 3..6 {
+        let (status, _, payload) = call_tool(
+            &app,
+            "family",
+            &session,
+            Some(&alpha),
+            id,
+            "find_symbol",
+            json!({"name_path_pattern": "Foo"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload["result"]["isError"], false);
+    }
+    assert_eq!(launcher.launch_count(), launches);
+    assert_eq!(
+        supervisor.generation(alpha.to_str().unwrap()).await,
+        generation,
+        "an unchanged worktree must reuse the proven process"
+    );
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn an_unconfigured_workspace_is_not_probed_or_fenced() {
+    let alpha = plain_temp_dir("non-git");
+    let spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    assert!(spec.freshness.spool_dir.is_none());
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
+    let session = initialize(&app, "family", &alpha).await;
+    let (status, _, payload) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(payload["result"]["isError"], false);
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn a_freshness_enabled_write_is_dispatched_once_and_served() {
+    let alpha = temp_dir("fresh-write");
+    let mut spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    spec.freshness.spool_dir = Some(
+        plain_temp_dir("fresh-write-spool")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    spec.freshness.readiness_symbol = Some("Ready".into());
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
+    let session = initialize(&app, "family", &alpha).await;
+
+    let (status, _, _) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, headers, payload) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        3,
+        "rename_symbol",
+        json!({"name_path": "Foo", "new_name": "Bar"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{headers:?} {payload}");
+    assert_eq!(payload["result"]["isError"], false);
+    assert_eq!(
+        launcher
+            .state(alpha.to_str().unwrap())
+            .unwrap()
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name == "rename_symbol")
+            .count(),
+        1,
+        "a settled write is dispatched exactly once"
+    );
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn readiness_has_its_own_budget_after_a_slow_cold_spawn() {
+    let alpha = temp_dir("slow-readiness");
+    let mut spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    spec.ready_timeout_s = 30.0;
+    spec.freshness.activation_deadline_s = 20.0;
+    spec.freshness.readiness_timeout_s = 5.0;
+    spec.freshness.readiness_symbol = Some("SlowReady".into());
+    spec.freshness.spool_dir = Some(
+        plain_temp_dir("slow-readiness-spool")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
+    let session = initialize(&app, "family", &alpha).await;
+    let started = std::time::Instant::now();
+    let (status, _, payload) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert!(started.elapsed() >= Duration::from_millis(250));
+    assert!(started.elapsed() < Duration::from_secs(30));
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn an_empty_readiness_result_returns_typed_flushing() {
+    let alpha = temp_dir("readiness-empty");
+    let mut spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    spec.freshness.spool_dir = Some(
+        plain_temp_dir("readiness-empty-spool")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    spec.freshness.readiness_symbol = Some("EmptyReady".into());
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
+    let session = initialize(&app, "family", &alpha).await;
+    let (status, headers, payload) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers["x-engram-error"], "workspace_flushing");
+    assert_eq!(payload["error"]["data"]["kind"], "workspace_flushing");
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn a_readiness_tool_error_returns_typed_flushing() {
+    let alpha = temp_dir("readiness-tool-error");
+    let mut spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    spec.freshness.spool_dir = Some(
+        plain_temp_dir("readiness-tool-error-spool")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    spec.freshness.readiness_symbol = Some("FailReady".into());
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
+    let session = initialize(&app, "family", &alpha).await;
+    let (status, headers, payload) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers["x-engram-error"], "workspace_flushing");
+    assert_eq!(payload["error"]["data"]["kind"], "workspace_flushing");
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn readiness_can_probe_a_file_instead_of_a_symbol() {
+    let alpha = temp_dir("readiness-file");
+    let mut spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    spec.freshness.spool_dir = Some(
+        plain_temp_dir("readiness-file-spool")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    spec.freshness.readiness_file = Some("src/lib.rs".into());
+    spec.freshness.settle_s = 0.01;
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
+    let session = initialize(&app, "family", &alpha).await;
+    let (status, _, payload) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn a_failed_readiness_probe_returns_typed_flushing() {
+    let alpha = temp_dir("readiness-fail");
+    let mut spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    spec.freshness.spool_dir = Some(
+        plain_temp_dir("readiness-fail-spool")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    spec.freshness.readiness_symbol = Some("Ready".into());
+    let launcher = MockLauncher::new(&[alpha.to_str().unwrap()], &[], &[]);
+    let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
+    let session = initialize(&app, "family", &alpha).await;
+    let (status, headers, payload) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers["x-engram-error"], "workspace_flushing");
+    assert_eq!(payload["error"]["data"]["kind"], "workspace_flushing");
+    assert_eq!(payload["error"]["data"]["retryable"], true);
+
+    // The prewarm adoption was consumed by the failed attempt: the retry must
+    // recycle the unproven process instead of reusing it forever.
+    let launches = launcher.launch_count();
+    let (status, _, _) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        3,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        launcher.launch_count() > launches,
+        "a failed first activation must recycle the upstream on retry"
+    );
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn a_readiness_timeout_returns_typed_flushing_with_an_epoch() {
+    let alpha = temp_dir("readiness-timeout");
+    let mut spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    spec.freshness.spool_dir = Some(
+        plain_temp_dir("readiness-timeout-spool")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    spec.freshness.readiness_symbol = Some("SlowReady".into());
+    spec.freshness.readiness_timeout_s = 0.05;
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
+    let session = initialize(&app, "family", &alpha).await;
+    let (status, headers, payload) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers["x-engram-error"], "workspace_flushing");
+    assert_eq!(payload["error"]["data"]["kind"], "workspace_flushing");
+    assert!(payload["error"]["data"]["epoch"].is_u64());
+    supervisor.stop().await;
+}
+
+fn admin_freshness_spec(root: &std::path::Path, port_base: u16) -> SerenaSupervisorSpec {
+    let mut spec = specification(std::slice::from_ref(&root.to_path_buf()), port_base);
+    spec.freshness.spool_dir = Some(plain_temp_dir("admin-spool").to_string_lossy().into_owned());
+    spec.freshness.readiness_symbol = Some("Ready".into());
+    spec
+}
+
+#[tokio::test]
+async fn startup_prewarm_is_reused_by_the_first_freshness_call() {
+    let alpha = temp_dir("prewarm-reuse");
+    let mut spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    spec.freshness.spool_dir = Some(
+        plain_temp_dir("prewarm-reuse-spool")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    spec.freshness.readiness_symbol = Some("Ready".into());
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
+    assert_eq!(launcher.launch_count(), 1, "prewarm launched one upstream");
+    let session = initialize(&app, "family", &alpha).await;
+    let (status, _, payload) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(
+        launcher.launch_count(),
+        1,
+        "the first call must reuse the prewarmed process"
+    );
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn readiness_uses_its_budget_instead_of_the_general_http_timeout() {
+    let alpha = temp_dir("readiness-budget");
+    let mut spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    spec.freshness.spool_dir = Some(
+        plain_temp_dir("readiness-budget-spool")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    spec.freshness.readiness_symbol = Some("SlowReady".into());
+    spec.freshness.readiness_timeout_s = 2.0;
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let (app, supervisor) = gateway_with_timeout(&spec, Arc::clone(&launcher), 0.05).await;
+    let session = initialize(&app, "family", &alpha).await;
+    let (status, _, payload) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn admin_recover_clears_a_stranded_begin_and_writes_an_audit_record() {
+    let alpha = temp_dir("admin-recover");
+    let spec = admin_freshness_spec(&alpha, next_test_port());
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let supervisor = Arc::new(
+        SerenaSupervisor::new(
+            &spec,
+            launcher,
+            Arc::new(McpInitializeProbe::new()),
+            Arc::new(SystemClock),
+        )
+        .unwrap(),
+    );
+    let adapter: Arc<dyn engram_mcp::BackendAdapter> = Arc::new(
+        SerenaWorkspaceAdapter::with_supervisor(&spec, Arc::clone(&supervisor), 5.0).unwrap(),
+    );
+    let audit_dir = plain_temp_dir("admin-audit");
+    let audit = Arc::new(AuditLog::new(audit_dir.join("audit.jsonl")));
+    let app = router_with_admin(
+        [Project::with_backends(
+            "family",
+            vec![("serena".into(), adapter)],
+        )],
+        SessionPolicy::Optional,
+        OriginPolicy::default(),
+        AdminConfig {
+            token: Some("secret".into()),
+            audit: Some(Arc::clone(&audit)),
+        },
+    );
+
+    let begin = json!({
+        "version": 1,
+        "workspace": alpha.to_string_lossy(),
+        "mutation_id": "m1",
+        "transaction_id": "t1",
+        "phase": "begin",
+    });
+    let (status, payload) =
+        admin_post(&app, "/admin/invalidate", Some("secret"), begin.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(payload["applied"], true);
+
+    // Missing reason is rejected before state changes (Python parity).
+    let (status, _) = admin_post(
+        &app,
+        "/admin/recover",
+        Some("secret"),
+        json!({"workspace": alpha.to_string_lossy(), "transaction_id": "t1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // A mistyped numeric transaction id must not widen into "recover all".
+    let (status, _) = admin_post(
+        &app,
+        "/admin/recover",
+        Some("secret"),
+        json!({
+            "workspace": alpha.to_string_lossy(),
+            "transaction_id": 123,
+            "reason": "operator",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // A malformed project selector must not silently broaden the scan.
+    let (status, _) = admin_post(
+        &app,
+        "/admin/recover",
+        Some("secret"),
+        json!({
+            "workspace": alpha.to_string_lossy(),
+            "project": 123,
+            "reason": "operator",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // A held git lock refuses recovery as retryable timeout, not a denial.
+    let git_lock = alpha.join(".git/index.lock");
+    std::fs::write(&git_lock, "").unwrap();
+    let (status, _) = admin_post(
+        &app,
+        "/admin/recover",
+        Some("secret"),
+        json!({
+            "workspace": alpha.to_string_lossy(),
+            "reason": "operator",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    std::fs::remove_file(&git_lock).unwrap();
+
+    let (status, payload) = admin_post(
+        &app,
+        "/admin/recover",
+        Some("secret"),
+        json!({
+            "workspace": alpha.to_string_lossy(),
+            "transaction_id": "t1",
+            "reason": "operator cleared a stranded begin",
+            "force": true,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(payload["cleared"], json!(["t1"]));
+
+    // The replay is tombstoned and the audit row carries every operator field.
+    let (status, payload) = admin_post(&app, "/admin/invalidate", Some("secret"), begin).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["applied"], false);
+    assert_eq!(payload["reason"], "tombstoned");
+
+    let audit_text = std::fs::read_to_string(audit.path().expect("audit path")).expect("audit log");
+    let recovery = audit_text
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|row| row["action"] == "recover" && row["outcome"] == "ok")
+        .expect("recovery audit row");
+    assert_eq!(recovery["workspace"], alpha.to_string_lossy().as_ref());
+    assert_eq!(recovery["cleared_transactions"], json!(["t1"]));
+    assert_eq!(recovery["force"], true);
+    assert_eq!(recovery["reason"], "operator cleared a stranded begin");
+
+    // Authentication and authorization are enforced before recovery.
+    let (status, _) = admin_post(
+        &app,
+        "/admin/recover",
+        None,
+        json!({"workspace": alpha.to_string_lossy(), "reason": "operator"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let outside = alpha.parent().unwrap().join("outside-admin-recover");
+    let (status, _) = admin_post(
+        &app,
+        "/admin/recover",
+        Some("secret"),
+        json!({"workspace": outside.to_string_lossy(), "reason": "operator"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let audit_text = std::fs::read_to_string(audit.path().expect("audit path")).expect("audit log");
+    let rows: Vec<Value> = audit_text
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect();
+    assert!(
+        rows.iter()
+            .any(|row| row["action"] == "recover" && row["outcome"] == "denied"),
+        "denied recovery must still be audited"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row["action"] == "recover" && row["outcome"] == "timeout"),
+        "a held-lock refusal is a retryable timeout, not an error/denial"
+    );
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn an_empty_admin_token_leaves_the_control_routes_unmounted() {
+    let app = router_with_admin(
+        [Project::new("family")],
+        SessionPolicy::Optional,
+        OriginPolicy::default(),
+        AdminConfig {
+            token: Some(String::new()),
+            audit: None,
+        },
+    );
+    let (status, _) = admin_post(
+        &app,
+        "/admin/recover",
+        Some(""),
+        json!({"workspace": "/x", "reason": "operator"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn admin_recovery_without_freshness_is_rejected_and_audited() {
+    let alpha = temp_dir("admin-no-freshness");
+    let spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let supervisor = Arc::new(
+        SerenaSupervisor::new(
+            &spec,
+            launcher,
+            Arc::new(McpInitializeProbe::new()),
+            Arc::new(SystemClock),
+        )
+        .unwrap(),
+    );
+    let adapter: Arc<dyn engram_mcp::BackendAdapter> = Arc::new(
+        SerenaWorkspaceAdapter::with_supervisor(&spec, Arc::clone(&supervisor), 5.0).unwrap(),
+    );
+    let audit_dir = plain_temp_dir("admin-no-freshness-audit");
+    let audit = Arc::new(AuditLog::new(audit_dir.join("audit.jsonl")));
+    let app = router_with_admin(
+        [Project::with_backends(
+            "family",
+            vec![("serena".into(), adapter)],
+        )],
+        SessionPolicy::Optional,
+        OriginPolicy::default(),
+        AdminConfig {
+            token: Some("secret".into()),
+            audit: Some(Arc::clone(&audit)),
+        },
+    );
+    let (status, _) = admin_post(
+        &app,
+        "/admin/recover",
+        Some("secret"),
+        json!({"workspace": alpha.to_string_lossy(), "reason": "operator"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let text = std::fs::read_to_string(audit.path().expect("audit path")).expect("audit");
+    let row: Value = serde_json::from_str(text.lines().next().expect("audit row")).unwrap();
+    assert_eq!(row["action"], "recover");
+    assert_eq!(row["outcome"], "error");
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn admin_recovery_rejects_a_workspace_shared_by_two_projects() {
+    let alpha = temp_dir("admin-ambiguous");
+    let spec = admin_freshness_spec(&alpha, next_test_port());
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let first = Arc::new(
+        SerenaSupervisor::new(
+            &spec,
+            launcher.clone(),
+            Arc::new(McpInitializeProbe::new()),
+            Arc::new(SystemClock),
+        )
+        .unwrap(),
+    );
+    let second = Arc::new(
+        SerenaSupervisor::new(
+            &spec,
+            launcher,
+            Arc::new(McpInitializeProbe::new()),
+            Arc::new(SystemClock),
+        )
+        .unwrap(),
+    );
+    let first_adapter: Arc<dyn engram_mcp::BackendAdapter> =
+        Arc::new(SerenaWorkspaceAdapter::with_supervisor(&spec, Arc::clone(&first), 5.0).unwrap());
+    let second_adapter: Arc<dyn engram_mcp::BackendAdapter> =
+        Arc::new(SerenaWorkspaceAdapter::with_supervisor(&spec, Arc::clone(&second), 5.0).unwrap());
+    let app = router_with_admin(
+        [
+            Project::with_backends("family-a", vec![("serena".into(), first_adapter)]),
+            Project::with_backends("family-b", vec![("serena".into(), second_adapter)]),
+        ],
+        SessionPolicy::Optional,
+        OriginPolicy::default(),
+        AdminConfig {
+            token: Some("secret".into()),
+            audit: None,
+        },
+    );
+    let (status, payload) = admin_post(
+        &app,
+        "/admin/recover",
+        Some("secret"),
+        json!({"workspace": alpha.to_string_lossy(), "reason": "operator"}),
+    )
+    .await;
+    // The token is accepted, so this is ambiguity, not an auth failure.
+    assert_eq!(status, StatusCode::CONFLICT, "{payload}");
+    first.stop().await;
+    second.stop().await;
+}
+
+#[tokio::test]
+async fn shared_supervisor_projects_do_not_report_false_admin_ambiguity() {
+    let alpha = temp_dir("admin-shared");
+    let spec = admin_freshness_spec(&alpha, next_test_port());
+    let project_spec = ProjectSpec {
+        backends: vec![(
+            "serena".into(),
+            BackendSpec {
+                kind: BackendKind::Http,
+                url: None,
+                headers: BTreeMap::new(),
+                timeout_seconds: 5.0,
+                workspace_routing: true,
+                allow_insecure_http: false,
+                scope_tags: Vec::new(),
+                allow_unscoped: false,
+                mental_model_ids: Vec::new(),
+                command: None,
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                shared_key: None,
+                supervisor: Some(spec),
+            },
+        )],
+    };
+    let mut cache = AdapterCache::default();
+    let first = build_project_adapters_with_cache("family-a", &project_spec, &mut cache).unwrap();
+    let second = build_project_adapters_with_cache("family-b", &project_spec, &mut cache).unwrap();
+    let app = router_with_admin(
+        [
+            Project::with_backends("family-a", first),
+            Project::with_backends("family-b", second),
+        ],
+        SessionPolicy::Optional,
+        OriginPolicy::default(),
+        AdminConfig {
+            token: Some("secret".into()),
+            audit: None,
+        },
+    );
+    let (status, payload) = admin_post(
+        &app,
+        "/admin/recover",
+        Some("secret"),
+        json!({"workspace": alpha.to_string_lossy(), "reason": "operator"}),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "shared supervisor routes must resolve to one admin target: {payload}"
+    );
+}
+
+#[tokio::test]
+async fn call_metrics_attribute_workspace_upstream_generation_and_outcome() {
+    let alpha = temp_dir("metrics-attribution");
+    let spec = specification(std::slice::from_ref(&alpha), next_test_port());
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let supervisor = Arc::new(
+        SerenaSupervisor::new(
+            &spec,
+            launcher,
+            Arc::new(McpInitializeProbe::new()),
+            Arc::new(SystemClock),
+        )
+        .unwrap(),
+    );
+    let adapter: Arc<dyn engram_mcp::BackendAdapter> = Arc::new(
+        SerenaWorkspaceAdapter::with_supervisor(&spec, Arc::clone(&supervisor), 5.0).unwrap(),
+    );
+    let metrics_dir = plain_temp_dir("metrics-attribution-log");
+    let metrics = Arc::new(MetricsLog::new(metrics_dir.join("gateway-calls.jsonl")));
+    let project = Project::with_backends("family", vec![("serena".into(), adapter)])
+        .with_metrics(metrics.clone());
+    project.prewarm().await;
+    let app = router([project]);
+    let session = initialize(&app, "family", &alpha).await;
+    let (status, _, payload) = call_tool(
+        &app,
+        "family",
+        &session,
+        Some(&alpha),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+
+    let text = std::fs::read_to_string(metrics.path()).expect("metrics log");
+    let row: Value = serde_json::from_str(text.lines().next().expect("metric row")).unwrap();
+    assert_eq!(row["project"], "family");
+    assert_eq!(row["backend"], "serena");
+    assert_eq!(row["tool"], "find_symbol");
+    assert_eq!(row["workspace"], alpha.to_string_lossy().as_ref());
+    assert!(row["upstream_generation"].is_u64(), "{row}");
+    assert!(row["latency_ms"].is_u64(), "{row}");
+    assert_eq!(row["outcome"], "ok");
+    supervisor.stop().await;
+}
+
+#[tokio::test]
+async fn shutdown_reaps_every_child_and_releases_its_port() {
+    let alpha = temp_dir("shutdown-alpha");
+    let beta = temp_dir("shutdown-beta");
+    let spec = specification(&[alpha.clone(), beta.clone()], next_test_port());
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let supervisor = Arc::new(
+        SerenaSupervisor::new(
+            &spec,
+            launcher,
+            Arc::new(McpInitializeProbe::new()),
+            Arc::new(SystemClock),
+        )
+        .unwrap(),
+    );
+    let adapter: Arc<dyn engram_mcp::BackendAdapter> = Arc::new(
+        SerenaWorkspaceAdapter::with_supervisor(&spec, Arc::clone(&supervisor), 5.0).unwrap(),
+    );
+    let project = Project::with_backends("family", vec![("serena".into(), adapter)]);
+    project.prewarm().await;
+    assert_eq!(supervisor.process_count().await, 2);
+    let endpoint = supervisor
+        .endpoint(alpha.to_str().unwrap())
+        .await
+        .expect("alpha endpoint");
+    let port = endpoint.port().unwrap();
+
+    project.shutdown().await;
+    assert_eq!(supervisor.process_count().await, 0);
+    assert!(supervisor.endpoint(alpha.to_str().unwrap()).await.is_none());
+    let mut released = false;
+    for _ in 0..100 {
+        if port_is_bindable_with_reuse(port) {
+            released = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(released, "shutdown must release port {port}");
+    // Shutdown is idempotent.
+    project.shutdown().await;
 }

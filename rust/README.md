@@ -70,6 +70,23 @@ Implemented:
   ports from `port_base`, enforces `idle_ttl_s`/`max_processes` (LRU), and
   reaps whole process groups on eviction/stop. The existing `url` relay to the
   Python multiplex remains as the rollback path.
+- Rust freshness barrier and typed invalidation errors (#287):
+  `serena_freshness.rs` adds the per-workspace FIFO admission gate, bounded
+  worktree probe (resolved HEAD, index/HEAD/ref locks), epoch + runtime
+  generation CAS, a shared `flock` write barrier shared with the invalidation
+  git hooks, post-call settle (`workspace_flushing` for reads,
+  `outcome_unknown` for writes), durable spool-event drain with tombstones and
+  dedup, and startup reconciliation. Optional config keys under
+  `[instances.*.backends.serena]`: `invalidation_spool_dir`, `barrier_dir`
+  (defaults to `<spool>/.barrier`), `settle_s`, `activation_deadline_s`,
+  `queue_timeout_s`, `barrier_timeout_s`, `readiness_timeout_s`,
+  `readiness_symbol`, and `readiness_file`. Freshness admission/probing is enabled only when
+  `invalidation_spool_dir` is configured (matching the Python multiplex), and
+  enabling it requires `readiness_symbol` or `readiness_file`; startup fails
+  closed otherwise. `activation_deadline_s` is floored to
+  `ready_timeout_s + TERMINATE_GRACE (5 s) + settle_s + 5 s` so a cold spawn
+  and the configured settle delay fit inside the activation budget. A planned supervisor recycle maps to a
+  runtime-generation bump so a lost upstream is never served as ready.
 - Typed `-32002` envelopes: upstream `workspace_unbound` (409) and
   `workspace_flushing` (503 + `Retry-After`) are relayed unchanged;
   `outcome_unknown` (409, non-retryable) is gateway-owned for
@@ -89,9 +106,10 @@ Deliberately not implemented in this slice:
 - Serena-specific `search_for_pattern` overflow normalization beyond the zvec
   alias: raw Serena pattern search is forwarded unchanged, while the public
   `search_for_pattern` alias keeps `max_answer_chars` truncation.
-- Freshness epoch/barrier and typed invalidation errors for writes (#287), and
-  liveness recovery/spool drain/metrics parity (#288). #286 ships the
-  supervisor, authorization, session binding, activation, and read retries.
+- Freshness epoch/barrier and typed invalidation errors for writes are
+  implemented in #287. Liveness recovery, operator recovery/admin endpoints,
+  and metrics parity (#288) remain. #286 ships the supervisor, authorization,
+  session binding, activation, and read retries.
 - SCIP reads (#212), edit/diagnostics (#213), ingestion (#214), language
   adapters (#215).
 - Any change to the Python gateway. `src/engram/pipeline/engram_gateway.py`

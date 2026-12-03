@@ -1191,3 +1191,437 @@ class TestBuildApp:
             "upstream-1",
             "upstream-2",
         ]
+
+
+def test_pinned_workspace_endpoints_do_not_activate_the_shared_upstream(
+    serena_multiplex, tmp_path, monkeypatch
+):
+    """A per-workspace supervisor/endpoint is already pinned (#289 CI finding).
+
+    The legacy shared-daemon activation path must not run for a per-workspace
+    topology: there may be no shared daemon, and activation on the default
+    upstream turns every scoped read into a 503.
+    """
+    import httpx
+    from starlette.testclient import TestClient
+
+    calls = []
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    pinned_url = "http://pinned-workspace/mcp"
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def request(self, method, url, content=None, headers=None):
+            calls.append((method, url, content, dict(headers or {})))
+            if len(calls) == 1:
+                return httpx.Response(
+                    200,
+                    headers={
+                        "mcp-session-id": "upstream-1",
+                        "content-type": "application/json",
+                    },
+                    content=b'{"jsonrpc":"2.0","id":1,"result":{}}',
+                )
+            if method == "POST" and b"notifications/initialized" in (content or b""):
+                return httpx.Response(202, content=b"")
+            if method == "POST" and b"initial_instructions" in (content or b""):
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "application/json"},
+                    content=b'{"jsonrpc":"2.0","id":2,"result":{"content":[]}}',
+                )
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                content=b'{"jsonrpc":"2.0","id":3,"result":{"content":[]}}',
+            )
+
+        async def post(self, url, **kwargs):
+            import json as _json
+
+            response = await self.request(
+                "POST",
+                url,
+                content=_json.dumps(kwargs.get("json", {})).encode(),
+                headers=kwargs.get("headers"),
+            )
+            response.request = httpx.Request("POST", url)
+            return response
+
+        async def delete(self, url, **kwargs):
+            response = httpx.Response(200, content=b"")
+            response.request = httpx.Request("DELETE", url)
+            return response
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: FakeClient())
+    app = serena_multiplex.build_app(
+        ["kubernaut"],
+        "http://default-upstream/mcp",
+        allowed_roots=[workspace],
+        workspace_upstreams={str(workspace.resolve()): pinned_url},
+    )
+    client = TestClient(app)
+    initialized = client.post(
+        f"/mcp/kubernaut?workspace={urllib.parse.quote(str(workspace))}",
+        json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+    )
+    session = initialized.headers["mcp-session-id"]
+    response = client.post(
+        f"/mcp/kubernaut?workspace={urllib.parse.quote(str(workspace))}",
+        headers={"mcp-session-id": session},
+        json={
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "find_symbol", "arguments": {"name_path_pattern": "X"}},
+        },
+    )
+
+    assert response.status_code == 200
+    assert calls
+    assert {url for _method, url, _content, _headers in calls} == {pinned_url}
+    assert any(
+        b"activate_project" in (content or b"")
+        for _method, _url, content, _headers in calls
+    )
+
+
+def test_unmapped_workspace_still_activates_the_shared_upstream(
+    serena_multiplex, tmp_path, monkeypatch
+):
+    import httpx
+    from starlette.testclient import TestClient
+
+    mapped = tmp_path / "mapped"
+    unmapped = tmp_path / "unmapped"
+    mapped.mkdir()
+    unmapped.mkdir()
+    calls = []
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def request(self, method, url, content=None, headers=None):
+            calls.append((method, url, content, dict(headers or {})))
+            if len(calls) == 1:
+                return httpx.Response(
+                    200,
+                    headers={
+                        "mcp-session-id": "upstream-1",
+                        "content-type": "application/json",
+                    },
+                    content=b'{"jsonrpc":"2.0","id":1,"result":{}}',
+                )
+            if method == "POST" and b"notifications/initialized" in (content or b""):
+                return httpx.Response(202, content=b"")
+            if method == "POST" and b"initial_instructions" in (content or b""):
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "application/json"},
+                    content=b'{"jsonrpc":"2.0","id":2,"result":{"content":[]}}',
+                )
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                content=b'{"jsonrpc":"2.0","id":3,"result":{"content":[]}}',
+            )
+
+        async def post(self, url, **kwargs):
+            import json as _json
+
+            response = await self.request(
+                "POST",
+                url,
+                content=_json.dumps(kwargs.get("json", {})).encode(),
+                headers=kwargs.get("headers"),
+            )
+            response.request = httpx.Request("POST", url)
+            return response
+
+        async def delete(self, url, **kwargs):
+            response = httpx.Response(200, content=b"")
+            response.request = httpx.Request("DELETE", url)
+            return response
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: FakeClient())
+    app = serena_multiplex.build_app(
+        ["kubernaut"],
+        "http://default-upstream/mcp",
+        allowed_roots=[mapped, unmapped],
+        workspace_upstreams={str(mapped.resolve()): "http://pinned/mcp"},
+    )
+    client = TestClient(app)
+    initialized = client.post(
+        f"/mcp/kubernaut?workspace={urllib.parse.quote(str(unmapped))}",
+        json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+    )
+    session = initialized.headers["mcp-session-id"]
+    response = client.post(
+        f"/mcp/kubernaut?workspace={urllib.parse.quote(str(unmapped))}",
+        headers={"mcp-session-id": session},
+        json={
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "find_symbol", "arguments": {"name_path_pattern": "X"}},
+        },
+    )
+
+    assert response.status_code == 200
+    assert any(
+        url == "http://default-upstream/mcp" and b"activate_project" in (content or b"")
+        for _method, url, content, _headers in calls
+    )
+
+
+def test_supervisor_command_must_pin_the_workspace(serena_multiplex, monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        serena_multiplex.sys,
+        "argv",
+        [
+            "engram-serena-multiplex",
+            "--allowed-root",
+            str(tmp_path),
+            "--workspace-serena-command",
+            "serena start-mcp-server --port {port}",
+        ],
+    )
+
+    with pytest.raises(SystemExit):
+        serena_multiplex.main()
+
+
+def test_late_bound_workspace_rebinds_to_its_mapped_endpoint(
+    serena_multiplex, tmp_path, monkeypatch
+):
+    import json as _json
+
+    import httpx
+    from starlette.testclient import TestClient
+
+    mapped = tmp_path / "mapped"
+    mapped.mkdir()
+    calls = []
+    pinned = "http://pinned/mcp"
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def request(self, method, url, content=None, headers=None):
+            calls.append((method, url, content or b"", dict(headers or {})))
+            if b'"method": "initialize"' in (content or b"") or b'"method":"initialize"' in (content or b""):
+                return httpx.Response(
+                    200,
+                    headers={
+                        "mcp-session-id": "upstream-1",
+                        "content-type": "application/json",
+                    },
+                    content=b'{"jsonrpc":"2.0","id":1,"result":{}}',
+                )
+            if method == "POST" and b"notifications/initialized" in (content or b""):
+                return httpx.Response(202, content=b"")
+            if method == "POST" and b"initial_instructions" in (content or b""):
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "application/json"},
+                    content=b'{"jsonrpc":"2.0","id":2,"result":{"content":[]}}',
+                )
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                content=b'{"jsonrpc":"2.0","id":3,"result":{"content":[]}}',
+            )
+
+        async def post(self, url, **kwargs):
+            response = await self.request(
+                "POST",
+                url,
+                content=_json.dumps(kwargs.get("json", {})).encode(),
+                headers=kwargs.get("headers"),
+            )
+            response.request = httpx.Request("POST", url)
+            return response
+
+        async def delete(self, url, **kwargs):
+            response = httpx.Response(200, content=b"")
+            response.request = httpx.Request("DELETE", url)
+            return response
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: FakeClient())
+    app = serena_multiplex.build_app(
+        ["kubernaut"],
+        "http://default-upstream/mcp",
+        allowed_roots=[mapped],
+        workspace_upstreams={str(mapped.resolve()): pinned},
+    )
+    client = TestClient(app)
+    initialized = client.post(
+        "/mcp/kubernaut",
+        json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+    )
+    session = initialized.headers["mcp-session-id"]
+    response = client.post(
+        f"/mcp/kubernaut?workspace={urllib.parse.quote(str(mapped))}",
+        headers={"mcp-session-id": session},
+        json={
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "find_symbol", "arguments": {"name_path_pattern": "X"}},
+        },
+    )
+
+    assert response.status_code == 200
+    tool_urls = [url for _method, url, content, _headers in calls if b"find_symbol" in content]
+    assert tool_urls == [pinned]
+    assert any(
+        method == "DELETE" and url == "http://default-upstream/mcp"
+        for method, url, _content, _headers in calls
+    )
+
+
+
+def test_workspace_upstreams_reject_the_shared_fallback(serena_multiplex, tmp_path):
+    with pytest.raises(ValueError, match="must not reuse the shared upstream"):
+        serena_multiplex.build_app(
+            ["kubernaut"],
+            "http://shared/mcp",
+            allowed_roots=[tmp_path],
+            workspace_upstreams={str(tmp_path): "http://shared/mcp"},
+        )
+
+
+def test_replace_upstream_reports_a_deleted_downstream_session(serena_multiplex):
+    registry = serena_multiplex.DownstreamSessionRegistry()
+
+    async def run():
+        session_id, entry = await registry.create("proj", "upstream-1")
+        assert await registry.remove(session_id, "proj") is entry
+        assert (
+            await registry.replace_upstream(session_id, entry, "upstream-2")
+            is False
+        )
+
+    asyncio.run(run())
+
+
+def test_refresh_session_serializes_with_workspace_migration(
+    serena_multiplex, tmp_path, monkeypatch
+):
+    import json as _json
+
+    import httpx
+    from starlette.testclient import TestClient
+
+    mapped = tmp_path / "mapped"
+    mapped.mkdir()
+    pinned = "http://pinned/mcp"
+    lock_calls = []
+    tool_calls = []
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def request(self, method, url, content=None, headers=None):
+            body = content or b""
+            if b'"method": "initialize"' in body or b'"method":"initialize"' in body:
+                return httpx.Response(
+                    200,
+                    headers={
+                        "mcp-session-id": "upstream-1",
+                        "content-type": "application/json",
+                    },
+                    content=b'{"jsonrpc":"2.0","id":1,"result":{}}',
+                )
+            if b"notifications/initialized" in body:
+                return httpx.Response(202, content=b"")
+            if b"initial_instructions" in body:
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "application/json"},
+                    content=b'{"jsonrpc":"2.0","id":2,"result":{"content":[]}}',
+                )
+            if b"activate_project" in body:
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "application/json"},
+                    content=b'{"jsonrpc":"2.0","id":2,"result":{"content":[],"isError":false}}',
+                )
+            tool_calls.append(url)
+            if len(tool_calls) == 1:
+                return httpx.Response(404, content=b'{"error":"session not found"}')
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                content=b'{"jsonrpc":"2.0","id":3,"result":{"content":[]}}',
+            )
+
+        async def post(self, url, **kwargs):
+            response = await self.request(
+                "POST",
+                url,
+                content=_json.dumps(kwargs.get("json", {})).encode(),
+                headers=kwargs.get("headers"),
+            )
+            response.request = httpx.Request("POST", url)
+            return response
+
+        async def delete(self, url, **kwargs):
+            response = httpx.Response(200, content=b"")
+            response.request = httpx.Request("DELETE", url)
+            return response
+
+    original_lock = serena_multiplex.DownstreamSession.lock_for_migration
+
+    def counted_lock(entry):
+        lock_calls.append(entry.workspace)
+        return original_lock(entry)
+
+    monkeypatch.setattr(
+        serena_multiplex.DownstreamSession, "lock_for_migration", counted_lock
+    )
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: FakeClient())
+    app = serena_multiplex.build_app(
+        ["kubernaut"],
+        "http://default-upstream/mcp",
+        allowed_roots=[mapped],
+        workspace_upstreams={str(mapped.resolve()): pinned},
+    )
+    client = TestClient(app)
+    initialized = client.post(
+        f"/mcp/kubernaut?workspace={urllib.parse.quote(str(mapped))}",
+        json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+    )
+    session = initialized.headers["mcp-session-id"]
+    response = client.post(
+        f"/mcp/kubernaut?workspace={urllib.parse.quote(str(mapped))}",
+        headers={"mcp-session-id": session},
+        json={
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "find_symbol", "arguments": {"name_path_pattern": "X"}},
+        },
+    )
+
+    assert response.status_code == 200
+    assert tool_calls == [pinned, pinned]
+    assert len(lock_calls) >= 2

@@ -599,120 +599,62 @@ clients that bypass the gateway retain zvec-grep's eventual mode.
 > whichever repo isn't currently active" is acceptable, stop here. If you
 > want every repo to get full read+write all the time, do step 8a too.
 
-### 8a. (Optional, Native Repo Families Only) Give Every Family Repo Full Read+Write via `engram-serena-multiplex`
+### 8a. (Optional, Native Repo Families Only) Give Every Family Repo Full Read+Write via the Rust Serena Supervisor
 
 If you're setting up a **family of repos under one org that should share one
-Serena instance** (the exact scenario this section exists for), you will hit
-the gap described above as soon as more than one repo is actively being
-worked on. `engram-serena-multiplex` (`src/engram/pipeline/serena_multiplex.py`)
-is the fix: a small daemon that sits in front of the shared `serena` daemon
-from step 8 and gives every family repo its own fixed HTTP mount
-(`http://127.0.0.1:<multiplex-port>/mcp/<project-name>`). Every tool call
-arriving on a mount is preceded — transparently, serialized behind one lock —
-by an `activate_project(<that mount's own project>)` call against the shared
-upstream, so every repo gets full read+write and concurrent calls from
-different repos' windows are safely serialized instead of racing. See
-`docs/findings/2026-08.md`'s 2026-08-13 (same day, ninth follow-up) entry for
-the full design rationale, including a real bug hit and fixed along the way
-(an earlier version built on `fastmcp`'s `Client`/`create_proxy` crashed the
-shared upstream daemon — a known open bug class in the `mcp`/`fastmcp`
-SDKs' SSE-reconnect handling; the shipped version is a minimal one-shot
-`httpx` POST relay that avoids it entirely).
+code-intelligence backend**, the Rust `engram-mcp` gateway owns one Serena
+process per authorized workspace after #289. There is no Python multiplex
+daemon to install: the gateway reads `[instances.*.backends.serena]` from
+`~/.engram/runtime/native-instances.toml` and spawns Serena from the configured
+command template.
 
-**When to use this**: you already did step 8's shared-daemon setup, your
- family has 2+ repos that get worked on concurrently (even just "you, in two
- OpenCode sessions"), and read-only access to whichever repo *isn't* currently
-active is not acceptable. **When to skip it**: a single-repo project (there's
-nothing to multiplex), or a family where only one repo is ever actively
-edited at a time (step 8's plain shared daemon is simpler and sufficient).
+Each family route runs its own supervisor and reserves ports independently, so
+route ranges must not overlap. With `port_base = P` and `port_span = S`, a
+route owns `P .. P + S - 1`; give every route a disjoint range (for example
+19000/200, 19200/200, 19400/200) and keep `P + S - 1 <= 65535`.
 
-1. **Prerequisite**: step 8's shared `serena` daemon must already be running
-   with no fixed `--project` and `--add-mode query-projects` (as documented
-   above) — the multiplex calls `activate_project` against that same daemon,
-   so it needs `activate_project` to actually be available.
+Add the supervisor block to each family route:
 
-2. **Add a launchd daemon** for the multiplex itself, one per family (not
-   per repo) — see `launchd/io.vectorize.serena-multiplex.<family>.plist`
-   for the template. Pick a fixed port distinct from the shared `serena`
-   daemon's port (e.g. `serena` on 8892, multiplex on 8893):
+```toml
+[instances."my-repo-a".backends.serena]
+kind = "http"
+workspace_routing = true
+command = "/path/to/serena"
+args = [
+    "start-mcp-server",
+    "--transport", "streamable-http",
+    "--port", "{port}",
+    "--project", "{workspace}",
+]
+allowed_roots = ["/absolute/path/to/my-repo-a", "/absolute/path/to/my-repo-b"]
+port_base = 19000
+idle_ttl_s = 1800
+max_processes = 3
+```
 
-   ```xml
-   <key>ProgramArguments</key>
-   <array>
-       <string>__HOME__/.engram/venv/bin/engram-serena-multiplex</string>
-       <string>--host</string><string>127.0.0.1</string>
-       <string>--port</string><string>8893</string>
-       <string>--upstream-url</string><string>http://127.0.0.1:8892/mcp</string>
-       <!-- one --project <name> per family repo, matching the names
-            registered in ~/.serena/serena_config.yml, not repo paths -->
-       <string>--project</string><string>my-repo-a</string>
-       <string>--project</string><string>my-repo-b</string>
-       <!-- one --allowed-root <absolute canonical checkout> per root;
-            registered linked worktrees are accepted automatically -->
-       <string>--allowed-root</string><string>~/src/my-repo-a</string>
-       <string>--allowed-root</string><string>~/src/my-repo-b</string>
-   </array>
-   ```
+`{workspace}` is substituted with the canonical checkout path and `{port}` is
+allocated from `port_base`. A fixed `--project /path` value is rejected; use
+`--project {workspace}` or omit `--project` and let the gateway activate the
+workspace. `allowed_roots` must list every root the route serves; registered
+linked Git worktrees are accepted automatically and unrelated paths fail
+closed.
 
-    `workspace` is added to the Engram MCP URL by the OpenCode plugin. The
-    multiplex binds it to the MCP session and activates the authorized absolute
-    checkout under its existing serialization lock. Keep the `--allowed-root`
-    values aligned with the paths visible to the OpenCode server; arbitrary
-    descendants and unrelated repositories are rejected.
+The OpenCode plugin sends the active checkout as the URL's encoded `workspace`
+context. Keep client routing in the shared OpenCode configuration as described
+in [OpenCode Integration](OPENCODE.md); do not create per-repo Cursor MCP
+configuration files.
 
-    On macOS, render and fully reload the LaunchAgent after changing these
-    arguments. `launchctl kickstart -k` restarts the old job definition; it does
-    not reread `ProgramArguments`.
+The canonical example is
+[`docs/native-instances.toml.example`](native-instances.toml.example). The
+`url` relay to a Python multiplex stays documented only as the rollback path
+in [`docs/native-instances.python-rollback.toml.example`](native-instances.python-rollback.toml.example)
+and [`docs/SERENA_MULTIPLEX_CUTOVER.md`](SERENA_MULTIPLEX_CUTOVER.md). Do not
+install `launchd/io.vectorize.serena-multiplex.*`,
+`launchd/io.vectorize.serena-liveness.*`, or
+`systemd/engram-serena-multiplex-kubernaut-family.service` on a fresh install.
 
-     ```bash
-     set -eu
-     engram_checkout="/absolute/path/to/engram"
-     plist="$HOME/Library/LaunchAgents/io.vectorize.serena-multiplex.<family>.plist"
-     rendered="$(mktemp "$HOME/Library/LaunchAgents/.serena-multiplex.<family>.XXXXXX")"
-     trap 'rm -f "$rendered"' EXIT
-     sed "s|__HOME__|$HOME|g" \
-       "$engram_checkout/launchd/io.vectorize.serena-multiplex.<family>.plist" \
-       > "$rendered"
-     plutil -lint "$rendered" >/dev/null
-     chmod 0644 "$rendered"
-     mv "$rendered" "$plist"
-     launchctl bootout "gui/$(id -u)/io.vectorize.serena-multiplex.<family>" 2>/dev/null || true
-     launchctl bootstrap "gui/$(id -u)" "$plist"
-     launchctl print "gui/$(id -u)/io.vectorize.serena-multiplex.<family>" \
-       | sed -n '/arguments = {/,/}/p'
-     ```
-
-    A missing `--allowed-root` is a startup error for the workspace-aware
-    multiplex; this prevents a stale service definition from serving a
-    canonical checkout as if it were the active worktree.
-
-    3. **Register each family mount through the OpenCode plugin**, using the
-      project route and optional `branchRoutes` described in
-      [OpenCode Integration](OPENCODE.md). Do not create per-repo Cursor MCP
-      configuration files. `cocoindex-code`/`hindsight-docs`/
-      `hindsight-issues` remain owned by the unified gateway.
-
-4. **Update your family's git-hook restart script** (step 14) to also
-   `launchctl kickstart -k` the multiplex daemon's label alongside `serena`
-   and `cocoindex-code` — otherwise a `git checkout`/`pull` that changes
-   files on disk won't refresh the multiplex's view of anything it caches
-   (currently nothing beyond the active-project pointer, but keep it
-   symmetric with the other two daemons for when that changes).
-
-  5. **Verify**: open two repos' mounts as two independent OpenCode MCP sessions
-     and confirm each keeps reporting its own project
-   via `get_current_config` even after the other activates a different one
-   in between — that's the actual guarantee this buys you, not just "it
-   responds to requests."
-
-> **On Linux**: `systemd/engram-serena-multiplex-kubernaut-family.service`
-> is the direct analog of this step's launchd plist — same
-> `engram-serena-multiplex` console script, same `--project`/
-> `--upstream-url` flags, just `systemctl --user enable --now
-> <unit>.service` instead of `launchctl bootstrap`. See
-> `docs/INSTALL-linux.md` step 9 for the full command sequence (bundled
-> together with steps 2 and 3's plain shared-daemon units, since on Linux
-> there's no reason to install one without the other).
+Verify with two worktrees: query symbols in B while committing in A. A commit
+in A must not restart or interrupt B's Serena process.
 
 ### 9. Client Configuration
 
@@ -1001,9 +943,10 @@ self-healing to fire first. Use the **family** variant instead of generic
 | `Dockerfile.engram` | Optional stateless, project-agnostic MCP gateway image |
 | Local `instances.toml` | Mounted runtime registry of project backends (step 8) |
 | `docs/runtime-kubernaut.toml.example` | Kubernaut-only example, including the optional RCA backend; do not use as the generic template |
-| `src/engram/pipeline/serena_multiplex.py` / `engram-serena-multiplex` | (Optional, step 8a) Gives every repo in a shared-Serena family full read+write instead of just whichever is "active" |
-| `launchd/io.vectorize.serena-multiplex.<family>.plist` | (Optional, step 8a) macOS service for the multiplex daemon, one per family |
-| `systemd/engram-{cocoindex-code,serena,serena-project-server,serena-multiplex}-kubernaut-family.service` | (Optional, steps 8/8a) Linux (`systemd --user`) analogs of the 4 shared-daemon launchd plists above — see `docs/INSTALL-linux.md` step 9 |
+| `[instances.*.backends.serena]` supervisor block (step 8a) | Rust gateway spawns one Serena per workspace; no Python multiplex service is installed |
+| `docs/native-instances.toml.example` | Canonical native registry template with the Serena supervisor block |
+| `docs/native-instances.python-rollback.toml.example` | Rollback-only URL relay for the documented soak window |
+| `systemd/engram-serena-kubernaut-family.service` and `systemd/engram-serena-project-server.service` | (Optional, steps 8) Linux (`systemd --user`) analogs of the shared-daemon launchd plists above — see `docs/INSTALL-linux.md` step 9 |
 | `hooks/install.sh` | Installs the Deterministic Correction Enforcement hook family (optional, step 13) |
 | Each opted-in repo's `.cursor/hooks.json` | Harness-enforced plan-kickoff detector + contradiction-check enforcer (+ checklist reminder for non-kubernaut repos) |
 | `hooks/review-checklists/<repo>.md` | Per-repo PR review checklist content, injected by the checklist-reminder hook when present |

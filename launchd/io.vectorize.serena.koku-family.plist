@@ -15,12 +15,11 @@
          process instead of spawning its own, most likely due to Cursor's
          stdio MCP client pooling/reusing processes keyed on the
          *unsubstituted* server config rather than the per-window resolved
-         `${workspaceFolder}` value. A shared HTTP daemon with explicit
-         per-project mount URLs (via engram-serena-multiplex, see
-         io.vectorize.serena-multiplex.koku-family.plist) sidesteps that
-         entirely -- there's no ambiguous shared server name for Cursor to
-         conflate across windows. See docs/findings/2026-08.md, 2026-08-17
-         entry, for the full incident.
+         `${workspaceFolder}` value. A per-workspace supervisor route through
+         the Rust Engram gateway now gives each repo its own Serena process;
+         the Python multiplex is rollback-only after #289. See
+         docs/SERENA_MULTIPLEX_CUTOVER.md and docs/findings/2026-08.md,
+         2026-08-17 entry, for the incident history.
 
          A single serena process serving both a Python project (koku) and a
          Go project (koku-service-operator) is fine: language servers are

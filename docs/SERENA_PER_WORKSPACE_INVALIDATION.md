@@ -1,11 +1,13 @@
 # Serena per-workspace invalidation (issue #204)
 
-**Status:** Design approved; Phase 1 mechanism implemented, topology/barrier follow-ups pending
-**Date:** 2026-11-20
+**Status:** Design approved; Rust supervisor/freshness/liveness slices (#286–#288)
+implemented; cutover prepared in #289, live cutover and soak pending
+**Date:** 2026-11-20 (updated 2026-12-02)
 **Issue:** [jordigilh/engram#204](https://github.com/jordigilh/engram/issues/204)
 **Related:** `docs/NATIVE_ENGRAM_DESIGN.md` (Stage 2),
-`src/engram/pipeline/serena_multiplex.py`, `git-hooks/family/`,
-zvec-grep `crates/zg-daemon/src/workspace_runtime.rs`
+`rust/crates/engram-mcp/src/serena.rs`, `git-hooks/family/`,
+zvec-grep `crates/zg-daemon/src/workspace_runtime.rs`,
+`docs/SERENA_MULTIPLEX_CUTOVER.md` (#289)
 
 ## 1. Problem
 
@@ -64,7 +66,7 @@ before serving. A separate transport session inside one shared process is not
 enough: Serena's `active_project` is process-global. Startup rejects two
 workspaces mapped to the same endpoint.
 
-The transitional `--upstream-mode=shared` fallback keeps one process and offers
+The transitional `--allow-shared-invalidation` fallback keeps one shared upstream and offers
 typed retries only; it is **migration-only**, does not claim acceptance
 criterion 1, and is removed once `enforce` has been stable for one release.
 Phase 2 (Stage 2 native runtime) preserves the same per-workspace contract.
@@ -183,7 +185,8 @@ rejection and freshness fencing of unbound calls are deferred.** Relinking
 therefore never removes the fence from bound calls. Require the shadow window
 to cover a representative usage period, not just any single call.
 
-Rollback also has a multiplex-side lever: `--upstream-mode=shared` plus relinking
+Rollback also has a multiplex-side lever: `--upstream-url` to the shared daemon plus
+`--allow-shared-invalidation` and relinking
 the restart variant. On rollback, drain or archive the spool and reset workspace
 epochs/readiness, so stale `git_active` state cannot leak into the legacy path.
 
@@ -223,8 +226,9 @@ process on the same signal.
 - `mcp-session-id` header flow is unchanged; the downstream-session model
   survives.
 - `activate_project` exists only in multi-project mode. A shared daemon must
-  **not** launch with `--project`; per-workspace processes may, and then do not
-  need activation.
+  **not** launch with `--project`; the Python per-workspace supervisor must pass
+  `--project {workspace}` and then does not need activation; the Rust registry
+  may omit it because its adapter activates.
 - Serena 2.1.0 requires an internal `session` argument on `activate_project`
   (renamed from `session_id`). The multiplex obtains it by calling
   `initial_instructions` once per upstream session and parsing
@@ -375,23 +379,40 @@ Landed:
 - Process-level hang watchdog: `src/engram/pipeline/serena_liveness.py` probes
   a Serena MCP endpoint and runs a deployment-provided SIGKILL/restart command
   on timeout. The 2026-11-22 stack sample shows a process-wide
-  GIL/asyncio-dealloc stall that only process kill recovers.
+  GIL/asyncio-dealloc stall that only process kill recovers. After #289 this is
+  rollback-only; the Rust supervisor owns request-level liveness in the final
+  topology.
 - Authorization timeouts return typed `workspace_auth_timeout` (503, retry),
   distinct from a genuine 403 denial; exact allowlisted roots skip git.
 - The worktree fingerprint excludes index mtime (IDE `git status` refreshes do
   not trigger restarts); locks and resolved HEAD remain the mutation signal.
+- **Cutover preparation (#289)**: the canonical native registry template uses
+  the `[instances.*.backends.serena]` supervisor form and the runtime examples
+  relay to the Rust gateway (:8898). The Python multiplex launchd/systemd
+  templates and standalone liveness job templates are removed from fresh
+  installs; the documented URL relay and rollback artifact remain through the
+  soak window. The Rust integration test
+  `rust/crates/engram-mcp/tests/serena_parity.rs` replays all 17 tools plus
+  `tools/list` against both multiplexes and fails on any unexplained diff or a
+  read-tool normalized identity below 95% (current fixture: 10/10, 100%); `scripts/serena-cutover-artifact.sh`
+  provides the shell rollback artifact. The cutover/rollback procedure is
+  `docs/SERENA_MULTIPLEX_CUTOVER.md`.
 - Tests: workspace state machine, tombstones/recovery, barrier broker,
-  supervisor (including a hung listener), generator, admin endpoints, and
-  auth-timeout typing (`tests/test_serena_workspaces.py`,
-  `tests/test_serena_barrier.py`, `tests/test_serena_supervisor.py`,
-  `tests/test_generate_family_hooks.py`).
+  supervisor (including a hung listener), generator, admin endpoints,
+  auth-timeout typing, Rust parity, and the shell rollback artifact
+  (`tests/test_serena_workspaces.py`, `tests/test_serena_barrier.py`,
+  `tests/test_serena_supervisor.py`, `tests/test_generate_family_hooks.py`,
+  `rust/crates/engram-mcp/tests/serena_parity.rs`,
+  `scripts/serena-cutover-artifact.sh`).
 
 Pending before the issue is closed:
 
 - The settle proof is implemented (post-restart probe + lock check + optional
   stability window) but has not been exercised against real worktrees.
-- The 7-day shadow migration in deployment.
+- The live cutover, rollback rehearsal on the deployment host, and 7-day soak
+  in `docs/SERENA_MULTIPLEX_CUTOVER.md`.
 - Live two-worktree verification and retirement of the deployed restart hook.
+- Closing the Python rollback window and the code removal in #232.
 
 ## 9. Evidence
 

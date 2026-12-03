@@ -30,8 +30,22 @@ idle_ttl_s = 1800
 max_processes = 3
 ```
 
-To roll back, remove `command`/`args`/`allowed_roots` and set
-`url = "http://127.0.0.1:8893/mcp/my-project"`.
+To roll back during the #289 soak window, remove
+`command`/`args`/`allowed_roots` and set
+`url = "http://127.0.0.1:8893/mcp/my-project"` after restoring the Python
+multiplex artifact. The complete procedure is in
+[`../docs/SERENA_MULTIPLEX_CUTOVER.md`](../docs/SERENA_MULTIPLEX_CUTOVER.md).
+
+Parity gate before cutover (from the repository root):
+
+```bash
+cargo test --manifest-path rust/Cargo.toml -p engram-mcp \
+  --test serena_parity --locked -- --ignored --nocapture
+```
+
+The test starts the Python multiplex and the `engram-mcp` binary on free
+ports, replays all 17 tools plus the overflow and `tools/list` cases, and fails
+on any unexplained diff or a read-tool normalized identity below 95% (current fixture: 10/10, 100%).
 
 ## Scope
 
@@ -107,13 +121,16 @@ Deliberately not implemented in this slice:
   alias: raw Serena pattern search is forwarded unchanged, while the public
   `search_for_pattern` alias keeps `max_answer_chars` truncation.
 - Freshness epoch/barrier and typed invalidation errors for writes are
-  implemented in #287. Liveness recovery, operator recovery/admin endpoints,
-  and metrics parity (#288) remain. #286 ships the supervisor, authorization,
-  session binding, activation, and read retries.
+  implemented in #287; liveness recovery, operator recovery/admin endpoints,
+  and metrics parity are implemented in #288. #286 ships the supervisor,
+  authorization, session binding, activation, and read retries. #289 ships the
+  cutover/rollback procedure, parity harness, and fresh-install cleanup; the
+  Python multiplex is rollback-only until the soak closes.
 - SCIP reads (#212), edit/diagnostics (#213), ingestion (#214), language
   adapters (#215).
-- Any change to the Python gateway. `src/engram/pipeline/engram_gateway.py`
-  stays runnable and authoritative.
+- Python gateway code removal (#232). `src/engram/pipeline/engram_gateway.py`
+  and the Python multiplex stay runnable as rollback until the documented soak
+  window closes.
 
 ## Hindsight proxy (`engram-proxy`)
 

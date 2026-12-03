@@ -999,19 +999,39 @@ mod tests {
     }
 
     #[test]
-    fn native_example_parses_stdio_serena_for_config_compatibility() {
+    fn native_example_parses_the_canonical_serena_supervisor() {
         let path = repo_root().join("docs/native-instances.toml.example");
         let registry = Registry::load(&path).expect("native example parses");
         let serena = registry
             .get("my-project")
             .and_then(|project| project.backend("serena"))
             .expect("serena");
-        assert_eq!(serena.kind, BackendKind::Stdio);
-        assert!(!serena.workspace_routing);
+        assert_eq!(serena.kind, BackendKind::Http);
+        let supervisor = serena.supervisor.as_ref().expect("supervisor");
+        assert!(serena.workspace_routing);
+        assert!(serena.url.is_none());
+        assert!(supervisor.command.contains(&"{port}".to_string()));
+        assert!(supervisor.command.contains(&"{workspace}".to_string()));
+        assert_eq!(supervisor.allowed_roots.len(), 2);
+        assert_eq!(supervisor.port_base, 19_000);
+        assert_eq!(supervisor.idle_ttl_s, 1_800.0);
+        assert_eq!(supervisor.max_processes, Some(3));
+    }
+
+    #[test]
+    fn python_rollback_example_keeps_the_legacy_url_relay() {
+        let path = repo_root().join("docs/native-instances.python-rollback.toml.example");
+        let registry = Registry::load(&path).expect("rollback example parses");
+        let serena = registry
+            .get("my-project")
+            .and_then(|project| project.backend("serena"))
+            .expect("serena");
+        assert_eq!(serena.kind, BackendKind::Http);
         assert!(serena.supervisor.is_none());
+        assert!(serena.workspace_routing);
         assert_eq!(
-            serena.args.last().map(String::as_str),
-            Some("/path/to/my-project")
+            serena.url.as_deref(),
+            Some("http://127.0.0.1:8893/mcp/my-project")
         );
     }
 

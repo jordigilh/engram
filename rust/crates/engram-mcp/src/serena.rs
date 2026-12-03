@@ -1775,6 +1775,13 @@ impl SerenaWorkspaceAdapter {
         {
             return Err("Serena invalidation requires readiness_symbol or readiness_file".into());
         }
+        let spool_dir = spec.freshness.spool_dir.as_deref().map(expand_home);
+        let barrier_dir = spec
+            .freshness
+            .barrier_dir
+            .as_deref()
+            .map(expand_home)
+            .or_else(|| spool_dir.as_ref().map(|spool| spool.join(".barrier")));
         let freshness = WorkspaceRuntimeConfig {
             settle_s: spec.freshness.settle_s,
             // A recycle may wait for the supervised child to exit and a cold
@@ -1791,8 +1798,9 @@ impl SerenaWorkspaceAdapter {
             ),
             queue_timeout_s: spec.freshness.queue_timeout_s,
             barrier_timeout_s: spec.freshness.barrier_timeout_s,
-            barrier_dir: spec.freshness.barrier_dir.as_deref().map(expand_home),
-            spool_dir: spec.freshness.spool_dir.as_deref().map(expand_home),
+            probe_timeout_s: spec.freshness.probe_timeout_s,
+            barrier_dir,
+            spool_dir,
         };
         let adapter = Self {
             supervisor,
@@ -1842,11 +1850,16 @@ impl SerenaWorkspaceAdapter {
             return;
         };
         let roots = self.authorizer.roots().to_vec();
-        let applied = drain_spool_for_authorized(directory, &roots, &mut |workspace| {
+        match drain_spool_for_authorized(directory, &roots, &mut |workspace| {
             self.runtime_for(workspace)
-        });
-        if applied > 0 {
-            eprintln!("engram-mcp: drained {applied} startup Serena invalidation event(s)");
+        }) {
+            Ok(applied) if applied > 0 => {
+                eprintln!("engram-mcp: drained {applied} startup Serena invalidation event(s)");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!("engram-mcp: startup Serena spool drain failed (will retry on admission): {error}");
+            }
         }
     }
 
@@ -2339,28 +2352,7 @@ impl SerenaWorkspaceAdapter {
         }
         let runtime = self.runtime_for(workspace);
         self.reconcile_generation(&runtime, workspace).await?;
-        let drain_runtime = Arc::clone(&runtime);
-        match tokio::task::spawn_blocking(move || drain_runtime.drain_spool()).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(message)) => {
-                return Err(BackendError::transient(message).typed(
-                    TypedError::flushing()
-                        .in_workspace(workspace.to_string())
-                        .with_epoch(runtime.epoch()),
-                ));
-            }
-            Err(_) => {
-                return Err(
-                    BackendError::transient("Serena invalidation spool drain task failed").typed(
-                        TypedError::flushing()
-                            .in_workspace(workspace.to_string())
-                            .with_epoch(runtime.epoch()),
-                    ),
-                );
-            }
-        }
-
-        let mut admission = runtime.admit().await.map_err(busy_to_backend)?;
+        let mut admission = runtime.admit_reconciled().await.map_err(busy_to_backend)?;
         if runtime.needs_refresh(&admission) {
             let prepare = self.prepare_workspace(&runtime, workspace);
             runtime
@@ -4052,6 +4044,25 @@ mod tests {
         assert!(
             adapter.freshness.activation_deadline_s >= 85.0,
             "the activation budget must include spawn, termination, settle, and a probe margin"
+        );
+    }
+
+    #[test]
+    fn programmatic_invalidation_derives_the_default_barrier_directory() {
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.freshness.spool_dir = Some("/tmp/engram-spool".into());
+        settings.freshness.readiness_symbol = Some("Ready".into());
+        let adapter = SerenaWorkspaceAdapter::from_spec(&settings, 5.0).unwrap();
+        assert_eq!(
+            adapter.freshness.barrier_dir,
+            Some(PathBuf::from("/tmp/engram-spool/.barrier"))
+        );
+
+        settings.freshness.barrier_dir = Some("/tmp/explicit-barrier".into());
+        let adapter = SerenaWorkspaceAdapter::from_spec(&settings, 5.0).unwrap();
+        assert_eq!(
+            adapter.freshness.barrier_dir,
+            Some(PathBuf::from("/tmp/explicit-barrier"))
         );
     }
 

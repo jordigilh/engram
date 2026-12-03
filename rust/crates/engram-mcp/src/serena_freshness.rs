@@ -90,8 +90,12 @@ pub fn probe_worktree(workspace: &Path, timeout: Duration) -> ProbeResult {
             error: Some("cannot resolve git metadata directory".into()),
         };
     };
-    let reference = match run_git_status(workspace, &["symbolic-ref", "-q", "HEAD"], timeout) {
-        Ok(value) => value.filter(|value| !value.is_empty()),
+    let reference = match symbolic_ref_reference(run_git_status(
+        workspace,
+        &["symbolic-ref", "-q", "HEAD"],
+        timeout,
+    )) {
+        Ok(value) => value,
         Err(()) => {
             return ProbeResult {
                 head: Some(head),
@@ -122,8 +126,8 @@ pub fn probe_worktree(workspace: &Path, timeout: Duration) -> ProbeResult {
             &["rev-parse", "--git-path", &lock_argument],
             timeout,
         ) {
-            Ok(Some(lock_path)) => lock_path,
-            Ok(None) | Err(()) => {
+            Ok(GitRunStatus::Stdout(lock_path)) => lock_path,
+            Ok(_) | Err(()) => {
                 return ProbeResult {
                     head: Some(head),
                     fingerprint: String::new(),
@@ -287,6 +291,7 @@ pub struct WorkspaceRuntimeConfig {
     pub activation_deadline_s: f64,
     pub queue_timeout_s: f64,
     pub barrier_timeout_s: f64,
+    pub probe_timeout_s: f64,
     pub barrier_dir: Option<PathBuf>,
     pub spool_dir: Option<PathBuf>,
 }
@@ -298,6 +303,7 @@ impl Default for WorkspaceRuntimeConfig {
             activation_deadline_s: ACTIVATION_DEADLINE.as_secs_f64(),
             queue_timeout_s: CALL_QUEUE_TIMEOUT.as_secs_f64(),
             barrier_timeout_s: BARRIER_TIMEOUT.as_secs_f64(),
+            probe_timeout_s: PROBE_TIMEOUT.as_secs_f64(),
             barrier_dir: None,
             spool_dir: None,
         }
@@ -382,6 +388,7 @@ pub struct WorkspaceRuntime {
     barrier: Option<WorkspaceBarrier>,
     spool_dir: Option<PathBuf>,
     state_path: Option<PathBuf>,
+    state_load_error: StdMutex<Option<String>>,
     activation_deadline: Duration,
     queue_timeout: Duration,
     barrier_timeout: Duration,
@@ -411,15 +418,23 @@ impl WorkspaceRuntime {
             barrier,
             spool_dir: config.spool_dir,
             state_path,
+            state_load_error: StdMutex::new(None),
             activation_deadline: Duration::try_from_secs_f64(config.activation_deadline_s)
                 .unwrap_or(ACTIVATION_DEADLINE),
             queue_timeout: Duration::try_from_secs_f64(config.queue_timeout_s)
                 .unwrap_or(CALL_QUEUE_TIMEOUT),
             barrier_timeout: Duration::try_from_secs_f64(config.barrier_timeout_s)
                 .unwrap_or(BARRIER_TIMEOUT),
-            probe_timeout: PROBE_TIMEOUT,
+            probe_timeout: Duration::try_from_secs_f64(config.probe_timeout_s)
+                .unwrap_or(PROBE_TIMEOUT),
         };
-        runtime.load_state();
+        if let Err(error) = runtime.load_state() {
+            *runtime
+                .state_load_error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error);
+            runtime.lock_state().state = WorkspacePhase::Flushing;
+        }
         runtime
     }
 
@@ -449,16 +464,26 @@ impl WorkspaceRuntime {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn load_state(&self) {
+    fn load_state(&self) -> Result<(), String> {
         let Some(path) = &self.state_path else {
-            return;
+            return Ok(());
         };
-        let Ok(contents) = fs::read_to_string(path) else {
-            return;
+        let contents = match fs::read_to_string(path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(format!(
+                    "cannot read persisted workspace state {}: {error}",
+                    path.display()
+                ))
+            }
         };
-        let Ok(value) = serde_json::from_str::<Value>(&contents) else {
-            return;
-        };
+        let value = serde_json::from_str::<Value>(&contents).map_err(|error| {
+            format!(
+                "cannot parse persisted workspace state {}: {error}",
+                path.display()
+            )
+        })?;
         let mut state = self.lock_state();
         state.terminal_transactions = bounded_queue(
             value
@@ -485,6 +510,35 @@ impl WorkspaceRuntime {
             .get("last_observed_fingerprint")
             .and_then(Value::as_str)
             .map(str::to_string);
+        Ok(())
+    }
+
+    fn ensure_state_loaded(&self) -> Result<(), WorkspaceBusy> {
+        let unavailable = self
+            .state_load_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some();
+        if !unavailable {
+            return Ok(());
+        }
+        match self.load_state() {
+            Ok(()) => {
+                *self
+                    .state_load_error
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                Ok(())
+            }
+            Err(error) => {
+                *self
+                    .state_load_error
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error);
+                self.lock_state().state = WorkspacePhase::Flushing;
+                Err(WorkspaceBusy::flushing(&self.workspace, Some(self.epoch())))
+            }
+        }
     }
 
     fn persist(&self, state: &WorkspaceState) -> std::io::Result<()> {
@@ -718,9 +772,10 @@ impl WorkspaceRuntime {
         let Some(directory) = &self.spool_dir else {
             return Ok(0);
         };
+        let events = read_spool_events(directory, Some(&self.workspace))?;
         let mut applied = 0;
         let mut failures = Vec::new();
-        for (event, path) in read_spool_events(directory, Some(&self.workspace)) {
+        for (event, path) in events {
             match self.apply_event(&event) {
                 Ok(_) => {
                     let _ = fs::remove_file(path);
@@ -741,9 +796,24 @@ impl WorkspaceRuntime {
 
     /// Acquire the FIFO gate and snapshot the post-probe epoch/generation.
     pub async fn admit(&self) -> Result<Admission, WorkspaceBusy> {
+        self.admit_internal(false).await
+    }
+
+    /// Admission for scoped calls: reconcile the spool after taking the gate
+    /// so a hook that queued an event while this call waited cannot be missed.
+    pub async fn admit_reconciled(&self) -> Result<Admission, WorkspaceBusy> {
+        self.admit_internal(true).await
+    }
+
+    async fn admit_internal(&self, reconcile: bool) -> Result<Admission, WorkspaceBusy> {
         let gate = tokio::time::timeout(self.queue_timeout, self.gate.clone().lock_owned())
             .await
             .map_err(|_| WorkspaceBusy::flushing(&self.workspace, Some(self.epoch())))?;
+        self.ensure_state_loaded()?;
+        if reconcile {
+            self.drain_spool()
+                .map_err(|_| WorkspaceBusy::flushing(&self.workspace, Some(self.epoch())))?;
+        }
         let probe = self.probe_now().await;
         let (epoch, generation) = self.apply_probe(&probe);
         Ok(Admission {
@@ -946,6 +1016,9 @@ impl WorkspaceRuntime {
         admission: &Admission,
         read_only: bool,
     ) -> Result<(), WorkspaceBusy> {
+        // Apply events queued while the call ran before accepting the result.
+        self.drain_spool()
+            .map_err(|_| WorkspaceBusy::flushing(&self.workspace, Some(self.epoch())))?;
         let post = self.probe_now().await;
         let (still_fresh, epoch) = {
             let mut state = self.lock_state();
@@ -986,18 +1059,41 @@ where
 
 /// Read pending events without deleting them. Corrupt `*.json` files are
 /// removed; non-event JSON (for example persisted state) is left alone.
-pub fn read_spool_events(directory: &Path, workspace: Option<&str>) -> Vec<(Value, PathBuf)> {
-    let Ok(entries) = fs::read_dir(directory) else {
-        return Vec::new();
+pub fn read_spool_events(
+    directory: &Path,
+    workspace: Option<&str>,
+) -> Result<Vec<(Value, PathBuf)>, String> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(format!(
+                "cannot scan invalidation spool {}: {error}",
+                directory.display()
+            ))
+        }
     };
     let mut events = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!(
+                "cannot read invalidation spool entry in {}: {error}",
+                directory.display()
+            )
+        })?;
         let path = entry.path();
         if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
             continue;
         }
-        let Ok(contents) = fs::read_to_string(&path) else {
-            continue;
+        let contents = match fs::read_to_string(&path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!(
+                    "cannot read invalidation event {}: {error}",
+                    path.display()
+                ))
+            }
         };
         let Ok(event) = serde_json::from_str::<Value>(&contents) else {
             let _ = fs::remove_file(&path);
@@ -1023,7 +1119,7 @@ pub fn read_spool_events(directory: &Path, workspace: Option<&str>) -> Vec<(Valu
         events.push((event, path));
     }
     events.sort_by(|left, right| left.1.cmp(&right.1));
-    events
+    Ok(events)
 }
 
 fn canonical_workspace(workspace: &str) -> String {
@@ -1078,17 +1174,26 @@ fn git_command() -> Command {
 }
 
 fn run_git(workspace: &Path, arguments: &[&str], timeout: Duration) -> Option<String> {
-    run_git_status(workspace, arguments, timeout).ok().flatten()
+    match run_git_status(workspace, arguments, timeout) {
+        Ok(GitRunStatus::Stdout(output)) => Some(output),
+        _ => None,
+    }
 }
 
-/// `Ok(None)` means the command ran and exited non-zero (for example a
-/// detached HEAD from `symbolic-ref -q`). `Err(())` means the probe could not
-/// be completed (spawn, timeout, or I/O) and callers must fail closed.
+#[derive(Debug, PartialEq, Eq)]
+enum GitRunStatus {
+    Stdout(String),
+    Exit(i32),
+}
+
+/// `Err(())` means the probe could not be completed (spawn, timeout, signal,
+/// or I/O). A normal non-zero exit is preserved so callers can distinguish
+/// `symbolic-ref` status 1 (detached HEAD) from status 128/other errors.
 fn run_git_status(
     workspace: &Path,
     arguments: &[&str],
     timeout: Duration,
-) -> Result<Option<String>, ()> {
+) -> Result<GitRunStatus, ()> {
     let mut command = git_command();
     command
         .arg("-C")
@@ -1122,13 +1227,21 @@ fn run_git_status(
         }
     };
     if !status.success() {
-        return Ok(None);
+        return status.code().map(GitRunStatus::Exit).ok_or(());
     }
     let mut output = String::new();
     if let Some(mut stdout) = child.stdout.take() {
         stdout.read_to_string(&mut output).map_err(|_| ())?;
     }
-    Ok(Some(output.trim().to_string()))
+    Ok(GitRunStatus::Stdout(output.trim().to_string()))
+}
+
+fn symbolic_ref_reference(result: Result<GitRunStatus, ()>) -> Result<Option<String>, ()> {
+    match result {
+        Ok(GitRunStatus::Stdout(output)) => Ok(Some(output).filter(|value| !value.is_empty())),
+        Ok(GitRunStatus::Exit(1)) => Ok(None),
+        Ok(GitRunStatus::Exit(_)) | Err(()) => Err(()),
+    }
 }
 
 fn terminate_group(pid: u32, signal: i32) {
@@ -1155,9 +1268,9 @@ pub fn drain_spool_for_authorized(
     spool_dir: &Path,
     authorized_roots: &[PathBuf],
     runtime_for: &mut dyn FnMut(&str) -> Arc<WorkspaceRuntime>,
-) -> usize {
+) -> Result<usize, String> {
     let mut applied = 0;
-    for (event, path) in read_spool_events(spool_dir, None) {
+    for (event, path) in read_spool_events(spool_dir, None)? {
         let Some(workspace) = event.get("workspace").and_then(Value::as_str) else {
             continue;
         };
@@ -1172,7 +1285,7 @@ pub fn drain_spool_for_authorized(
             applied += 1;
         }
     }
-    applied
+    Ok(applied)
 }
 
 /// Map a runtime busy error to the adapter's typed backend error.
@@ -1537,7 +1650,7 @@ mod tests {
             json!({"workspace": "/tmp/ws", "phase": "begin"}).to_string(),
         )
         .unwrap();
-        let events = read_spool_events(&directory, Some("/tmp/ws"));
+        let events = read_spool_events(&directory, Some("/tmp/ws")).unwrap();
         assert_eq!(events.len(), 1);
         assert!(!directory.join("corrupt.json").exists());
         assert!(directory.join(".state/state.json").exists());
@@ -1571,7 +1684,7 @@ mod tests {
         ));
         fs::create_dir_all(&directory).unwrap();
         let run = |args: &[&str]| {
-            assert!(Command::new("git")
+            assert!(git_command()
                 .arg("-C")
                 .arg(&directory)
                 .args(args)
@@ -1591,7 +1704,7 @@ mod tests {
         let before = probe_worktree(&directory, TEST_PROBE_TIMEOUT);
         assert!(before.error.is_none());
         assert!(!before.lock_held);
-        let status = Command::new("git")
+        let status = git_command()
             .arg("-C")
             .arg(&directory)
             .args(["status", "--porcelain"])
@@ -1877,7 +1990,8 @@ mod tests {
             &directory,
             &[fs::canonicalize(&allowed).unwrap()],
             &mut runtime_for,
-        );
+        )
+        .unwrap();
         assert_eq!(applied, 1);
         assert!(!directory.join("allowed.json").exists());
         assert!(directory.join("outside.json").exists());
@@ -1969,10 +2083,21 @@ mod extra_tests {
     }
 
     #[test]
+    fn only_symbolic_ref_status_one_is_a_detached_head() {
+        assert_eq!(
+            symbolic_ref_reference(Ok(GitRunStatus::Stdout("refs/heads/main".into()))),
+            Ok(Some("refs/heads/main".into()))
+        );
+        assert_eq!(symbolic_ref_reference(Ok(GitRunStatus::Exit(1))), Ok(None));
+        assert!(symbolic_ref_reference(Ok(GitRunStatus::Exit(128))).is_err());
+        assert!(symbolic_ref_reference(Err(())).is_err());
+    }
+
+    #[test]
     fn probe_accepts_a_detached_head_but_still_checks_index_locks() {
         let directory = unique_dir("detached");
         let git = |args: &[&str]| {
-            assert!(Command::new("git")
+            assert!(git_command()
                 .arg("-C")
                 .arg(&directory)
                 .args(args)
@@ -2001,7 +2126,7 @@ mod extra_tests {
     fn probe_detects_head_and_checked_out_ref_locks() {
         let directory = unique_dir("locks");
         let git = |args: &[&str]| {
-            assert!(Command::new("git")
+            assert!(git_command()
                 .arg("-C")
                 .arg(&directory)
                 .args(args)
@@ -2025,7 +2150,7 @@ mod extra_tests {
         assert!(result.fingerprint.contains("lock:HEAD.lock"));
         fs::remove_file(&head_lock).unwrap();
 
-        let reference = Command::new("git")
+        let reference = git_command()
             .arg("-C")
             .arg(&directory)
             .args(["symbolic-ref", "-q", "HEAD"])
@@ -2118,6 +2243,37 @@ mod extra_tests {
         assert!(event.exists(), "a failed event stays replayable");
     }
 
+    #[tokio::test]
+    async fn an_unreadable_state_file_blocks_admission_until_it_is_fixed() {
+        let directory = unique_dir("bad-state");
+        let runtime = WorkspaceRuntime::new(
+            "/tmp/ws-bad-state",
+            Arc::new(ScriptedProbe::new(vec![])),
+            WorkspaceRuntimeConfig {
+                spool_dir: Some(directory.clone()),
+                ..Default::default()
+            },
+        );
+        let state_path = runtime.state_path.clone().unwrap();
+        fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+        fs::write(&state_path, "{not json").unwrap();
+        let unavailable = WorkspaceRuntime::new(
+            "/tmp/ws-bad-state",
+            Arc::new(ScriptedProbe::new(vec![])),
+            WorkspaceRuntimeConfig {
+                spool_dir: Some(directory.clone()),
+                ..Default::default()
+            },
+        );
+        let error = unavailable.admit().await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::WorkspaceFlushing);
+
+        fs::write(&state_path, "{}").unwrap();
+        let admission = unavailable.admit().await.unwrap();
+        drop(admission);
+        assert_eq!(unavailable.epoch(), 0);
+    }
+
     #[test]
     fn state_load_without_a_file_starts_fail_closed() {
         let directory = unique_dir("no-state");
@@ -2165,6 +2321,37 @@ mod extra_tests {
             .await
             .unwrap();
         assert!(runtime.acquire_write_barrier(&mut admission).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn post_call_reconciliation_applies_an_event_queued_during_the_call() {
+        let directory = unique_dir("post-call-event");
+        let runtime = WorkspaceRuntime::new(
+            "/tmp/ws-post-call",
+            Arc::new(ScriptedProbe::new(vec![])),
+            WorkspaceRuntimeConfig {
+                spool_dir: Some(directory.clone()),
+                ..Default::default()
+            },
+        );
+        let mut admission = runtime.admit().await.unwrap();
+        runtime
+            .ensure_ready(&mut admission, async { Ok(()) })
+            .await
+            .unwrap();
+        fs::write(
+            directory.join("begin.json"),
+            json!({
+                "workspace": "/tmp/ws-post-call",
+                "mutation_id": "m1",
+                "transaction_id": "t1",
+                "phase": "begin"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let error = runtime.finish(&admission, true).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::WorkspaceFlushing);
     }
 
     #[tokio::test]
@@ -2273,6 +2460,15 @@ mod extra_tests {
     }
 
     #[test]
+    fn spool_scan_fails_closed_when_the_directory_cannot_be_read() {
+        let directory = unique_dir("spool-not-dir");
+        let file = directory.join("not-a-directory");
+        fs::write(&file, b"x").unwrap();
+        let error = read_spool_events(&file, None).unwrap_err();
+        assert!(error.contains("cannot scan invalidation spool"));
+    }
+
+    #[test]
     fn spool_scan_skips_other_workspaces_and_non_event_json() {
         let directory = unique_dir("scan");
         fs::write(
@@ -2290,11 +2486,13 @@ mod extra_tests {
             json!({"workspace": "/tmp/ws-scan"}).to_string(),
         )
         .unwrap();
-        let events = read_spool_events(&directory, Some("/tmp/ws-scan"));
+        let events = read_spool_events(&directory, Some("/tmp/ws-scan")).unwrap();
         assert!(events.is_empty());
         assert!(directory.join("other.json").exists());
         assert!(directory.join("not-event.json").exists());
-        assert!(read_spool_events(Path::new("/nonexistent/spool"), None).is_empty());
+        assert!(read_spool_events(Path::new("/nonexistent/spool"), None)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

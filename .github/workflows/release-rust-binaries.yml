@@ -35,6 +35,19 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Verify native runner architecture
+        run: |
+          set -euo pipefail
+          case "${{ matrix.platform }}" in
+            linux-amd64) expected=x86_64 ;;
+            linux-arm64) expected=aarch64 ;;
+            macos-arm64) expected=arm64 ;;
+            *) echo "unknown platform ${{ matrix.platform }}" >&2; exit 1 ;;
+          esac
+          actual="$(uname -m)"
+          echo "expected=${expected} actual=${actual}"
+          test "${actual}" = "${expected}"
+
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:

@@ -13,8 +13,8 @@ def _connect(pg_url: str):
 
     connection = psycopg2.connect(pg_url)
     with connection.cursor() as cursor:
-        cursor.execute("CREATE SCHEMA IF NOT EXISTS cocoindex")
-        cursor.execute("SET search_path TO cocoindex, public")
+        cursor.execute("CREATE SCHEMA IF NOT EXISTS engram_incidents")
+        cursor.execute("SET search_path TO engram_incidents, public")
         cursor.execute(SCHEMA)
         cursor.execute("ALTER TABLE incidents DROP COLUMN IF EXISTS confidence")
     connection.commit()

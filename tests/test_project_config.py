@@ -89,9 +89,6 @@ code_table = "demo_code_embeddings"
 issues_repos = ["org/demo"]
 workspace_prefixes = ["Users-demo"]
 
-[projects.demo.paths]
-cocoindex_db = "state/demo.db"
-
 [[projects.demo.sources]]
 tag = "demo"
 root = "checkout"
@@ -108,7 +105,6 @@ code_exclude = ["**/vendor/**"]
     assert settings.issues_bank == "demo-issues"
     assert settings.code_table == "demo_code_embeddings"
     assert settings.issues_repos == ("org/demo",)
-    assert settings.cocoindex_db == tmp_path / "state/demo.db"
     assert settings.docs_sources[0].root == tmp_path / "checkout"
     assert settings.code_sources[0].code_include == ("**/*.go",)
     assert settings.code_sources[0].language == "go"

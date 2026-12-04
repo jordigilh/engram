@@ -365,7 +365,6 @@ class ProjectAdapterConfig:
     jira_jql: str | None
     jira_keychain_account: str
     jira_keychain_service: str
-    cocoindex_db: pathlib.Path
     issues_poll_seconds: int
     issue_sources: tuple[ProjectIssueSource, ...]
     docs_live: bool
@@ -376,7 +375,6 @@ class ProjectAdapterConfig:
     transcript_enabled: bool
     transcript_bank: str | None
     transcript_dir: pathlib.Path | None
-    transcript_watermarks: pathlib.Path | None
     workspace_prefixes: tuple[str, ...]
     default_branch: str | None
 
@@ -792,7 +790,6 @@ def load_adapter_config(
         raise ValueError(f"project {project!r} setting 'transcripts' must be a boolean")
     transcript_enabled = transcript_setting
     transcript_dir = settings.path("transcripts_dir")
-    transcript_watermarks = settings.path("transcript_watermarks")
     if transcript_enabled and (not transcript_bank or not transcript_dir):
         raise ValueError(f"project {project!r} transcripts requires transcript_bank and paths.transcripts_dir")
     if transcript_enabled and not workspace_prefixes:
@@ -830,8 +827,6 @@ def load_adapter_config(
         jira_jql=jira_jql.strip() if isinstance(jira_jql, str) else None,
         jira_keychain_account=jira_keychain_account.strip(),
         jira_keychain_service=jira_keychain_service.strip(),
-        cocoindex_db=settings.path("cocoindex_db", f"~/.engram/{project}-cocoindex.db")
-        or pathlib.Path.home() / ".engram" / f"{project}-cocoindex.db",
         issues_poll_seconds=_positive_integer(settings, "issues_poll_seconds", 300),
         issue_sources=issue_sources,
         docs_live=_boolean(settings, "docs_live", True),
@@ -842,7 +837,6 @@ def load_adapter_config(
         transcript_enabled=transcript_enabled,
         transcript_bank=transcript_bank,
         transcript_dir=transcript_dir,
-        transcript_watermarks=transcript_watermarks,
         workspace_prefixes=workspace_prefixes,
         default_branch=default_branch,
     )

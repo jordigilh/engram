@@ -39,7 +39,6 @@ trigger = { mode = "full", refresh_after_consolidation = false }
 # keychain_service = "jira-cloud-api-token"
 
 [projects.example.paths]
-cocoindex_db = "~/.engram/example-cocoindex.db"
 
 # Add one source for each repository or workspace.  A source may provide docs,
 # code, or both.  The generic flow and search server use these patterns exactly

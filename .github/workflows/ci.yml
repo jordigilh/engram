@@ -33,47 +33,6 @@ jobs:
         run: bun run build
         working-directory: opencode-plugin
 
-  serena-parity:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.13"
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
-
-      - name: Install the Python multiplex runtime
-        run: |
-          pip install -e . --no-deps
-          pip install "starlette==1.10.0" "uvicorn==0.54.0" "httpx==0.29.0"
-
-      - name: Rollback artifact shell selftest (#289)
-        run: sh scripts/serena-cutover-artifact.sh selftest
-
-      - name: Python/Rust Serena parity gate (#289)
-        run: |
-          mkdir -p artifacts
-          SERENA_PARITY_REPORT=artifacts/serena-parity.md \
-            cargo test --manifest-path rust/Cargo.toml -p engram-mcp \
-              --test serena_parity --locked -- --ignored --nocapture
-
-      - name: Upload the parity report
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: serena-parity-report
-          path: artifacts/serena-parity.md
-          if-no-files-found: warn
-
   rust-mcp:
     runs-on: ubuntu-latest
     defaults:

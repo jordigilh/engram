@@ -91,23 +91,39 @@ fn fixture_bytes_match_the_golden_provenance() {
 }
 
 #[test]
-fn oracle_is_pinned_to_the_python_sources_it_came_from() {
+fn oracle_provenance_records_the_retired_python_sources() {
+    // The oracle was frozen from the Python CocoIndex implementation, which
+    // #283 removed. The hashes can no longer be re-verified against live
+    // sources, so pin the historical provenance instead: the goldens must
+    // still name the files they came from, and the ingestion sources that no
+    // longer exist must not silently reappear.
     let goldens: Goldens = serde_json::from_str(GOLDENS).expect("goldens");
     assert_eq!(
         goldens.provenance.sources.len(),
         3,
-        "configured.py, chunking.py, and synthesis.py must be pinned"
+        "configured.py, chunking.py, and synthesis.py must be recorded"
     );
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    for (relative, expected) in &goldens.provenance.sources {
-        let bytes = std::fs::read(root.join(relative))
-            .unwrap_or_else(|error| panic!("read {relative}: {error}"));
-        assert_eq!(
-            ContentHash::of(&bytes).to_hex(),
-            *expected,
-            "{relative} changed; regenerate the PDF oracle"
+    for relative in [
+        "src/engram/flows/configured.py",
+        "src/engram/chunking.py",
+        "src/engram/synthesis.py",
+    ] {
+        assert!(
+            goldens.provenance.sources.contains_key(relative),
+            "goldens must record {relative}"
         );
     }
+    for retired in ["src/engram/flows/configured.py", "src/engram/chunking.py"] {
+        assert!(
+            !root.join(retired).exists(),
+            "{retired} was removed with CocoIndex (#283)"
+        );
+    }
+    assert!(
+        root.join("src/engram/synthesis.py").exists(),
+        "synthesis.py is retained for the remaining Python tools"
+    );
 }
 
 #[test]

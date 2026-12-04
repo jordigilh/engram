@@ -28,6 +28,7 @@
          daemon startup. -->
     <key>ProgramArguments</key>
     <array>
+        <string>__HOME__/.engram/bin/engram-serena-supervisor</string>
         <string>__HOME__/.local/bin/uvx</string>
         <string>--from</string>
         <string>git+https://github.com/oraios/serena@1bbe53546124c00e4238972f1599a91fbf8c6539</string>

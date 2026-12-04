@@ -10,14 +10,11 @@
 # the value into N separate generated plists means N places to update (and N
 # places a secret sits in plaintext) instead of one.
 #
-# Used as the first argument of ProgramArguments in every launchd plist under
-# launchd/ that runs a script needing Vertex AI config (nightly-learn.py,
-# cocoindex-flows.py, hindsight-api itself):
+# Used as the first argument of ProgramArguments in launchd plists that start
+# a service needing Vertex AI config (the Hindsight API itself):
 #   ProgramArguments = [
 #     "__HOME__/.engram/with-config-env.sh",
-#     "__HOME__/.engram/venv/bin/python3",
-#     "__HOME__/.engram/nightly-learn.py",
-#     "--mode", "nightly"
+#     "__HOME__/.engram/hindsight-venv/bin/hindsight-api"
 #   ]
 set -euo pipefail
 

@@ -4,10 +4,11 @@ This Cargo workspace implements issue
 [#211](https://github.com/jordigilh/engram/issues/211) slices 1 and 2 in the
 `engram-mcp` crate: MCP lifecycle plus HTTP backend routing and catalog parity.
 Gateway parity (#224) is closed: `engram-mcp` serves `127.0.0.1:8898` under
-launchd, and the Python gateway is rollback-only. The rest of the Python
-runtime (Serena, CocoIndex/search, ingestion, the Hindsight proxy, and flows)
-is still in use; final code removal is tracked in
-[#232](https://github.com/jordigilh/engram/issues/232).
+launchd. The resident topology is Rust: `engram-mcp` (gateway and Serena
+workspace supervisor), `engram-ingest` (docs/issues/PDF/transcripts), and
+`engram-proxy` (Hindsight :8888). Serena, Hindsight, zvec-grep, and Postgres
+remain external services; the Engram Python package and venv are retired
+([#232](https://github.com/jordigilh/engram/issues/232)).
 Rust 1.88+ is required (the HTTP client stack's ICU dependencies).
 
 ### Serena workspace supervisor configuration
@@ -126,19 +127,16 @@ Deliberately not implemented in this slice:
   authorization, session binding, activation, and read retries. #289 ships the
   cutover/rollback procedure, parity harness, and fresh-install cleanup; the
   Python multiplex is rollback-only until the soak closes.
-- SCIP reads (#212), edit/diagnostics (#213), ingestion (#214), language
-  adapters (#215).
-- Python gateway code removal (#232). `src/engram/pipeline/engram_gateway.py`
-  and the Python multiplex stay runnable as rollback until the documented soak
-  window closes.
+- SCIP reads (#212), edit/diagnostics (#213), language adapters (#215).
+- Removal of the paused Serena rollback environment after the #289 soak closes
+  (2026-12-11). No process, plist, or fresh install depends on it.
 
 ## Hindsight proxy (`engram-proxy`)
 
 `crates/engram-proxy` is the native, byte-transparent TCP proxy that owns the
-public Hindsight port and fronts the blue/green `hindsight-api` pair. It is a
-direct replacement for `src/engram/pipeline/hindsight_proxy.py` and performs no
-HTTP/MCP parsing or header rewriting. The Python proxy remains authoritative
-until an operator opts in.
+public Hindsight port and fronts the blue/green `hindsight-api` pair. It
+replaced the Python proxy and performs no HTTP/MCP parsing or header
+rewriting. The launchd/systemd templates run this binary directly.
 
 Contract:
 
@@ -181,10 +179,13 @@ cargo run -p engram-proxy
 
 The binary prints one `PROXY_LISTEN=<addr>` line on stdout before serving.
 
-### Opt-in and rollback
+### Rollback
 
-The existing launchd/systemd unit keeps running the Python proxy. To evaluate
-the Rust proxy, run it on an alternate listener and a temporary state file:
+The previous release binary is kept beside the installed one (for example
+`~/.engram/bin/engram-proxy.bak-<stamp>`). To roll back, restore that file over
+`~/.engram/bin/engram-proxy` and restart `io.vectorize.hindsight.proxy`; the
+backend state file is unchanged. For a parallel smoke test, run the candidate
+on an alternate listener:
 
 ```bash
 HINDSIGHT_PROXY_PORT=8889 \
@@ -192,21 +193,9 @@ HINDSIGHT_ACTIVE_BACKEND_FILE="$HOME/.engram/state/active-backend.port" \
   /absolute/path/to/rust/target/release/engram-proxy
 ```
 
-Smoke test before switching:
-
-1. Compare loopback retain and recall through `127.0.0.1:8889` with the same
-   operations against Hindsight directly on the active blue/green port.
-2. Hold a long-lived connection through the proxy while
-   `hindsight-blue-green-restart.sh` performs a swap; the connection must keep
-   working and new connections must use the new port.
-3. Check resident memory with a representative number of idle connections
-   (relay tasks are unbounded, matching Python).
-
-Rollback: stop the `engram-proxy` process and leave the existing Python proxy
-unit untouched. Path precedence matters for manual runs: `~/.cargo/bin` may
-shadow the venv's `engram-hindsight-proxy` console script, so always invoke
-`./target/release/engram-proxy` by absolute path. A dedicated opt-in launchd
-plist is deferred to the deployment follow-up.
+Compare loopback retain/recall through `:8889` with the same operations against
+Hindsight directly. The blue/green swap behavior is covered by the crate tests
+and `hindsight-blue-green-restart.sh`.
 
 Tests: `cargo test -p engram-proxy --locked` covers state-file parsing and
 fallback, byte transparency, concurrent clients, pinned blue/green switching,

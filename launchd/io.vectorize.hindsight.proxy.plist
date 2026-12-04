@@ -6,18 +6,17 @@
     <string>io.vectorize.hindsight.proxy</string>
     <key>ProgramArguments</key>
     <array>
-        <string>__HOME__/.engram/venv/bin/engram-hindsight-proxy</string>
+        <string>__HOME__/.engram/bin/engram-proxy</string>
     </array>
     <key>EnvironmentVariables</key>
     <dict>
         <!-- This is the ONLY process that ever binds port 8888. It is
-             intentionally never touched by io.vectorize.hindsight.restart --
-             that's the entire point (see hindsight-proxy.py's docstring and
-             docs/FINDINGS.md 2026-08-02). No LLM/DB config needed, so unlike
-             the hindsight-api service plists this does not source
-             config.env via with-config-env.sh. -->
+             intentionally never touched by io.vectorize.hindsight.restart.
+             The Rust proxy re-reads ~/.engram/state/active-backend.port per
+             connection; no LLM/DB config is needed, so unlike the hindsight-api
+             service plists this does not source config.env. -->
         <key>PATH</key>
-        <string>__HOME__/.engram/venv/bin:/usr/local/bin:/usr/bin:/bin</string>
+        <string>/usr/local/bin:/usr/bin:/bin</string>
         <key>HOME</key>
         <string>__HOME__</string>
     </dict>

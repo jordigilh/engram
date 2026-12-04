@@ -11,35 +11,6 @@ permissions:
   contents: read
 
 jobs:
-  lint-and-test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.13"
-
-      - name: Install engram + dev deps
-        run: pip install -e ".[dev]"
-
-      - name: ruff check
-        run: ruff check .
-
-      - name: pytest (unit tier)
-        run: |
-          coverage erase
-          coverage run --branch --source=src \
-            -m pytest tests/ -m "not integration" -q
-          # The managed zvec policy is a dedicated, unit-testable business
-          # boundary. Keep its release gate strict while the legacy gateway
-          # catalog/transport remains a much larger separately-reported surface.
-          coverage report --include='*/src/engram/pipeline/zvec_policy.py' --fail-under=90
-          # The native zvec-grep deployment path (#249) is deterministic
-          # business logic: rendering, fail-closed preflight, verify, uninstall.
-          coverage report --include='*/src/engram/deploy/zvec_grep_native.py' --fail-under=90
-
   opencode-plugin-tests:
     runs-on: ubuntu-latest
     steps:
@@ -306,44 +277,3 @@ jobs:
         run: |
           cargo llvm-cov -p engram-mcp --all-targets --json --output-path target/engram-mcp-coverage.json
           python3 scripts/check_engram_mcp_coverage.py target/engram-mcp-coverage.json
-
-  integration-tests:
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: pgvector/pgvector:pg16
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-    env:
-      IT_POSTGRES_URL: postgresql://postgres:postgres@localhost:5432/postgres
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.13"
-
-      - name: Install engram + dev deps
-        run: pip install -e ".[dev]"
-
-      - name: pytest (integration tier)
-        # The integration tier currently has no tests: the callgraph cache
-        # test was removed with the issue #199 consolidation and the pgvector
-        # test with ac619a3. Keep the tier for future integration tests, but
-        # skip cleanly when the directory is absent or has no test files: both
-        # cases take the visible else branch below (echo + exit 0), so a
-        # deleted or typo'd path shows up as a clean skip, not a failure.
-        run: |
-          if [ -d tests/integration ] && [ -n "$(find tests/integration -name 'test_*.py' -type f)" ]; then
-            pytest tests/integration/ -m integration -q
-          else
-            echo "No integration tests present; tier retained for future use."
-          fi

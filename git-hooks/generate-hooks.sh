@@ -10,12 +10,8 @@
 # Config file is a simple KEY=VALUE file. Required keys:
 #   FAMILY_NAME    e.g. "kubernaut-family" -- must match the launchd label
 #                  suffix you use elsewhere for this family.
-#   HOOK_VARIANT   restart (default) | invalidate
-#   DAEMON_LABELS  (restart only) space-separated full launchd labels to
-#                  restart. See family/_restart-family-daemons.sh.tmpl's header.
-#   INVALIDATION_URL, INVALIDATION_TOKEN_FILE, INVALIDATION_SPOOL_DIR
-#                  (invalidate only) deployment-owned endpoint, token file, and
-#                  durable spool directory.
+#   DAEMON_LABELS  space-separated full launchd labels to restart. See
+#                  family/_restart-family-daemons.sh.tmpl's header.
 # Optional keys (default shown):
 #   DEBOUNCE_SECONDS=30
 #
@@ -52,45 +48,24 @@ fi
 source "$CONFIG"
 
 : "${DEBOUNCE_SECONDS:=30}"
-: "${HOOK_VARIANT:=restart}"
 
 if [ -z "${FAMILY_NAME:-}" ]; then
     echo "Error: FAMILY_NAME is required in $CONFIG"
     exit 1
 fi
 
-case "$HOOK_VARIANT" in
-    restart)
-        TEMPLATE_DIR="$DEFAULT_TEMPLATE_DIR"
-        OUT_SUFFIX="mcp"
-        if [ -z "${DAEMON_LABELS:-}" ]; then
-            echo "Error: DAEMON_LABELS is required for HOOK_VARIANT=restart"
-            exit 1
-        fi
-        ;;
-    invalidate)
-        TEMPLATE_DIR="$SCRIPT_DIR/family-invalidate"
-        OUT_SUFFIX="invalidate-mcp"
-        for key in INVALIDATION_URL INVALIDATION_TOKEN_FILE INVALIDATION_SPOOL_DIR; do
-            if [ -z "${!key:-}" ]; then
-                echo "Error: $key is required for HOOK_VARIANT=invalidate"
-                exit 1
-            fi
-        done
-        ;;
-    *)
-        echo "Error: HOOK_VARIANT must be 'restart' or 'invalidate'"
-        exit 1
-        ;;
-esac
+TEMPLATE_DIR="$DEFAULT_TEMPLATE_DIR"
+OUT_SUFFIX="mcp"
+if [ -z "${DAEMON_LABELS:-}" ]; then
+    echo "Error: DAEMON_LABELS is required"
+    exit 1
+fi
 
 mkdir -p "$OUTPUT_DIR"
-cp "$TEMPLATE_DIR"/*.py "$OUTPUT_DIR"/ 2>/dev/null || true
 
 for tmpl in "$TEMPLATE_DIR"/*.sh.tmpl; do
     base=$(basename "$tmpl" .sh.tmpl)
     # e.g. "post-checkout-family-mcp" -> "post-checkout-kubernaut-family-mcp"
-    # or "...-invalidate-mcp" for the invalidation variant.
     out_name=${base/family-mcp/$FAMILY_NAME-$OUT_SUFFIX}
     out_name=${out_name/family-workspaces/$FAMILY_NAME-workspaces}
     out_name=${out_name/_restart-family-daemons/_restart-$FAMILY_NAME-daemons}
@@ -99,9 +74,6 @@ for tmpl in "$TEMPLATE_DIR"/*.sh.tmpl; do
         -e "s|{{FAMILY_NAME}}|$FAMILY_NAME|g" \
         -e "s|{{DAEMON_LABELS}}|${DAEMON_LABELS:-}|g" \
         -e "s|{{DEBOUNCE_SECONDS}}|$DEBOUNCE_SECONDS|g" \
-        -e "s|{{INVALIDATION_URL}}|${INVALIDATION_URL:-}|g" \
-        -e "s|{{INVALIDATION_TOKEN_FILE}}|${INVALIDATION_TOKEN_FILE:-}|g" \
-        -e "s|{{INVALIDATION_SPOOL_DIR}}|${INVALIDATION_SPOOL_DIR:-}|g" \
         "$tmpl" > "$out_path"
     chmod +x "$out_path"
     echo "Generated: $out_path"

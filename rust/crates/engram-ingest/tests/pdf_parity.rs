@@ -114,16 +114,16 @@ fn oracle_provenance_records_the_retired_python_sources() {
             "goldens must record {relative}"
         );
     }
-    for retired in ["src/engram/flows/configured.py", "src/engram/chunking.py"] {
+    for retired in [
+        "src/engram/flows/configured.py",
+        "src/engram/chunking.py",
+        "src/engram/synthesis.py",
+    ] {
         assert!(
             !root.join(retired).exists(),
-            "{retired} was removed with CocoIndex (#283)"
+            "{retired} was removed with the Python runtime (#232/#283)"
         );
     }
-    assert!(
-        root.join("src/engram/synthesis.py").exists(),
-        "synthesis.py is retained for the remaining Python tools"
-    );
 }
 
 #[test]

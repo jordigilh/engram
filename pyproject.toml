@@ -41,6 +41,8 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=9.2.0", "ruff==0.17.6", "coverage[toml]>=7.17.5"]
+# PDF parity oracle regeneration (rust/crates/engram-ingest/fixtures/pdf).
+oracle = ["pdfplumber==0.11.10"]
 
 [tool.pytest.ini_options]
 markers = [

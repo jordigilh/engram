@@ -39,7 +39,7 @@ fn corpus_provenance_is_pinned_to_pdfplumber() {
     let goldens: Goldens = serde_json::from_str(GOLDENS).expect("goldens");
     assert_eq!(
         goldens.provenance.pdfplumber, "0.11.10",
-        "pyproject.toml pins pdfplumber; regenerate the corpus with that version"
+        "the oracle extra pins pdfplumber==0.11.10; regenerate the corpus with that version"
     );
     assert!(
         goldens.cases.len() >= 8,

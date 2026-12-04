@@ -213,6 +213,24 @@ fallback, byte transparency, concurrent clients, pinned blue/green switching,
 backend refusal/timeout, listener responsiveness under a hung client, and the
 documented environment contract via the real binary.
 
+## Serena direct-daemon supervisor (`engram-serena-supervisor`)
+
+The launchd/systemd templates for project-level Serena daemons (the direct
+`8912`/`8892`/`8894` relays, and the Serena project server) wrap `uvx` in
+`engram-serena-supervisor`. The service manager stops only the top-level
+process, while `uvx` can leave its Python child and Serena can leave LSP
+children behind; the supervisor starts the command as a process-group leader,
+forwards `SIGTERM`/`SIGINT`, and reaps observed descendants (4 s grace, then
+`SIGKILL`) before exiting with the child's status.
+
+```bash
+engram-serena-supervisor /path/to/uvx --from git+https://github.com/oraios/serena@<rev> \
+  serena start-mcp-server --transport streamable-http --host 127.0.0.1 --port 8892
+```
+
+It replaces `~/.engram/scripts/serena-launchd-supervisor.py`; no Python
+runtime is required.
+
 ## Run
 
 ```bash

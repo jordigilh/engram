@@ -14,6 +14,10 @@ path = "src/lib.rs"
 name = "engram-mcp"
 path = "src/main.rs"
 
+[[bin]]
+name = "engram-serena-supervisor"
+path = "src/bin/engram-serena-supervisor.rs"
+
 [dependencies]
 async-trait = { workspace = true }
 axum = { workspace = true }

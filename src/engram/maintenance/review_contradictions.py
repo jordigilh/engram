@@ -30,16 +30,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 from engram.pending_queue import load_pending, remove_pending  # noqa: E402
 from engram.contradiction_resolution import delete_document, invalidate_memory  # noqa: E402
-
-# The generic configured flow owns the deployment-neutral retain helper. It is
-# safe to import here because it does not construct a project-specific app or
-# register project-specific ContextKeys.
-try:
-    from engram.flows import configured as _cf  # noqa: E402
-    _HAS_RETAIN = True
-except Exception as e:  # pragma: no cover - only if cocoindex deps missing
-    print(f"Note: could not import engram.flows.configured ({e}); approve will be disabled.")
-    _HAS_RETAIN = False
+from engram.hindsight_client import retain  # noqa: E402
 
 
 def _prompt(entry: dict, index: int, total: int) -> str:
@@ -78,9 +69,6 @@ def main() -> int:
             print("Rejected -- discarded, existing memory kept.")
             continue
         if choice == "a":
-            if not _HAS_RETAIN:
-                print("Cannot approve: hindsight_retain unavailable in this environment. Skipping.")
-                continue
             memory_id = entry.get("memory_id")
             old_doc_id = entry.get("document_id")
             if memory_id:
@@ -95,8 +83,8 @@ def main() -> int:
                 )
             else:
                 print("No memory_id or document_id on this entry (queued before the supersede fix) -- old memory left in place.")
-            result = _cf.hindsight_retain(
-                bank_id="shared-memory",
+            result = retain(
+                bank="shared-memory",
                 content=entry["new_statement"],
                 document_id=f"contradiction-resolved-{entry['id']}",
                 metadata={

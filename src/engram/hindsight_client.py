@@ -64,3 +64,43 @@ def recall(bank: str, query: str, max_results: int = 5, retries: int = 2) -> lis
         if isinstance(r, dict) and r.get("text") and r.get("id"):
             triples.append((r["id"], r.get("document_id"), r["text"]))
     return triples[:max_results]
+
+
+def retain(
+    bank: str,
+    content: str,
+    document_id: str,
+    timestamp: str | None = None,
+    metadata: dict | None = None,
+    tags: list[str] | None = None,
+    retries: int = 2,
+) -> dict:
+    """Retain one memory, returning the Hindsight response (empty on failure).
+
+    Moved here from the retired CocoIndex configured flow so maintenance tools
+    such as ``review_contradictions`` keep a deployment-neutral retain path.
+    """
+    import time
+
+    item = {"content": content, "document_id": document_id}
+    if timestamp:
+        item["timestamp"] = timestamp
+    if metadata:
+        item["metadata"] = metadata
+    if tags:
+        item["tags"] = tags
+    request = Request(
+        f"{HINDSIGHT_URL}/v1/default/banks/{bank}/memories",
+        data=json.dumps({"items": [item]}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    for attempt in range(retries + 1):
+        try:
+            with urlopen(request, timeout=60) as response:
+                return json.loads(response.read())
+        except (HTTPError, URLError, TimeoutError, ConnectionError) as exc:
+            if attempt < retries:
+                time.sleep(2**attempt)
+                continue
+            print(f"  [hindsight_client] retain failed for bank={bank!r} document={document_id!r}: {exc}")
+    return {}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay the synthetic fixture through CocoIndex, zvec-git, and Sense.
+"""Replay the synthetic fixture through zvec-git and Sense.
 
 The fixture truth is qualified source symbols, while the backends return
 chunks, line ranges, or package-qualified symbols. This command captures the
@@ -142,22 +142,6 @@ def _units_for_span(
         if unit.path == path and unit.start <= end and unit.end >= start
     ]
     return sorted(matches, key=lambda unit: (unit.start, unit.end, unit.unit_id))
-
-
-def _code_span(fixture: pathlib.Path, path: str, code: str) -> tuple[int, int]:
-    source = (fixture / path).read_text()
-    position = source.find(code)
-    if position >= 0:
-        start = source[:position].count("\n") + 1
-        return start, start + code.count("\n")
-
-    first_line = next((line.strip() for line in code.splitlines() if line.strip()), "")
-    if not first_line:
-        raise ReplayError(f"empty backend snippet for {path!r}")
-    for line_number, line in enumerate(source.splitlines(), 1):
-        if first_line in line:
-            return line_number, line_number
-    raise ReplayError(f"backend snippet not found in {path!r}")
 
 
 def _map_chunk(
@@ -305,51 +289,6 @@ def _run_sense(
     return rows
 
 
-def _run_cocoindex(
-    queries: list[dict[str, Any]], pg_url: str, table: str, repo_tag: str
-) -> list[dict[str, Any]]:
-    from engram.search import engram as search
-
-    # Reuse the generic search engine directly for this disposable benchmark
-    # table. The configured launcher performs the same setup from TOML in
-    # production; this script receives its database/table arguments on the
-    # command line instead.
-    search.configure_project(
-        project=repo_tag,
-        pg_url=pg_url,
-        code_table=table,
-        embedding_model=search.EMBEDDING_MODEL,
-        pattern_roots=[],
-    )
-
-    rows = []
-    for query in queries:
-        results = search.search_code(
-            query["query"],
-            limit=10,
-            mode="hybrid",
-            repo=repo_tag,
-            branch="main",
-            table=table,
-        )
-        rows.append({"id": query["id"], "query": query["query"], "results": results})
-    return rows
-
-
-def _coco_results(
-    fixture: pathlib.Path,
-    units: list[UnitSpan],
-    row: dict[str, Any],
-    repo_tag: str,
-) -> list[dict[str, Any]]:
-    ranked = []
-    for rank, result in enumerate(row["results"], 1):
-        path = _relative_path(result["filepath"], repo_tag)
-        start, end = _code_span(fixture, path, result.get("code", ""))
-        ranked.append((rank, _map_chunk(units, path, start, end)))
-    return _dedupe_results(ranked)
-
-
 def _sense_results(units: list[UnitSpan], row: dict[str, Any]) -> list[dict[str, Any]]:
     ranked = [
         (rank, _map_sense_result(units, result))
@@ -369,25 +308,21 @@ def replay(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, Any]]:
     source = dict(json.loads((fixture / "qrels.json").read_text())["source"])
     source["fixture"] = manifest["fixture_id"]
 
-    coco_rows = _run_cocoindex(queries, args.coco_pg_url, args.coco_table, args.coco_repo_tag)
     zvec_rows = _run_zvec(args.zvec_binary, args.zvec_root, queries, args.model_cache)
     sense_rows = _run_sense(
         args.sense_binary, args.sense_root, queries, manifest["language"]
     )
     by_backend = {
-        "cocoindex": {row["id"]: row for row in coco_rows},
         "zvec-git": {row["id"]: row for row in zvec_rows},
         "sense": {row["id"]: row for row in sense_rows},
     }
 
     normalized_runs = []
-    for backend in ("cocoindex", "zvec-git", "sense"):
+    for backend in ("zvec-git", "sense"):
         normalized_queries = []
         for query in queries:
             row = by_backend[backend][query["id"]]
-            if backend == "cocoindex":
-                results = _coco_results(fixture, units, row, args.coco_repo_tag)
-            elif backend == "zvec-git":
+            if backend == "zvec-git":
                 results = _zvec_results(units, row["response"])
             else:
                 results = _sense_results(units, row)
@@ -401,7 +336,6 @@ def replay(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, Any]]:
         "source": source,
         "result_limit": 10,
         "backends": {
-            "cocoindex": {"table": args.coco_table, "repo_tag": args.coco_repo_tag, "queries": coco_rows},
             "zvec-git": {"root": str(args.zvec_root), "queries": zvec_rows},
             "sense": {"root": str(args.sense_root), "queries": sense_rows},
         },
@@ -421,9 +355,6 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fixture", type=pathlib.Path, required=True)
     parser.add_argument("--output-dir", type=pathlib.Path, required=True)
-    parser.add_argument("--coco-pg-url", default="postgresql://hindsight:hindsight@localhost:5432/hindsight")
-    parser.add_argument("--coco-table", required=True)
-    parser.add_argument("--coco-repo-tag", required=True)
     parser.add_argument("--zvec-binary", type=pathlib.Path, required=True)
     parser.add_argument("--zvec-root", type=pathlib.Path, required=True)
     parser.add_argument("--model-cache", type=pathlib.Path)

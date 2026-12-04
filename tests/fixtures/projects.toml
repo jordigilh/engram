@@ -35,8 +35,6 @@ console_dir = "~/.engram/watch/kubernaut-console"
 scenarios_dir = "~/.engram/watch/kubernaut-demo-scenarios"
 transcripts_dir = "~/.cursor/projects"
 release_watch_root = "~/.engram/watch"
-cocoindex_db = "~/.engram/cocoindex.db"
-transcript_watermarks = "~/.engram/logs/cocoindex-transcript-watermarks.json"
 
 [projects.kubernaut.mental_models]
 kubernaut-issues = ["active-priorities", "known-bugs"]
@@ -105,7 +103,6 @@ osac_sp_dir = "~/.engram/watch/osac-service-provider"
 utilities_dir = "~/.engram/watch/utilities"
 shared_workflows_dir = "~/.engram/watch/shared-workflows"
 osac_dir = "~/.engram/watch/osac"
-cocoindex_db = "~/.engram/dcm-cocoindex.db"
 
 [projects.dcm.mental_models]
 dcm-docs = ["dcm-architecture", "dcm-enhancements", "dcm-api-contracts"]
@@ -133,7 +130,6 @@ workspace_prefixes = ["Users-jgil-go-src-github-com-jordigilh-engram"]
 
 [projects.engram.paths]
 repo_dir = "~/.engram/watch/engram"
-cocoindex_db = "~/.engram/engram-cocoindex.db"
 
 [projects.engram.mental_models]
 engram-docs = ["engram-architecture", "engram-operations"]
@@ -166,7 +162,6 @@ workspace_prefixes = [
 repo_dir = "~/.engram/watch/koku"
 docs_dir = "~/.engram/watch/koku/docs"
 service_operator_dir = "~/.engram/watch/koku-service-operator"
-cocoindex_db = "~/.engram/koku-cocoindex.db"
 
 [projects.koku.mental_models]
 koku-docs = ["koku-architecture", "koku-operations"]
@@ -260,7 +255,6 @@ rust = false
 org_dir = "~/.engram/watch/praxis-proxy"
 manual_docs_dir = "~/.engram/manual-docs/praxis"
 jira_keys_file = "~/.engram/scripts/jira-keys.txt"
-cocoindex_db = "~/.engram/praxis-cocoindex.db"
 
 [projects.praxis.mental_models]
 praxis-docs = ["praxis-architecture", "praxis-enhancements", "praxis-api-contracts"]
@@ -338,7 +332,6 @@ language = "go"
 
 [projects.kuadrant.paths]
 org_dir = "~/.engram/watch/Kuadrant"
-cocoindex_db = "~/.engram/kuadrant-cocoindex.db"
 
 [projects.kuadrant.mental_models]
 kuadrant-docs = ["kuadrant-architecture"]
@@ -364,7 +357,6 @@ jira_server = "https://redhat.atlassian.net"
 [projects.rhdh-plugins.paths]
 repo_dir = "~/.engram/watch/rhdh-plugins"
 boost_dir = "~/.engram/watch/rhdh-plugins/workspaces/boost"
-cocoindex_db = "~/.engram/rhdh-plugins-cocoindex.db"
 
 [projects.rhdh-plugins.mental_models]
 rhdh-plugins-docs = ["rhdh-plugins-ai-catalog-rbac-design"]

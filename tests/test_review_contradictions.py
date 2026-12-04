@@ -46,7 +46,6 @@ class TestApprove:
     def test_approve_invalidates_conflicting_memory_and_retains_new_statement(self, rc, monkeypatch):
         entry = _entry()
         monkeypatch.setattr(rc, "load_pending", lambda: [entry])
-        monkeypatch.setattr(rc, "_HAS_RETAIN", True)
 
         invalidate_calls = []
         monkeypatch.setattr(
@@ -60,7 +59,7 @@ class TestApprove:
         monkeypatch.setattr(rc, "delete_document", fail_if_called)
 
         retain_calls = []
-        monkeypatch.setattr(rc._cf, "hindsight_retain", lambda **kwargs: retain_calls.append(kwargs) or {"id": "new-doc"})
+        monkeypatch.setattr(rc, "retain", lambda **kwargs: retain_calls.append(kwargs) or {"id": "new-doc"})
 
         remove_calls = []
         monkeypatch.setattr(rc, "remove_pending", lambda entry_id: remove_calls.append(entry_id))
@@ -86,7 +85,6 @@ class TestApprove:
         entry = _entry()
         del entry["memory_id"]
         monkeypatch.setattr(rc, "load_pending", lambda: [entry])
-        monkeypatch.setattr(rc, "_HAS_RETAIN", True)
 
         def fail_if_called(*a, **k):
             raise AssertionError("invalidate_memory should not be called with no memory_id")
@@ -97,7 +95,7 @@ class TestApprove:
         monkeypatch.setattr(rc, "delete_document", lambda bank, doc_id: delete_calls.append((bank, doc_id)) or True)
 
         retain_calls = []
-        monkeypatch.setattr(rc._cf, "hindsight_retain", lambda **kwargs: retain_calls.append(kwargs) or {"id": "new-doc"})
+        monkeypatch.setattr(rc, "retain", lambda **kwargs: retain_calls.append(kwargs) or {"id": "new-doc"})
         monkeypatch.setattr(rc, "remove_pending", lambda entry_id: None)
 
         _feed_inputs(monkeypatch, "a")
@@ -113,7 +111,6 @@ class TestApprove:
         del entry["memory_id"]
         del entry["document_id"]
         monkeypatch.setattr(rc, "load_pending", lambda: [entry])
-        monkeypatch.setattr(rc, "_HAS_RETAIN", True)
 
         def fail_if_called(*a, **k):
             raise AssertionError("neither invalidate_memory nor delete_document should be called")
@@ -122,7 +119,7 @@ class TestApprove:
         monkeypatch.setattr(rc, "delete_document", fail_if_called)
 
         retain_calls = []
-        monkeypatch.setattr(rc._cf, "hindsight_retain", lambda **kwargs: retain_calls.append(kwargs) or {"id": "new-doc"})
+        monkeypatch.setattr(rc, "retain", lambda **kwargs: retain_calls.append(kwargs) or {"id": "new-doc"})
         monkeypatch.setattr(rc, "remove_pending", lambda entry_id: None)
 
         _feed_inputs(monkeypatch, "a")
@@ -131,35 +128,17 @@ class TestApprove:
         assert len(retain_calls) == 1
         assert retain_calls[0]["metadata"]["supersedes_document_id"] is None
 
-    def test_approve_disabled_when_retain_unavailable(self, rc, monkeypatch):
-        entry = _entry()
-        monkeypatch.setattr(rc, "load_pending", lambda: [entry])
-        monkeypatch.setattr(rc, "_HAS_RETAIN", False)
-
-        def fail_if_called(*a, **k):
-            raise AssertionError("invalidate_memory should not be called when retain is unavailable")
-
-        monkeypatch.setattr(rc, "invalidate_memory", fail_if_called)
-        remove_calls = []
-        monkeypatch.setattr(rc, "remove_pending", lambda entry_id: remove_calls.append(entry_id))
-
-        _feed_inputs(monkeypatch, "a")
-        rc.main()
-
-        assert remove_calls == [], "should not remove from queue if approve couldn't complete"
-
 
 class TestReject:
     def test_reject_only_removes_from_queue_no_retain_or_invalidate_call(self, rc, monkeypatch):
         entry = _entry()
         monkeypatch.setattr(rc, "load_pending", lambda: [entry])
-        monkeypatch.setattr(rc, "_HAS_RETAIN", True)
 
         def fail_if_called(*a, **k):
             raise AssertionError("reject must not call invalidate_memory or hindsight_retain")
 
         monkeypatch.setattr(rc, "invalidate_memory", fail_if_called)
-        monkeypatch.setattr(rc._cf, "hindsight_retain", fail_if_called)
+        monkeypatch.setattr(rc, "retain", fail_if_called)
 
         remove_calls = []
         monkeypatch.setattr(rc, "remove_pending", lambda entry_id: remove_calls.append(entry_id))
@@ -174,13 +153,12 @@ class TestSkip:
     def test_skip_leaves_entry_untouched(self, rc, monkeypatch):
         entry = _entry()
         monkeypatch.setattr(rc, "load_pending", lambda: [entry])
-        monkeypatch.setattr(rc, "_HAS_RETAIN", True)
 
         def fail_if_called(*a, **k):
             raise AssertionError("skip must not touch invalidate_memory, hindsight_retain, or remove_pending")
 
         monkeypatch.setattr(rc, "invalidate_memory", fail_if_called)
-        monkeypatch.setattr(rc._cf, "hindsight_retain", fail_if_called)
+        monkeypatch.setattr(rc, "retain", fail_if_called)
         monkeypatch.setattr(rc, "remove_pending", fail_if_called)
 
         _feed_inputs(monkeypatch, "s")
@@ -191,13 +169,12 @@ class TestQuit:
     def test_quit_stops_before_touching_remaining_entries(self, rc, monkeypatch):
         entries = [_entry(id="pending-1"), _entry(id="pending-2")]
         monkeypatch.setattr(rc, "load_pending", lambda: entries)
-        monkeypatch.setattr(rc, "_HAS_RETAIN", True)
 
         def fail_if_called(*a, **k):
             raise AssertionError("quit must not touch invalidate_memory, hindsight_retain, or remove_pending")
 
         monkeypatch.setattr(rc, "invalidate_memory", fail_if_called)
-        monkeypatch.setattr(rc._cf, "hindsight_retain", fail_if_called)
+        monkeypatch.setattr(rc, "retain", fail_if_called)
         monkeypatch.setattr(rc, "remove_pending", fail_if_called)
 
         _feed_inputs(monkeypatch, "q")

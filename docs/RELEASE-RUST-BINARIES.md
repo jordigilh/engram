@@ -2,8 +2,8 @@
 
 GitHub Releases publish standalone builds of the native Engram gateway binaries
 (`engram-mcp`, `engram-ingest`, `engram-proxy`). They are built on native GitHub
-runners and are **not** container images; the Quay image remains the Python
-gateway and is not extended by this release.
+runners and are **not** container images. The old Python gateway image was
+removed with the Python runtime in #308.
 
 Source of truth for the release process:
 [`.github/workflows/release-rust-binaries.yml`](../.github/workflows/release-rust-binaries.yml).

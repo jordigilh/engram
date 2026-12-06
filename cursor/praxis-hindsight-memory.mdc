@@ -129,7 +129,7 @@ the indicated bank or call the indicated tool BEFORE writing code or proposing a
 ## Data freshness
 
 The `praxis-docs` and `praxis-issues` banks are continuously updated
-via CocoIndex incremental sync. Recalled doc/issue content is live — trust it
+via native engram-ingest incremental sync. Recalled doc/issue content is live — trust it
 without re-reading source files unless the task requires verifying current state.
 
 ## Rust code: three-tier code guidance

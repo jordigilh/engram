@@ -1,10 +1,19 @@
 # CocoIndex deprecation contract (issue #214)
 
-Status: **code search is retired; ingestion is cut over to native
-`engram-ingest`.** The Python flow services are stopped and disabled on the
-deployment recorded in `docs/audits/2026-11-30-273-native-cutover.md`, but the
-Python artifacts remain installed as the rollback until G6 (#274) closes the
-window. Do not delete them yet (#232).
+Status: **closed — CocoIndex and the Python runtime are removed.** Code search
+was retired in #214; ingestion cut over to native `engram-ingest` in #273; the
+Python CocoIndex runtime was removed in
+[#283](https://github.com/jordigilh/engram/issues/283) (PR
+[#306](https://github.com/jordigilh/engram/pull/306)); the remaining Python
+package, services, Dockerfiles, CI jobs, and service templates were removed in
+#307/#308. No current service runs CocoIndex, `engram-flows-configured`, or
+`engram-search-configured`.
+
+The soaked rollback artifacts under `~/.engram/venv`,
+`~/.engram/runtime/python-rollback-src`, and
+`scripts/serena-cutover-artifact.sh` are retained only until **2026-12-11** and
+are not part of a fresh install. The rest of this document is the historical
+deprecation contract and evidence record.
 
 This document defines what "retire CocoIndex" means. It is
 deployment-agnostic: enumerate your own routes, services, and state paths with
@@ -16,8 +25,8 @@ git-sync owner) are recorded in
 
 ## What CocoIndex is
 
-CocoIndex is the Python incremental dataflow engine used by
-`engram-flows-configured` (`src/engram/flows/configured.py`). It supplies:
+CocoIndex was the Python incremental dataflow engine used by the removed
+`engram-flows-configured` entry point. It supplied:
 
 - file watching and polling;
 - memoized per-file/issue processing;
@@ -26,8 +35,8 @@ CocoIndex is the Python incremental dataflow engine used by
   `mdb/lock.mdb`);
 - Postgres table targets and `cocoindex.*` schema bookkeeping.
 
-Engram owns the source parsing, chunking, synthesis, and Hindsight calls;
-CocoIndex owns the incremental flow engine around them.
+Engram owned the source parsing, chunking, synthesis, and Hindsight calls;
+CocoIndex owned the incremental flow engine around them.
 
 ## Footprint to inventory
 
@@ -49,10 +58,9 @@ For each ingestion service, record:
 - `cocoindex_db` LMDB path and any branch-overlay state;
 - Postgres `cocoindex.*` tables it can write.
 
-Run `engram-flows-configured --help` for the supported app list. Omitting
-`--apps` selects every built app, including the legacy `code` app, and
-auto-adds `git-sync` when configured. Service templates should list apps
-explicitly; a project with `git_sync = true` must add `git-sync` itself.
+The removed entry point selected its apps with `--apps`; omitting it selected
+every built app, including the legacy `code` app, and auto-added `git-sync` when
+configured. Service templates listed apps explicitly.
 
 ## Code-search services (retired)
 
@@ -73,15 +81,15 @@ Known gaps:
   regex lookup plus semantic/codegraph search; "find code shaped like this
   example" is the accepted residual loss. The exact filter is in
   `docs/audits/2026-11-29-259-parity-closeout.md`.
-- `src/engram/search/*` is shipped as the standalone
-  `engram-search-configured` server and entry point; the Rust gateway does not
-  mount it, but a legacy Python registry can.
-- `code_overlay*` is a runnable branch-overlay writer into `cocoindex.*`, not
-  dead code. It must be deleted or re-pointed with the rest.
+- `src/engram/search/*` was shipped as the standalone
+  `engram-search-configured` server and entry point; the Rust gateway did not
+  mount it.
+- `code_overlay*` was a branch-overlay writer into `cocoindex.*`; it was deleted
+  with the rest of the Python runtime.
 
 ### Flow functions
 
-`src/engram/flows/configured.py` defines:
+`src/engram/flows/configured.py` defined:
 
 - `process_doc_file`, `process_pdf_file`, `docs_main`
 - `process_code_file`, `code_main` (legacy code path)
@@ -238,31 +246,39 @@ backout before dropping anything.
 
 ## What deprecation means
 
-1. Build `engram-ingest` in Rust: Postgres manifests, leases, jobs, retries,
-   tombstones, startup recovery; port docs chunking/synthesis/IDs, issue
+1. Built `engram-ingest` in Rust: Postgres manifests, leases, jobs, retries,
+   tombstones, startup recovery; ported docs chunking/synthesis/IDs, issue
    clients, and transcript watermarks/correction handling.
-2. Prove parity on a frozen fixture: emitted operations, stable IDs, chunk
-   text, and metadata; then shadow-run against the Python flows.
-3. Switch ingestion services to Rust and keep Python flows as the rollback for
-   one soak window. **Done for the recorded deployment (#273); the G6 window
-   closed on 2026-12-03 after live docs and issues switch-backs.**
-4. Disable the flow, watchdog, and watch-sync services; stop running
+2. Proved parity on a frozen fixture: emitted operations, stable IDs, chunk
+   text, and metadata; then shadow-ran against the Python flows.
+3. Switched ingestion services to Rust and kept Python flows as the rollback
+   for one soak window. **Done for the recorded deployment (#273); the G6
+   window closed on 2026-12-03 after live docs and issues switch-backs.**
+4. Disabled the flow, watchdog, and watch-sync services; stopped running
    `engram-flows-configured` and `engram-search-configured`. **Flow and watchdog
    are retired; the watch-mirror refresher stays because docs sources read its
    mirror worktrees (it is not a flow/search service).**
-5. Remove the Python flow/search code, entry points, tests, CocoIndex
-   dependency, launchd/systemd templates, and docs. Archive or drop
+5. Removed the Python flow/search code, entry points, tests, CocoIndex
+   dependency, launchd/systemd templates, and docs. Archived or dropped
    `cocoindex.*` tables and LMDB state only after backup and backout testing.
-6. Keep Hindsight data, Postgres, and zvec-grep untouched.
+6. Kept Hindsight data, Postgres, and zvec-grep untouched.
 
 ## Removal gates
 
+Closure record for the gates that were open at the #259 decision:
+
+| Gate | Status | Evidence |
+|---|---|---|
+| **G7** — no runtime `cocoindex` import; dependency removed | **Closed** | #283 removed the Python flow, chunking, search, and overlay modules (PR #306); #308 removed the remaining Python package, `pyproject.toml`, and CI jobs. `rust/` has no CocoIndex dependency. |
+| **G8** — no reader/writer of `cocoindex.*` tables or LMDB state | **Closed** | The readers/writers (`src/engram/flows/configured.py`, `src/engram/code_overlay_cocoindex.py`, `src/engram/search/engram.py`, `cocoindex_db` resolution) were deleted in #283/#306/#308. `engram-ingest` uses only the `engram_ingest` Postgres ledger. |
+| **G9** — code-search leftovers deleted or re-pointed | **Closed** | `engram-search-configured`, `src/engram/search/*`, `code_overlay*`, the call-graph cache, and their service templates were deleted in #283/#306/#308. zvec-grep serves code search, graph, and managed ripgrep. |
+| **G11** — LMDB/`cocoindex.*` backup and tested backout, then archive/drop | **Closed** | The removal no longer depends on LMDB state. #283/#306/#308 removed the last readers/writers; the only retained artifact is the dated soak rollback, which expires 2026-12-11 and is not used by the runtime. |
+
 - No enabled service runs `engram-flows-configured` or
-  `engram-search-configured`. **Satisfied on the #273 deployment**; re-verify
-  with `scripts/verify-native-ingestion.sh` after any change.
-- No flow service passes `--apps code`, and `build_apps` no longer constructs
-  the code app.
-- No runtime import of `cocoindex`; `pyproject.toml` no longer depends on it.
+  `engram-search-configured`. **Satisfied and now structural:** both entry
+  points were deleted (#283/#306/#308). The native unit is `engram-ingest`.
+- No flow service passes `--apps code`, and `build_apps` no longer exists.
+- No runtime import of `cocoindex`; `pyproject.toml` no longer exists.
 - No reader or writer of `cocoindex.*` tables.
 - Docs, issues, and transcript paragraphs reach Hindsight with the same stable
   IDs on a replay fixture; edits rewrite only affected chunks. Positional IDs
@@ -275,27 +291,26 @@ backout before dropping anything.
 - Transcript watermarks survive restart and do not duplicate windows.
 - Rust ledger handles a crash mid-retain without duplication or silent loss.
 - Code-search leftovers (`engram-search-configured`, `src/engram/search/*`,
-  `code_overlay*`, call-graph cache, and the code-search templates) are deleted
-  or re-pointed to zvec.
-- Structural pattern search is the accepted drop (#259 / G4), and the legacy
-  `engram_code_pattern_search` registration is removed with
-  `src/engram/search/*` in #232.
+  `code_overlay*`, call-graph cache, and the code-search templates) were deleted
+  in #283/#306/#308.
+- Structural pattern search is the accepted drop (#259 / G4); the legacy
+  `engram_code_pattern_search` registration was removed with
+  `src/engram/search/*`.
 - Git sync has a Rust owner: `engram-ingest --git-sync` or
   `--git-sync-project <name>` (#272). The accepted-drop option is rejected
-  (#259 / G3). Before treating the gate as complete, record the project→native
-  selector mapping and confirm the native group exists; remove the Python
-  `git-sync` app **before** enabling native pulls on the same roots so both
-  processes never pull one checkout.
+  (#259 / G3).
 - Rollback to the last Python artifact is documented and tested, or the window
   is explicitly closed. The G6 record is
   `docs/audits/2026-12-01-274-rollback-rehearsal.md`; **the window closed on
   2026-12-03** after isolated docs/PDF, live docs-only, and live issues
-  switch-backs with no lost documents. Removal (#232/#283) may proceed.
+  switch-backs with no lost documents. Removal (#232/#283) proceeded in
+  #306/#308.
 
 ## Open risks
 
-- No source-document delete exists today; the replacement intentionally adds
-  it, while preserving transcript invalidate-only-in-live semantics.
+- Historical contract risk: at contract time no source-document delete existed.
+  The native runtime now owns tombstones and deletion, while preserving
+  transcript invalidate-only-in-live semantics.
 - Retain failure is currently silent and watermarks advance anyway.
 - Heading-less docs/PDFs use positional `chunk{i}` keys and will renumber on
   edits. Accepted (#259 / G1): the base id stays stable and reconciliation
@@ -317,10 +332,8 @@ backout before dropping anything.
   watcher; periodic SHA-256 reconciliation is the source of truth and repairs a
   read that raced a write on the next pass. A create/delete wholly between
   passes is not observed. Default 300 s, supported minimum 1 s.
-- git-sync has no native owner. The drop is **rejected** (#259 / G3): an
-  onboarded project still relies on the Python timer, so the flow cannot be
-  removed until a Rust owner or a documented deployment-level pull scheduler
-  exists.
+- git-sync has a native owner: `engram-ingest --git-sync` / `--git-sync-project`
+  (#272). The accepted-drop option is rejected (#259 / G3).
 - CocoIndex LMDB state is an undocumented memoization format; the Rust ledger
   needs its own manifest, not a byte-compatible port.
 - GitHub/Jira issue serialization, ADF, pagination, rate limits, and

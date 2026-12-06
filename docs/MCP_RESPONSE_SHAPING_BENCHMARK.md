@@ -1,5 +1,8 @@
 # MCP Response Shaping Benchmark
 
+> **Historical spike.** The spike module referenced below was removed with the
+> Python package in #308. This is a findings record, not runnable code.
+
 ## Scope
 
 This report documents a disabled response-shaping spike in

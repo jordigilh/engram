@@ -16,12 +16,13 @@
 ## Prerequisites
 
 - macOS (tested on Mac Studio M2 Max, 32GB RAM)
-- Python 3.14 (`uv` manages this automatically, or `brew install python@3.14`)
-- [uv](https://docs.astral.sh/uv/) — fast Python package manager (`curl -LsSf https://astral.sh/uv/install.sh | sh`)
-- [gh](https://cli.github.com/) — GitHub CLI for issues ingestion (`brew install gh && gh auth login`)
+- [Rust 1.88+](https://rustup.rs/) when building from source, or install the
+  prebuilt `engram-mcp`, `engram-ingest`, and `engram-proxy` binaries from
+  [GitHub Releases](RELEASE-RUST-BINARIES.md)
+- Hindsight `0.10.0` in its own Python environment (third-party; step 4)
+- [gh](https://cli.github.com/) — GitHub CLI for issue streams (`brew install gh && gh auth login`)
 - [jq](https://jqlang.github.io/jq/) — JSON processor for MCP hook (`brew install jq`)
-- `pip install cocoindex==1.2.0` (or `uv pip install cocoindex==1.2.0`) — incremental ingestion engine for docs, issues, and transcripts
-- Code search runs on the zvec-grep daemon (`:7999`); CocoIndex is ingestion-only.
+- Code search runs on the zvec-grep daemon (`:7999`)
 - Google Cloud SDK (`gcloud`) with Application Default Credentials configured
 - Vertex AI API enabled on your GCP project
 - Claude models enabled on Vertex AI (Haiku 4.5 + Sonnet 4.6)
@@ -94,9 +95,9 @@ file; see [`INSTALL-linux.md`](INSTALL-linux.md).
 
 By default `hindsight-api` starts, stops, and health-checks its own embedded
 Postgres (`pg0`) as part of its own process lifecycle. This is fine for a
-quick single-user trial, but on a machine running CocoIndex too (which shares
-this same Postgres instance/database for its pgvector tables — see
-`defaults.pg_dsn` in `~/.engram/projects.toml`) and running `hindsight-api` as an unattended
+quick single-user trial, but on a machine running `engram-ingest` too (which
+shares this same Postgres instance/database for its native ledger and zvec
+index state — see `defaults.pg_dsn` in `~/.engram/projects.toml`) and running `hindsight-api` as an unattended
 launchd service (step 5), it couples Postgres's uptime to two independent
 failure modes that have nothing to do with Postgres itself: a `pg0` liveness
 check that can false-positive on a stale/reused PID, and any future script
@@ -144,9 +145,8 @@ This sources `~/.engram/config.env` and runs the native `hindsight-api` binary.
 
 For production, install as a launchd service (auto-start on login, auto-restart
 on crash). First install the shared env wrapper — **every** launchd plist that
-runs a process needing LLM config (`hindsight-api`, `engram-nightly-learn`,
-`engram-flows-configured`, and `prefilter-shadow-trial.py`) launches through
-this wrapper
+runs a process needing LLM config (`hindsight-api` and the optional
+`hindsight-blue-green-restart.sh` job) launches through this wrapper
 instead of having deployment-specific credentials or project IDs baked into
 the plist:
 
@@ -173,7 +173,7 @@ not as a single service — this is what lets the nightly heap-reclaim restart
 and swap script, then install all three plists (proxy + both colors):
 
 ```bash
-ln -sf "$(pwd)/src/engram/pipeline/hindsight_proxy.py" ~/.engram/hindsight-proxy.py
+install -m 0755 /usr/local/bin/engram-proxy ~/.engram/bin/engram-proxy
 ln -sf "$(pwd)/hindsight-blue-green-restart.sh" ~/.engram/hindsight-blue-green-restart.sh
 mkdir -p ~/.engram/state
 
@@ -258,63 +258,59 @@ customize it — see [Customizing the Rule](#customizing-the-rule) below.
 
 Because this copy step is manual, the deployed `~/.cursor/rules/hindsight-memory.mdc`
 and this repo's `cursor/hindsight-memory.mdc` can silently drift apart if one is
-edited without the other. After editing either copy, check they're still in sync:
+edited without the other. The old `check-rule-sync.py` drift checker was removed
+with the Python package in #308; redeploy the canonical file after editing it.
+
+## 9. Install the native Engram binaries
+
+Build from source, or install the verified release assets (see
+[`RELEASE-RUST-BINARIES.md`](RELEASE-RUST-BINARIES.md)):
 
 ```bash
-python3 check-rule-sync.py          # reports drift, exit 1 if any
-python3 check-rule-sync.py --fix    # copies canonical -> deployed on drift
+cargo build --manifest-path rust/Cargo.toml --release --locked \
+  -p engram-mcp -p engram-ingest -p engram-proxy
+mkdir -p ~/.engram/bin
+install -m 0755 rust/target/release/engram-mcp ~/.engram/bin/
+install -m 0755 rust/target/release/engram-ingest ~/.engram/bin/
+install -m 0755 rust/target/release/engram-proxy ~/.engram/bin/
+~/.engram/bin/engram-mcp --version
+~/.engram/bin/engram-ingest --version
+~/.engram/bin/engram-proxy --version
 ```
 
-## 9. Install the engram package
+The Rust gateway owns Serena supervision; there is no Python supervisor to
+install. Configure `[instances.*.backends.serena]` in
+`~/.engram/runtime/native-instances.toml` as shown in
+[`NEW_PROJECT_SETUP.md`](NEW_PROJECT_SETUP.md#8a-optional-native-repo-families-only-give-every-family-repo-full-readwrite-via-the-rust-serena-supervisor).
 
-Everything under `src/engram/` (shared modules, the configuration-driven
-CocoIndex flow/search adapters, the learning pipeline, maintenance scripts) is a real, pip-
-installable package now — one editable install replaces the old per-module
-symlinking (`correction_gate.py`, `contradiction_resolution.py`,
-`project_scope.py`, and a `spike/` path hack are no longer symlinked
-individually; they're just importable as `engram.*` from anywhere once
-installed):
-
-```bash
-uv venv ~/.engram/venv --python 3.14
-uv pip install --python ~/.engram/venv/bin/python -e .
-uv pip install --python ~/.engram/venv/bin/python 'google-cloud-aiplatform>=1.38'
-```
-
-This generates the console scripts used by the launchd templates:
-`engram-flows-configured`,
-`engram-nightly-learn`, and the shared service entry points. Manual tools such
-as reports and backfills can be run as
-`python3 -m engram.<subpackage>.<module>`.
-
-Install the repository-owned process supervisor used by the Serena LaunchAgents
-and verify that the deployed copy is present before loading those plists:
-
-```bash
-mkdir -p ~/.engram/scripts
-install -m 0644 scripts/serena-launchd-supervisor.py \
-  ~/.engram/scripts/serena-launchd-supervisor.py
-test -r ~/.engram/scripts/serena-launchd-supervisor.py
-```
-
-The launchd templates intentionally reference this installed copy so a
-package-manager wrapper cannot outlive launchd and leave an orphaned Serena
-process holding its port.
-
-Project source paths and transcript prefixes are deployment settings. Add them
-to `~/.engram/projects.toml`; do not edit `project_scope.py` or add path
-environment variables for a new project.
+The soaked rollback artifact under `~/.engram/venv`,
+`~/.engram/runtime/python-rollback-src`, and
+`scripts/serena-cutover-artifact.sh` remains only until **2026-12-11**. It is
+not installed or needed on a fresh deployment.
 
 ## 10. Schedule always-on services with launchd
 
-The Hindsight service and the configuration-driven CocoIndex flow are the
-always-on services. Retain and triage maintenance are intentionally on-demand;
-do not enable the legacy hourly/nightly learning plists by default. Mental
-models are generated by the agent from recalled evidence and stored with the
-manual mental-model writer; the gateway does not expose Hindsight's LLM-backed
-reflection tools.
+The always-on services are Hindsight, `engram-proxy`, `engram-mcp`, native
+`engram-ingest` per project, and the zvec-grep daemon. Retain and triage
+maintenance are intentionally on-demand; there is no Python learning or flow
+job. Mental models are generated by the agent from recalled evidence and stored
+with the manual mental-model writer; the gateway does not expose Hindsight's
+LLM-backed reflection tools.
 
-The native zvec-grep daemon (`io.vectorize.zvec-grep-native`) is the third
+Install the gateway and ingestion jobs from their templates:
+
+```bash
+# Gateway
+sed "s|__HOME__|$HOME|g" launchd/io.vectorize.engram-mcp.plist \
+  > ~/Library/LaunchAgents/io.vectorize.engram-mcp.plist
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/io.vectorize.engram-mcp.plist
+
+# Ingestion (one job per project)
+scripts/engram-ingest-cutover.sh --project <project> --enable \
+  --python-already-retired
+```
+
+The native zvec-grep daemon (`io.vectorize.zvec-grep-native`) is another
 always-on service. It runs on zg's default home (`$HOME/.zvec-grep`) and
 deliberately does not set `ZVEC_GREP_HOME`, so every CLI caller reaches the same
 daemon. Install and verify it with `engram-zvec-grep-native install` /
@@ -322,19 +318,28 @@ daemon. Install and verify it with `engram-zvec-grep-native install` /
 
 ## 11. Ingest project documentation (Knowledge RAG)
 
-Documentation is owned by the project's configured CocoIndex flow. For a new project, use
-the [backfill-before-live checklist](NEW_PROJECT_SETUP.md#install-backfill-and-start-the-flow)
-or run the configured flow with `--mode backfill --apps docs`; do not use a
-standalone importer for the normal deployment path.
+Documentation is owned by the project's native `engram-ingest` service. Add the
+project table and `[[projects.<project>.sources]]` entries to
+`~/.engram/projects.toml`, then run a one-shot backfill before relying on the
+resident service:
+
+```bash
+~/.engram/bin/engram-ingest run \
+  --project <project> --config ~/.engram/projects.toml \
+  --once --drain-timeout 120
+```
+
+`--once` exits non-zero if a source was skipped or guarded, so a mounted-root
+typo cannot look like a clean backfill. Do not use a standalone importer for
+the normal deployment path.
 
 ## 12. Ingest issues (Knowledge RAG)
 
-Issue ingestion is now owned by each project's CocoIndex flow. The complete
-GitHub/Jira configuration, credential setup, immediate backfill, LaunchAgent
-startup, and verification procedure is documented in
-[`ISSUE_INGESTION.md`](ISSUE_INGESTION.md).
-
-Do not use the retired standalone importer for a CocoIndex-managed project.
+Issue ingestion is owned by the same native `engram-ingest` service. Configure
+`[[projects.<project>.issue_sources]]` (GitHub, Jira, discussions, or boards)
+and provider tokens, then follow
+[`ISSUE_INGESTION.md`](ISSUE_INGESTION.md) for the one-shot backfill, service
+installation, and verification procedure.
 
 ## 13. Create mental models (Knowledge Graph)
 
@@ -367,116 +372,62 @@ chmod +x ~/.cursor/hooks/log-mcp-calls.sh
 sed "s|__HOME__|$HOME|g" cursor/hooks.json > ~/.cursor/hooks.json
 ```
 
-## 16. CocoIndex Setup (macOS launchd)
+## 16. Native ingestion Setup (macOS launchd)
 
-CocoIndex replaces legacy batch importers with continuous, incremental sync for
-docs, issues, and transcripts. Code search is zvec-grep.
-
-### Install CocoIndex into the Engram venv
-
-```bash
-uv pip install --python ~/.engram/venv/bin/python cocoindex==1.2.0
-```
-
-`pdfplumber` (PDF text extraction) rides along as a transitive dependency of
-`cocoindex` at this point, but the generic configured flow can ingest
-manually-curated PDFs for supplementary project-overview files dropped in
-`~/.engram/manual-docs/<project>/` and does
-`import pdfplumber` directly, so pin it explicitly rather than relying on an
-undeclared transitive dependency:
-
-```bash
-uv pip install --python ~/.engram/venv/bin/python pdfplumber
-```
+Native `engram-ingest` replaces the retired Python/CocoIndex flows for docs,
+PDFs, issues, discussions, boards, and transcripts. Code search is zvec-grep.
 
 ### Configure and backfill
 
-The launchd templates invoke the installed configuration-driven
-`engram-flows-configured` console script directly; no flow symlinks are
-needed. Configure source paths in
-`~/.engram/projects.toml`, run a backfill, then install the matching
-continuous-sync plist. For a new project, use
-[`NEW_PROJECT_SETUP.md`](NEW_PROJECT_SETUP.md).
-
-### Configure source directories
-
-Copy `docs/projects.toml.example` to `~/.engram/projects.toml` and configure the
-`[projects.kubernaut.paths]` table:
-
-```toml
-[projects.kubernaut]
-issues_repos = [
-  "jordigilh/kubernaut",
-  "jordigilh/kubernaut-operator",
-  "jordigilh/kubernaut-console",
-  "jordigilh/kubernaut-demo-scenarios",
-  "jordigilh/kubernaut-docs",
-]
-issues_poll_seconds = 300
-
-[projects.kubernaut.paths]
-docs_dir = "~/.engram/watch/kubernaut-docs/docs"
-code_dir = "~/go/src/github.com/jordigilh/kubernaut"
-```
-
-Keep `~/.engram/config.env` for service credentials and Hindsight runtime
-settings; repository paths and project routing belong in `projects.toml`.
-
-### Run initial backfill
+Copy [`projects.toml.example`](projects.toml.example) to
+`~/.engram/projects.toml`, add one `[projects.<project>]` table plus a
+`[[projects.<project>.sources]]` record for each repository/workspace, then run
+a one-shot backfill:
 
 ```bash
-~/.engram/venv/bin/engram-flows-configured --project kubernaut --config ~/.engram/projects.toml --mode backfill
+~/.engram/bin/engram-ingest run \
+  --project <project> --config ~/.engram/projects.toml \
+  --once --drain-timeout 120
 ```
 
-This processes all existing docs, issues, code, and transcripts. Subsequent runs
-use delta processing (only changed content is re-ingested).
+This processes all existing docs, PDFs, and transcript sources. A second run
+reconciles by content hash and re-emits only changed documents. The default
+scan interval is 300 seconds; `git_sync = true` opts a project into native
+pulls when the service passes `--git-sync-project`.
 
-### Install launchd plist (continuous sync)
+Issue streams are configured in the same file with
+`[[projects.<project>.issue_sources]]`; see
+[`ISSUE_INGESTION.md`](ISSUE_INGESTION.md).
 
-On Linux, use the `engram-cocoindex.service` systemd unit from
-[`INSTALL-linux.md`](INSTALL-linux.md#8-schedule-the-always-on-ingestion-service)
-instead of installing this launchd plist.
+### Install the launchd service (continuous sync)
 
 ```bash
-sed "s|__HOME__|$HOME|g" launchd/io.vectorize.cocoindex.service.plist \
-  > ~/Library/LaunchAgents/io.vectorize.cocoindex.service.plist
-
-launchctl load ~/Library/LaunchAgents/io.vectorize.cocoindex.service.plist
+scripts/engram-ingest-cutover.sh --project <project> --enable \
+  --python-already-retired
 ```
+
+The helper installs `~/.engram/run-engram-ingest.sh`, renders
+`~/Library/LaunchAgents/io.vectorize.engram-ingest.<project>.plist`, and
+bootstraps it. Use `--render-only` to inspect the rendered unit first. On Linux,
+use the same helper; it renders
+`~/.config/systemd/user/engram-ingest-<project>.service`.
 
 ### Verify
 
 ```bash
-# Check configured flow activity
-grep "Starting\|Fetched\|poll:" ~/.engram/logs/cocoindex-stderr.log | tail -10
-
-# Check issues + PRs are fully indexed
-grep "Fetched.*from" ~/.engram/logs/cocoindex-stderr.log | tail -5
+launchctl print "gui/$(id -u)/io.vectorize.engram-ingest.<project>"
+tail -20 ~/.engram/logs/engram-ingest-<project>-stderr.log
 ```
 
-You should see the configured docs/code/issues apps starting and issue poll
-cycles completing with the full count of issues + PRs. Transcripts remain an
-explicitly selectable on-demand app under the cost policy. See
-[CocoIndex Operations](COCOINDEX.md) for monitoring and troubleshooting details.
+You should see the startup reconciliation summary, per-source scan results, and
+per-stream issue poll results. See
+[`ISSUE_INGESTION.md`](ISSUE_INGESTION.md) for stream-specific failures.
 
-> **Call-graph tools**: every onboarded project's search MCP server also
-> exposes `--blast-radius`/`--shortest-path`/`--cluster` (structural
-> call-graph queries) alongside `--query`/`--pattern` above -- no extra setup
-> needed, they reuse the same live checkout. kubernaut specifically caches
-> its (larger, slower-to-build) graph in Postgres rather than rebuilding on
-> every call, using the `defaults.pg_dsn` connection already configured
-> above -- no new service to install. See
-> [CocoIndex Operations](COCOINDEX.md#graphify-inspired-call-graph-queries) for why Postgres
-> was chosen over a dedicated cache service, and for kubernaut's
-> `main`/`release-vX.Y` branch-scoping behavior.
-
-> **Onboarding additional projects**: use the configuration-driven
-> `engram-flows-configured` entrypoint with a
-> new table in `~/.engram/projects.toml`. Do not add project modules,
-> pyproject entrypoints, symlinks, or source-code registry branches. Render
-> the generic launchd template for the deployment service. See
-> [NEW_PROJECT_SETUP.md](NEW_PROJECT_SETUP.md) for the full walkthrough,
-> including the lighter tag-scoped-recall variant.
+> **Onboarding additional projects**: add a table to
+> `~/.engram/projects.toml` and render the generic native service. Do not add
+> project modules, Python entrypoints, symlinks, or source-code registry
+> branches. See [NEW_PROJECT_SETUP.md](NEW_PROJECT_SETUP.md) for the full
+> walkthrough.
 
 ## 17. Install the OpenCode/OpenChamber plugin
 
@@ -525,74 +476,30 @@ rule, or hook configuration.
 After restarting the OpenCode/OpenChamber host, open a new chat. The agent
 should now call `recall_memory` before responding.
 
-To manually test a maintenance run:
+To inspect current usage and ingestion health:
 
 ```bash
-~/.engram/venv/bin/engram-nightly-learn
+tail -20 ~/.engram/logs/gateway-calls.jsonl
+tail -20 ~/.engram/logs/engram-ingest-<project>-stderr.log
 ```
 
-Check results:
-
-```bash
-cat ~/.engram/logs/$(date +%Y-%m-%d).json | python3 -m json.tool
-```
-
-Generate an effectiveness report:
-
-```bash
-python3 -m engram.maintenance.report          # last 7 days
-python3 -m engram.maintenance.report --days 30  # last 30 days
-python3 -m engram.maintenance.report --json     # machine-readable
-```
-
-See [METRICS.md](METRICS.md) for full details on what's tracked and how to
-interpret the results.
-
----
+See [METRICS.md](METRICS.md) for the current log fields and the historical
+effectiveness definitions. The Python `engram-nightly-learn` and
+`engram.maintenance.report` commands no longer exist.
 
 ## Running the Test Suite
 
-The `tests/` directory has a `pytest` regression suite covering the shared
-modules (`engram.correction_gate`, `engram.contradiction_resolution`,
-`engram.project_scope`), the `engram.hindsight_client` recall client,
-`engram.maintenance.review_contradictions`'s approve/reject/skip/quit flow,
-and the core retain logic in `engram.pipeline.nightly_learn` and the configured
-flow. Added 2026-07-13 after three real bugs shipped to
-production in one session with zero automated coverage catching any of them
-(see [FINDINGS.md](FINDINGS.md)).
-
-Install the `dev` extra into the same venv the production scripts run under
-(this is the same `pip install -e .` from step 9, plus `pytest`/`ruff`):
+The runtime is Rust. Run the workspace gates from the repository root:
 
 ```bash
-uv pip install --python ~/.engram/venv/bin/python -e ".[dev]"
+cargo fmt --manifest-path rust/Cargo.toml --all --check
+cargo clippy --manifest-path rust/Cargo.toml --all-targets --locked -- -D warnings
+cargo test --manifest-path rust/Cargo.toml --all --locked
 ```
 
-Run the suite:
-
-```bash
-~/.engram/venv/bin/python3 -m pytest tests/ -m "not integration" -v
-```
-
-The suite is fully offline — every LLM call (Haiku classification, Sonnet
-contradiction check), Hindsight API call, and CocoIndex file-watch is mocked
-via `pytest`'s `monkeypatch` fixture, so it runs in well under a second and
-never touches your live `~/.engram/` data or costs any tokens. `conftest.py`
-provides fixtures (`nightly_learn`, `cocoindex_flows`, `review_contradictions`,
-`purge_script`, etc.) that import the corresponding `engram.*` package modules
-directly — no `sys.path` hacks needed since `engram` is a real installed
-package. CI (`.github/workflows/ci.yml`) runs this same suite plus
-`ruff check .` on every push/PR.
-
-### Integration tests (`tests/integration/`)
-
-A second, opt-in tier under `tests/integration/` runs against a real
-Postgres+pgvector container (via Podman) rather than mocks — see
-[`tests/integration/README.md`](../tests/integration/README.md) for setup
-and the `-m integration` invocation. Excluded from the command above by
-`-m "not integration"`; CI runs it as a separate `integration-tests` job
-against a service container. Never point it at the shared dev Postgres on
-`localhost:5432`.
+The Postgres-backed `engram-ingest` harnesses need a disposable database whose
+name contains `test`; see [`rust/crates/engram-ingest/README.md`](../rust/crates/engram-ingest/README.md).
+CI runs the same Rust gates plus the Bun plugin suite.
 
 ---
 
@@ -605,8 +512,9 @@ tail -50 ~/.engram/logs/hindsight-stderr.log
 ```
 
 ### Recall returns empty results
-The memory bank needs at least one retained item. Run `engram-nightly-learn`
-manually or retain a test memory.
+The memory bank needs at least one retained item. Run
+`engram-ingest run --project <project> --once`, or retain a test memory through
+the Hindsight API.
 
 ### Retain fails with "Could not resolve project_id"
 Ensure `defaults.gcp_project` is set in `~/.engram/projects.toml`, or set
@@ -671,7 +579,7 @@ curl -s http://localhost:8888/health | python3 -m json.tool
 ## Customizing the Rule
 
 The included `hindsight-memory.mdc` rule is tailored for kubernaut (a Go operator
-project with CocoIndex search and gateway-provided Serena). Adapt it for your own project
+project with zvec-grep search and gateway-provided Serena). Adapt it for your own project
 by copying one of the ready-made examples below and tweaking the domain triggers.
 
 ### Ready-made examples
@@ -682,11 +590,11 @@ already wired in:
 
 | Example | Stack | File |
 |---------|-------|------|
-| Go operator | Go, K8s, CRDs, Serena, CocoIndex | [`cursor/examples/go-operator.mdc`](../cursor/examples/go-operator.mdc) |
-| Python web app | Python, Django/Flask/FastAPI, CocoIndex | [`cursor/examples/python-web.mdc`](../cursor/examples/python-web.mdc) |
-| Rust systems | Rust, unsafe, traits, crates, CocoIndex | [`cursor/examples/rust-systems.mdc`](../cursor/examples/rust-systems.mdc) |
-| TypeScript/React | TS, React, components, hooks, CocoIndex | [`cursor/examples/typescript-react.mdc`](../cursor/examples/typescript-react.mdc) |
-| Minimal | Any stack (language-agnostic), CocoIndex | [`cursor/examples/minimal.mdc`](../cursor/examples/minimal.mdc) |
+| Go operator | Go, K8s, CRDs, Serena, zvec-grep | [`cursor/examples/go-operator.mdc`](../cursor/examples/go-operator.mdc) |
+| Python web app | Python, Django/Flask/FastAPI, zvec-grep | [`cursor/examples/python-web.mdc`](../cursor/examples/python-web.mdc) |
+| Rust systems | Rust, unsafe, traits, crates, zvec-grep | [`cursor/examples/rust-systems.mdc`](../cursor/examples/rust-systems.mdc) |
+| TypeScript/React | TS, React, components, hooks, zvec-grep | [`cursor/examples/typescript-react.mdc`](../cursor/examples/typescript-react.mdc) |
+| Minimal | Any stack (language-agnostic), zvec-grep | [`cursor/examples/minimal.mdc`](../cursor/examples/minimal.mdc) |
 
 **To install an example:**
 
@@ -714,7 +622,7 @@ the kubernaut project:
    conventions
 4. **Code search via zvec-grep** — directs the agent to use `zvec_grep_search`
    for semantic code exploration (finding code by concept/meaning) instead of
-   relying on Grep/SemanticSearch. CocoIndex is ingestion-only.
+   relying on Grep/SemanticSearch. engram-ingest is ingestion-only.
 5. **Phase-based triggers** — recall the right bank or call `zvec_grep_search`
    when transitioning to a new phase (planning, testing, API design, debugging,
    code exploration, refactoring)
@@ -755,9 +663,10 @@ launchctl unload ~/Library/LaunchAgents/io.vectorize.hindsight.service-blue.plis
 launchctl unload ~/Library/LaunchAgents/io.vectorize.hindsight.service-green.plist
 launchctl unload ~/Library/LaunchAgents/io.vectorize.hindsight.proxy.plist
 launchctl unload ~/Library/LaunchAgents/io.vectorize.hindsight.restart.plist
-launchctl unload ~/Library/LaunchAgents/io.vectorize.cocoindex.service.plist
+launchctl unload ~/Library/LaunchAgents/io.vectorize.engram-mcp.plist
+launchctl unload ~/Library/LaunchAgents/io.vectorize.hindsight.*.plist
 rm ~/Library/LaunchAgents/io.vectorize.hindsight.*.plist
-rm ~/Library/LaunchAgents/io.vectorize.cocoindex.*.plist
+rm ~/Library/LaunchAgents/io.vectorize.engram-*.plist
 
 # Remove only the native zvec-grep plist this tool installed. Its state,
 # workspaces.json, backups and indexes are preserved; the command prints them.

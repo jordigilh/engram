@@ -3,19 +3,25 @@
 Detailed design documentation for Engram. For an overview of what this project
 does and why, see the [root README](../README.md).
 
-> **Migration status (2026-11-24):** only the client-facing gateway is Rust
-> (`engram-mcp`, `:8898`); Python remains the rollback. Serena,
-> CocoIndex/search, Python ingestion, the Hindsight proxy, and flows are still
-> Python. The runtime is not fully migrated; final code removal is tracked in
-> [#232](https://github.com/jordigilh/engram/issues/232). Port `:8896`
-> references below describe the pre-cutover topology.
+> **Runtime status (2026-12-06):** the Engram runtime is Rust-only.
+> `engram-mcp` (:8898) is the gateway and per-workspace Serena supervisor,
+> `engram-proxy` (:8888) owns the Hindsight front door, `engram-ingest` handles
+> docs/issues/PDF/transcripts, and `engram-serena-supervisor` manages Serena
+> workspaces. zvec-grep and Postgres remain services; Hindsight and Serena are
+> third-party. The Python package, services, Dockerfiles, CI jobs, and service
+> templates were removed in #307/#308, and CocoIndex was removed in #283. The
+> soaked Python rollback under `~/.engram/venv`,
+> `~/.engram/runtime/python-rollback-src`, and
+> `scripts/serena-cutover-artifact.sh` remains available only until
+> **2026-12-11**; it is not a fresh-install path. Text below that mentions
+> `:8896`, CocoIndex, or Python services is historical and labelled as such.
 
 ## Contents
 
 - [How It Works](#how-it-works)
 - [Key Design Decisions](#key-design-decisions)
 - [Architecture](#architecture)
-- [Hindsight vs. CocoIndex vs. zvec-grep vs. Serena: Division of Labor](#hindsight-vs-cocoindex-vs-zvec-grep-vs-serena-division-of-labor)
+- [Hindsight vs. engram-ingest vs. zvec-grep vs. Serena: Division of Labor](#hindsight-vs-engram-ingest-vs-zvec-grep-vs-serena-division-of-labor)
 - [Red Hat Chai Bot and Fullsend Research](REDHAT_CHAI_BOT_RESEARCH.md)
 - [Semantic Code Intelligence: Findings and Pilot Decision](SEMANTIC_CODE_INTELLIGENCE.md)
 - [Knowledge Graph and Mental Models](#knowledge-graph-and-mental-models)
@@ -56,21 +62,18 @@ flowchart LR
 
 ### Data Freshness
 
-With CocoIndex integration, each configured project's docs and issues banks are
-continuously fresh — CocoIndex runs as a KeepAlive service, detects
-source changes via delta processing, and re-ingests only the modified content.
-This replaces legacy batch importers with sub-hour staleness for docs/issues.
-Code freshness now comes from zvec-grep's on-query workspace refresh. Some live
-deployments still run CocoIndex's legacy code ingestion app, which writes its
-own pgvector table, but no gateway route reads that table or serves code search
-from it; CocoIndex is not a code-search backend.
+Each configured project's docs and issues banks are kept fresh by the native
+`engram-ingest` service: it polls issue sources, reconciles docs and PDFs by
+content hash, and re-ingests only what changed. Code freshness comes from
+zvec-grep's on-query workspace refresh; nothing in the runtime writes or reads
+a CocoIndex code table.
 
 | Source | Previous Model | Current Model | Target Freshness |
 |--------|---------------|---------------|------------------|
-| Docs | Legacy batch importer | CocoIndex file-watching (instant) | < 1 hour |
-| Issues + PRs | Legacy batch importer | CocoIndex polling every 5 min (all items) | < 5 minutes |
-| Code | Not indexed | zvec-grep workspace indexing; gateway searches refresh on demand | < 5 minutes |
-| Transcripts | Manual maintenance run | CocoIndex file-watching (instant) | < 1 hour |
+| Docs | Legacy batch importer | `engram-ingest` periodic hash reconciliation | Scan interval (default 5 minutes) |
+| Issues + PRs | Legacy batch importer | `engram-ingest` polling every 5 min (all configured items) | < 5 minutes |
+| Code | Not indexed | zvec-grep workspace indexing; gateway searches refresh on demand | On query |
+| Transcripts | Manual maintenance run | `engram-ingest` deterministic transcript scan | Scan interval (default 5 minutes) |
 
 ---
 
@@ -86,23 +89,20 @@ graph TB
         engram_mcp["one Engram MCP route"]
     end
 
-    subgraph gateway["Engram gateway (:8898 Rust; Python rollback only)"]
-        relay["Route + backend aggregation"]
-        serena["Serena backend"]
+    subgraph gateway["Engram Rust runtime"]
+        relay["engram-mcp :8898 — route + backend aggregation"]
+        serena["Serena supervisor (per workspace)"]
         code_mcp["zvec-grep code search"]
+        ingest["engram-ingest (docs/issues/PDF/transcripts)"]
     end
 
     subgraph engram["Hindsight (:8888)"]
-        proxy["engram-hindsight-proxy (:8888, never restarts)"]
-        api["FastAPI server (blue/green, internal :18888/:18889)"]
+        proxy["engram-proxy :8888 (never restarts)"]
+        api["Hindsight API (blue/green, internal :18888/:18889)"]
         pg["Embedded Postgres (pg0)"]
         emb["MPS/ONNX embeddings"]
         rerank["Local reranker"]
         litellm["LiteLLM"]
-    end
-
-    subgraph cocoindex_engine["CocoIndex (ingestion)"]
-        coco_flows["engram-flows-configured --project <project>"]
     end
 
     subgraph vertex["Optional LLM backend"]
@@ -113,8 +113,7 @@ graph TB
         proxy_plist["proxy.plist (KeepAlive, never restarted)"]
         svc["service-blue/green.plist (KeepAlive)"]
         restart_plist["restart.plist (1 AM, blue/green swap)"]
-        maintenance_plist["optional maintenance job"]
-        coco_plist["cocoindex.plist (KeepAlive)"]
+        ingest_plist["engram-ingest.<project>.plist (KeepAlive)"]
     end
 
     client --> engram_mcp
@@ -130,11 +129,8 @@ graph TB
     proxy_plist --> proxy
     svc --> api
     restart_plist -->|"health-checked swap, never 8888 downtime"| svc
-    maintenance_plist --> nightly_script["engram-nightly-learn"]
-    coco_plist --> coco_flows
-    nightly_script --> api
-    coco_flows --> pg
-    coco_flows -->|"retain API"| api
+    ingest_plist --> ingest
+    ingest -->|"retain API"| api
 ```
 
 ### Components
@@ -142,31 +138,24 @@ graph TB
 | Component | Location | Purpose |
 |-----------|----------|---------|
 | Project source | `<your-clone>/engram/` | Code pushed to GitHub |
-| Deployment config | `~/.engram/projects.toml` | Paths, repositories, banks, index policy, and project routes (never committed) |
+| Deployment config | `~/.engram/projects.toml` | Paths, repositories, banks, issue streams, and ingestion policy (never committed) |
 | Runtime secrets | `~/.engram/config.env` | Credentials and LLM/runtime secrets (never committed) |
-| Hindsight process | `~/.engram/hindsight-venv/bin/hindsight-api` or Podman Quadlet | Native macOS service or containerized Linux service |
+| Hindsight process | `~/.engram/hindsight-venv/bin/hindsight-api` or Podman Quadlet | Third-party memory service, native macOS or containerized Linux |
 | MCP config | OpenCode plugin + `~/.engram/opencode.json` | Derives the project route and connects to the unified Engram gateway |
-| Serena | [oraios/serena](https://github.com/oraios/serena) behind the gateway | Type-aware code intelligence — `find_symbol`/`find_referencing_symbols`/`get_symbols_overview`/diagnostics, backed by the real per-language LSP (`gopls`/`pyright`/`rust-analyzer`/`typescript-language-server`) — see [Division of Labor](#hindsight-vs-cocoindex-vs-zvec-grep-vs-serena-division-of-labor) below |
+| Serena | [oraios/serena](https://github.com/oraios/serena) behind the gateway | Type-aware code intelligence — `find_symbol`/`find_referencing_symbols`/`get_symbols_overview`/diagnostics, backed by the real per-language LSP — see [Division of Labor](#hindsight-vs-engram-ingest-vs-zvec-grep-vs-serena-division-of-labor) below |
 | Behavioral rule | `cursor/examples/*.mdc` or the OpenCode plugin | Instructs the agent to recall and follow project methodology |
 | Example rules | `cursor/examples/*.mdc` | Ready-made rules for Go, Python, Rust, TypeScript, minimal |
-| Learning job | `engram-nightly-learn` | Processes transcripts, extracts patterns |
-| Doc/issue ingestion | `engram-flows-configured --project <project>` | Continuous docs/issues ingestion through the configured flow |
+| Doc/issue/transcript ingestion | `engram-ingest` (Rust) | Native docs, PDF, issue, discussion, board, and transcript ingestion |
 | Mental models | `docs_manual_mental_model` / `issues_manual_mental_model` | Store complete agent-generated Markdown replacements |
-| Memory triage | `python -m engram.pipeline.triage_memories` | On-demand cleanup of low-value memories (ephemeral, stale, duplicate) |
-| Memory recovery | `python -m engram.maintenance.recover_memories` | One-time full reprocessing of all transcripts to rebuild the bank |
-| Effectiveness report | `python -m engram.maintenance.report` | Metrics aggregation, token analysis, mental model stats |
-| Dashboard generator | `python -m engram.pipeline.generate_dashboard` | Auto-updates `docs/DASHBOARD.md` from daily reports |
-| MCP hook | `cursor/hooks.json` + `hooks/log-mcp-calls.sh` | Real-time MCP call logging with hit/miss |
-| CocoIndex flows | `engram-flows-configured --project <project>` | Incremental ingestion for docs, issues, and transcripts (ingestion-only) |
+| MCP hook | `cursor/hooks.json` + `cursor/hooks/log-mcp-calls.sh` | Optional real-time MCP call logging with hit/miss |
 | Code search | zvec-grep daemon behind the gateway | Semantic/structural code search, call graph, code graph, and managed ripgrep over per-workspace indexes |
-| Gateway | Runtime image/native gateway | Sole client-facing MCP route; aggregates Hindsight, zvec-grep, Serena, and optional backends |
-| Hindsight proxy | `engram-hindsight-proxy` | Sole owner of port 8888; blue/green API restarts happen behind it |
-| Service plists | `~/Library/LaunchAgents/io.vectorize.hindsight.service-{blue,green}.plist` | KeepAlive + RunAtLoad; exactly one active at a time, bound to an internal port (18888/18889) |
-| Restart plist | `~/Library/LaunchAgents/io.vectorize.hindsight.restart.plist` | 1 AM: runs `hindsight-blue-green-restart.sh` — health-checked blue/green swap, not a raw `pkill` |
-| Maintenance plist | Optional deployment-local launchd job | Only when an operator deliberately schedules maintenance |
-| CocoIndex plist | `~/Library/LaunchAgents/io.vectorize.cocoindex.service.plist` | KeepAlive continuous sync |
+| Gateway | `engram-mcp` (Rust) | Sole client-facing MCP route; aggregates Hindsight, zvec-grep, Serena, and optional backends |
+| Hindsight proxy | `engram-proxy` (Rust) | Sole owner of port 8888; blue/green API restarts happen behind it |
+| Service plists | `~/Library/LaunchAgents/io.vectorize.hindsight.*` and `io.vectorize.engram-*` | KeepAlive native services |
+| Restart plist | `~/Library/LaunchAgents/io.vectorize.hindsight.restart.plist` | 1 AM: runs `hindsight-blue-green-restart.sh` — health-checked blue/green swap |
+| Ingestion plist | `~/Library/LaunchAgents/io.vectorize.engram-ingest.<project>.plist` | KeepAlive native ingestion for one project |
 | Persistent storage | `~/.pg0/instances/hindsight/data/` | PostgreSQL data (survives reboots) |
-| Logs | `~/.engram/logs/` | Daily JSON reports + recall-signals.jsonl |
+| Logs | `~/.engram/logs/` | Gateway calls, ingestion logs, and recall signals |
 
 ### Memory Banks
 
@@ -179,49 +168,52 @@ graph TB
 
 ---
 
-## Hindsight vs. CocoIndex vs. zvec-grep vs. Serena: Division of Labor
+## Hindsight vs. engram-ingest vs. zvec-grep vs. Serena: Division of Labor
 
-> **Code-search migration (issue #210):** CocoIndex is now ingestion-only for
-> docs, issues, and transcripts. Code search, structural pattern search,
-> call-graph queries, and code-graph queries are served by zvec-grep. The
-> CocoIndex comparisons below describe its earlier code-search role and remain
-> for historical context.
+> **Current topology.** CocoIndex was removed in #283. Docs, issues, PDFs, and
+> transcripts are ingested by the Rust `engram-ingest` service; code search,
+> structural search, and graph queries are served by zvec-grep; Serena remains
+> the live LSP authority. The CocoIndex comparison below is historical.
 
-Hindsight, CocoIndex, zvec-grep, and Serena sit at different layers and their
-capabilities barely overlap — they are complementary, not substitutable for
-one another. The one-line version: **Hindsight remembers** (distilled facts
-and decisions across sessions), **CocoIndex ingests** (keeps the docs/issues
-corpus fresh), **zvec-grep finds code** (semantic search, structural shape,
-and graph queries over fresh per-workspace indexes), and **Serena knows and
-edits** (exact, type-resolved facts about the code as it exists *right now*,
-via the real compiler/language server, plus refactors applied through that
-same compiler-level understanding — no memory, no search-by-concept, just
-ground truth and safe edits for a symbol you already know the name or
-position of).
+Hindsight, engram-ingest, zvec-grep, and Serena sit at different layers and
+their capabilities barely overlap — they are complementary, not substitutable
+for one another. The one-line version: **Hindsight remembers** (distilled facts
+and decisions across sessions), **engram-ingest keeps the corpus fresh**
+(docs/issues/transcripts into Hindsight), **zvec-grep finds code** (semantic
+search, structural shape, and graph queries over fresh per-workspace indexes),
+and **Serena knows and edits** (exact, type-resolved facts about the code as it
+exists *right now*, via the real compiler/language server, plus refactors
+applied through that same compiler-level understanding — no memory, no
+search-by-concept, just ground truth and safe edits for a symbol you already
+know the name or position of).
 
 ### Current division of labor
 
 | Layer | Owns | Serves |
 |-------|------|--------|
 | **Hindsight** | `shared-memory`, `<project>-docs`, `<project>-issues` banks | `recall` — semantic vector search plus local reranker over distilled facts and mental models |
-| **CocoIndex** | Docs/issues/transcript ingestion only | Calls Hindsight's `retain` API; no code route |
+| **engram-ingest** | Docs/PDF, issue, discussion, board, and transcript ingestion | Calls Hindsight's `retain` API; no code route |
 | **zvec-grep** | Per-workspace code indexes | `zvec_grep_search`, `zvec_grep_rg`, `search_for_pattern`, `zvec_grep_callgraph_*`, `zvec_grep_codegraph_*` |
 | **Serena** | No persisted index | LSP-backed `find_symbol`, references, diagnostics, rename, and body replacement against the live checkout |
 
-### Historical: pre-#210 CocoIndex code-search role
+### Historical: CocoIndex in the pre-#283 stack
+
+> The following comparison describes the retired Python/CocoIndex stack. It is
+> kept as history and is not an installation or operations guide.
 
 None can substitute for the other two — each closes a different gap in what
 makes an agent's context both fresh and correct:
 
-- **CocoIndex — keeps the corpus fresh, continuously.** Docs, code,
+- **CocoIndex — kept the corpus fresh, continuously.** Docs, code,
   issues/PRs, and transcripts all drift constantly under a real repo;
-  CocoIndex notices immediately (filesystem watching for docs/code/
+  CocoIndex noticed immediately (filesystem watching for docs/code/
   transcripts, 5-minute GitHub polling for issues/PRs) instead of waiting
-  for a manual batch. For docs/issues/transcripts, it hands what changed to
-  Hindsight's `retain` API, so distilled memory is never far behind the
-  source. For code, it's fully self-contained — owns the configured project
-  pgvector code table and serves hybrid search, structural pattern search, and
-  call-graph extraction/clustering directly. No LLM anywhere in this layer.
+  for a manual batch. For docs/issues/transcripts, it handed what changed to
+  Hindsight's `retain` API, so distilled memory was never far behind the
+  source. For code, it owned a project pgvector code table and served hybrid
+  search, structural pattern search, and call-graph extraction/clustering
+  directly. No LLM anywhere in that layer. `engram-ingest` now owns the
+  ingestion half natively; zvec-grep owns the code half.
 - **Hindsight — remembers and forgets on purpose.** Raw facts
   (many arriving fresh via CocoIndex) are worth little on their own —
   Hindsight turns a messy correction exchange into a durable, generalized
@@ -273,7 +265,7 @@ Hindsight has no visibility into that data at all. Serena is independent of
 *both* — it has no stored index or `retain`/ingestion step; the gateway invokes
 it live against the checkout through its own MCP tool surface
 (`find_symbol`/`find_referencing_symbols`/etc., see
-[NEW_PROJECT_SETUP.md](NEW_PROJECT_SETUP.md#code-intelligence)).
+[NEW_PROJECT_SETUP.md](NEW_PROJECT_SETUP.md#7-choose-your-code-intelligence-backend)).
 
 **Could one replace another?** No, not cleanly in any direction:
 
@@ -307,7 +299,7 @@ it live against the checkout through its own MCP tool surface
   states this explicitly: Serena/gopls-style LSP tools and CocoIndex's
   structural search are "complementary... not a replacement" for each other.
 
-The short version: CocoIndex is the freshness + structural-indexing layer in
+The historical short version: CocoIndex was the freshness + structural-indexing layer in
 front of three of Hindsight's banks, plus a fully independent hybrid/structural
 search engine for the one content type (code) that needs AST-aware chunking
 and exact-identifier matching Hindsight was never built to do. Serena sits
@@ -330,7 +322,7 @@ missed-reference risk) for renames and edits.
 flowchart LR
     subgraph public["GitHub (public)"]
         start["start.sh"]
-        maintenance["engram-nightly-learn"]
+        maintenance["engram-ingest"]
         docs["docs/"]
         example["config.env.example"]
         hook[".githooks/pre-commit"]
@@ -436,6 +428,11 @@ angles (behavior vs. docs vs. issues).
 
 ## How Correction Detection Works
 
+> **Historical:** this section describes the retired Python
+> `engram-nightly-learn` job. The current `engram-ingest` transcript path uses
+> the deterministic regex detector and retain-only resolver described in
+> [COCOINDEX.md](COCOINDEX.md).
+
 The `engram-nightly-learn` job scans agent transcripts (`.jsonl` files) for user
 messages that indicate the assistant made a mistake. It uses targeted regex
 patterns:
@@ -490,36 +487,24 @@ launchctl load ~/Library/LaunchAgents/io.vectorize.hindsight.service-blue.plist
 
 ### Transcript-based recovery (rebuild from source)
 
-If the memory bank is corrupted or suffers data loss, it can be rebuilt from
-agent transcripts — the authoritative source of truth:
+Agent transcripts remain the authoritative source of truth. The native
+`engram-ingest` runtime replays configured transcript windows with stable IDs
+and Postgres watermarks; a fresh transcript bank converges on the same stable
+document IDs instead of creating duplicates. The old Python
+`engram.maintenance.recover_memories` command was removed with the Python
+package in #308; it is not available.
 
-```bash
-# Dry-run: show how many learning windows would be recovered
-python3 -m engram.maintenance.recover_memories
+To force a rebuild, use a restorable Postgres backup first. If no backup exists,
+replay the configured transcript source with `engram-ingest` after clearing the
+target bank's transcript state, following your deployment's normal backup and
+change-control procedure.
 
-# Full recovery: reprocess all transcripts
-python3 -m engram.maintenance.recover_memories --apply
+### Memory triage (historical, on-demand)
 
-# Limit to last 30 days
-python3 -m engram.maintenance.recover_memories --apply --max-age 30
-```
-
-The recovery script:
-1. Backs up existing `watermarks.json` and `retained-hashes.json`
-2. Resets both to force full reprocessing
-3. Scans all transcripts for corrections and instructions
-4. Re-extracts learning windows via Haiku extraction
-5. Restores watermarks so the next maintenance run resumes normally
-
-This is slower than a database restore (each window goes through LLM extraction)
-but works even when no database backup exists. The cost is approximately the
-same as a fresh install's first maintenance run (~$0.02 per window via Haiku 4.5).
-
-### Memory triage (on-demand cleanup)
-
-The maintenance pipeline includes a triage phase that removes low-value memories
-(ephemeral narration, stale snapshots, near-duplicates) to keep retrieval
-relevant. See [Metrics — Memory Triage](METRICS.md#memory-triage) for details.
+The retired Python maintenance pipeline included a triage phase that removed
+low-value memories. It is not part of the Rust runtime. See
+[Metrics — Memory Triage](METRICS.md#historical-memory-triage) for the
+historical design record.
 
 ---
 
@@ -528,8 +513,9 @@ relevant. See [Metrics — Memory Triage](METRICS.md#memory-triage) for details.
 - **[Project Overview](../README.md)** — what Engram is, quick start, cost summary
 - **[Installation Guide](INSTALL.md)** — full setup from prerequisites to verification
 - **[Customizing the Rule](INSTALL.md#customizing-the-rule)** — adapt the behavioral rule for your project (Python, Rust, etc.)
-- **[CocoIndex Operations](COCOINDEX.md)** — flow catalog, running modes, monitoring, troubleshooting
-- **[Metrics and Monitoring](METRICS.md)** — observability, effectiveness tracking, report interpretation
+- **[CocoIndex history](COCOINDEX.md)** — historical note on the retired Python ingestion engine
+- **[Issue Ingestion](ISSUE_INGESTION.md)** — native issue streams with `engram-ingest`
+- **[Metrics and Monitoring](METRICS.md)** — current observability plus the retired measurement guide
 - **[Effectiveness Dashboard](DASHBOARD.md)** — metrics trend, updated by maintenance runs
 - **[Research Findings](FINDINGS.md)** — index of empirical results, incidents, and lessons learned; entries live in per-month files under `findings/` as of 2026-08-03
 - **[Red Hat Chai Bot and Fullsend Research](REDHAT_CHAI_BOT_RESEARCH.md)** — public research on Chai Bot, Fullsend memory, and the deterministic agent harness

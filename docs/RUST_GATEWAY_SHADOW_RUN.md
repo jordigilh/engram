@@ -1,5 +1,9 @@
 # Rust gateway shadow run (issue #224)
 
+> **Historical comparison.** The Python gateway used as the shadow reference
+> was removed in #308. These results are evidence only; there is no Python
+> shadow run to repeat.
+
 Date: 2026-11-24
 Registry: `~/.engram/runtime/native-instances.toml` (22 projects)
 Python: `engram-gateway --config native-instances.toml --port 8896`

@@ -1,5 +1,9 @@
 # #273 native ingestion cutover (G5)
 
+> **Historical audit record.** The Python/CocoIndex commands and paths below
+> describe the deployment at the audit date. The Python runtime was removed in
+> #307/#308; use the current Rust docs for operations.
+
 Date: 2026-11-30
 Scope: issue #273 / #259 G5 deployment gate; parent removal tracker #232.
 Basis: preflight and live cutover on the deployment that runs this checkout.

@@ -91,7 +91,7 @@ the indicated bank or call the indicated tool BEFORE writing code or proposing a
 
 ## Data freshness
 
-The `hindsight-docs` bank is continuously updated via CocoIndex incremental
+The `hindsight-docs` bank is continuously updated via native engram-ingest incremental
 sync. Recalled doc content is live — trust it without re-reading source files
 unless the task requires verifying current state.
 

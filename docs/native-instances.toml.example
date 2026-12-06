@@ -78,15 +78,9 @@ liveness_cache_s = 30
 # Python multiplex artifact, then replace the supervisor block above with the
 # `url` relay form in docs/native-instances.python-rollback.toml.example.
 # Remove command/args/allowed_roots before adding url; defining both is a
-# startup error.
+# startup error. The soak window closes 2026-12-11; this path is not part of a
+# fresh install.
 
-# A shadow backend is optional. Its source_roots are deployment-local because
-# they authorize which local workspaces may be used for comparisons. A
-# configured Git checkout also covers its registered linked Git worktrees;
-# non-Git aggregate roots still need an exact allowed_roots entry.
-#
-# A shadow backend compares a CocoIndex reference response with the primary
-# engine. The gateway's shadow comparison parses the shadow as CocoIndex
-# output, so there is no supported shadow reference now that CocoIndex code
-# search is retired. Do not configure a zvec-grep-to-zvec-grep shadow until the
-# gateway can parse a zvec-grep reference response.
+# Do not configure a shadow backend. The old shadow comparison parsed a
+# CocoIndex reference response, and CocoIndex was removed in #283 with no
+# supported replacement. The gateway serves zvec-grep results directly.

@@ -135,7 +135,7 @@ the indicated bank or call the indicated tool BEFORE writing code or proposing a
 ## Data freshness
 
 The `koku-docs` and `koku-issues` banks are continuously updated
-via CocoIndex incremental sync. Recalled doc/issue content is live — trust it
+via native engram-ingest incremental sync. Recalled doc/issue content is live — trust it
 without re-reading source files unless the task requires verifying current state.
 
 ## Serena: per-workspace Rust supervisor serves koku (Python) and koku-service-operator (Go)

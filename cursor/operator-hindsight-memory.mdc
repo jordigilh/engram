@@ -28,7 +28,7 @@ with its originating repo, so scope your queries explicitly:
 
 - **Own-repo work** (this is most tasks): pass `tags: ["kubernaut-operator"]`
   on `recall` calls to `hindsight-docs`, and pass
-  `repo: "kubernaut-operator"` to `cocoindex_search`. This narrows results to
+  `repo: "kubernaut-operator"` to `zvec_grep_search`. This narrows results to
   this repo's own CRDs, controllers, and reconciliation code instead of
   blending in console/core/scenario noise.
 - **Upstream/cross-repo triage** (e.g. "did core change something that broke
@@ -66,25 +66,25 @@ Rationale: empirical data shows 61% of corrections occur in the second half of
 sessions. Re-recalling counteracts context loss from summarization and prevents
 late-session mistakes.
 
-## Code search: use `cocoindex_search` tool
+## Code search: use `zvec_grep_search` tool
 
-The MCP server **user-cocoindex-code** provides a tool named **`cocoindex_search`**.
+The MCP server **zvec-grep** provides a tool named **`zvec_grep_search`**.
 Call it with `{"query": "your search terms", "limit": 10}`.
 
-Use `cocoindex_search` when:
-- You need to find code by concept: `cocoindex_search(query="how does the operator reconciliation loop work")`
-- You need to locate an identifier: `cocoindex_search(query="ParseConfig")`
+Use `zvec_grep_search` when:
+- You need to find code by concept: `zvec_grep_search(query="how does the operator reconciliation loop work")`
+- You need to locate an identifier: `zvec_grep_search(query="ParseConfig")`
 - You want to understand a subsystem before modifying it
 - You need to find callers or dependents of a function/type
 
-Prefer `cocoindex_search` over Grep/SemanticSearch when searching by meaning.
+Prefer `zvec_grep_search` over Grep/SemanticSearch when searching by meaning.
 Use Grep only when you need exact regex matching.
 
 ## Multi-branch code search (2026-08-10)
 
 The code index additionally covers `release/v1.5` and `release/v1.6` mirrors
 of kubernaut, kubernaut-operator, and kubernaut-console (docs/issues stay
-main-only, unaffected). `cocoindex_search`/`cocoindex_pattern_search`
+main-only, unaffected). `zvec_grep_search`/`search_for_pattern`
 auto-detect which release line your current workspace belongs to -- either a
 checked-out `release/vX.Y` branch, or (the common case) a feature/fix branch
 inside a dedicated per-release-line clone directory like `kubernaut-operator-v1.5`
@@ -132,9 +132,9 @@ Call `recall` again if:
 | Debugging/troubleshooting | hindsight-issues | known bugs, past failures, related issues |
 | Pipeline monitoring | hindsight | pipeline monitoring protocol, must-gather RCA, confidence gates |
 | Implementation complete (final gate) | hindsight | GA readiness audit, multi-dimensional review, authoritative validation |
-| Exploring unfamiliar code | `cocoindex_search` | semantic search for the feature/subsystem being investigated |
-| Understanding blast radius | `cocoindex_search` | what depends on the function/type being changed |
-| Refactoring / renaming | `cocoindex_search` | all references and callers of the target symbol |
+| Exploring unfamiliar code | `zvec_grep_search` | semantic search for the feature/subsystem being investigated |
+| Understanding blast radius | `zvec_grep_search` | what depends on the function/type being changed |
+| Refactoring / renaming | `zvec_grep_search` | all references and callers of the target symbol |
 
 These are NOT optional. When you transition into one of these phases, recall
 the indicated bank or call the indicated tool BEFORE writing code or proposing a plan.
@@ -153,7 +153,7 @@ the indicated bank or call the indicated tool BEFORE writing code or proposing a
 ## Data freshness
 
 The `hindsight-docs` and `hindsight-issues` banks are continuously updated
-via CocoIndex incremental sync. Recalled doc/issue content is live — trust it
+via native engram-ingest incremental sync. Recalled doc/issue content is live — trust it
 without re-reading source files unless the task requires verifying current state.
 
 ## Right-size the payload for narrow queries (`max_tokens`)
@@ -183,12 +183,12 @@ Use the right tool for the right question:
 
 - **gopls** — precise type info, symbol references, diagnostics. Use for
   "what is the type of X?", "who implements interface Y?", "what errors exist?"
-- **`cocoindex_search`** — semantic code search by meaning. The tool is on the
-  `user-cocoindex-code` MCP server. Call it with `{"query": "...", "limit": 10}`.
+- **`zvec_grep_search`** — semantic code search by meaning. The tool is on the
+  `zvec-grep` MCP server. Call it with `{"query": "...", "limit": 10}`.
   Use for "where do we handle CRD reconciliation?", "how does the operator controller work?",
   "what functions touch this data?"
-- **`cocoindex_pattern_search`** — structural (by-example) code search, on the
-  same `user-cocoindex-code` MCP server. Call it with
+- **`search_for_pattern`** — structural (by-example) code search, on the
+  same `zvec-grep` MCP server. Call it with
   `{"pattern": "func \\NAME(\\(A*\\)) error", "language": "go", "repo": "kubernaut-operator"}`.
   Use for "find every function shaped like X" (a signature, not a
   name/concept) -- purely syntactic, no type resolution or find-references;
@@ -197,8 +197,8 @@ Use the right tool for the right question:
 - **hindsight** — past mistakes, conventions, behavioral patterns about code.
   Use for "how should I structure this test?", "what was corrected before?"
 
-Prefer gopls for precise lookups, `cocoindex_search` for semantic exploration,
-`cocoindex_pattern_search` for structural shape queries, and hindsight for
+Prefer gopls for precise lookups, `zvec_grep_search` for semantic exploration,
+`search_for_pattern` for structural shape queries, and hindsight for
 behavioral context. Do not redundantly call all of these for the same
 question.
 

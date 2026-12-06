@@ -1,5 +1,9 @@
 # #274 native-to-Python ingestion rollback rehearsal (G6)
 
+> **Historical audit record.** The Python/CocoIndex commands and paths below
+> describe the deployment at the audit date. The Python runtime was removed in
+> #307/#308; use the current Rust docs for operations.
+
 Date: 2026-12-01
 Scope: issue #274 / #259 G6; dependency #273 (G5 cutover); removal tracker #232.
 Status: **windows closed on 2026-12-03.** Runbook committed; isolated

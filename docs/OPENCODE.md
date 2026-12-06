@@ -83,13 +83,11 @@ the plugin keeps its behavioral hooks but does not invent an MCP endpoint. An
 explicit config entry must include `oauth: false`.
 
 Point the entry at the client-facing gateway: `127.0.0.1:8898` on a native
-install (`engram-mcp`). `127.0.0.1:8896`
-belongs to the legacy container front door from the pre-cutover topology. A
+install (`engram-mcp`). The two-gateway `:8896` container front door was part of
+the retired runtime image and has no supported build or deployment path. A
 session whose `engram` entry targets a port with no listener does not surface a
 connection error a person can act on: the client drops the whole `engram` tool
-namespace, and recall, retain, symbol and zvec tools simply disappear. Use 8896
-only while deliberately fronting through the published runtime image, and
-repoint the entry when that image is stopped.
+namespace, and recall, retain, symbol and zvec tools simply disappear.
 
 For a standalone repository whose directory name matches a registered gateway
 route, the release artifact can be used with zero repository mappings. Keep the
@@ -471,7 +469,7 @@ Without `branchRoutes`, the plugin deliberately keeps the exact directory-name
 route and never invents a route the gateway may not expose. Codex users can use
 `scripts/engram-codex`, which applies the equivalent route as a per-invocation
 `-c` override. Set `ENGRAM_CODEX_BRANCH_ROUTES` to a comma-separated mapping
-such as `main=project,release/vX.Y=project-vX.Y`; see [Runtime Image](RUNTIME_IMAGE.md#branch-aware-codex).
+such as `main=project,release/vX.Y=project-vX.Y`; see [Runtime Image](RUNTIME_IMAGE.md).
 
 ## Gateway
 
@@ -479,17 +477,14 @@ The client-facing gateway is the native `engram-mcp` service on
 `127.0.0.1:8898`. Per-project
 `mcp.servers.engram` entries point there.
 
-`127.0.0.1:8896` is the legacy container front door (the published runtime
-image) from the pre-cutover topology. It is not the default for native installs, and pointing a
-client at it is only correct while that container is running. Because a failed
-MCP connection removes the namespace rather than reporting an error, a stopped
-front door looks like "Engram is broken" with no tool to ask. Before changing a
-port in a client config, confirm a listener exists on the port that config
+The retired `:8896` container front door is not part of the current topology.
+Because a failed MCP connection removes the namespace rather than reporting an
+error, a wrong port looks like "Engram is broken" with no tool to ask. Before
+changing a client config, confirm a listener exists on the port that config
 actually uses:
 
 ```sh
 lsof -nP -iTCP:8898 -sTCP:LISTEN   # native gateway
-lsof -nP -iTCP:8896 -sTCP:LISTEN   # container front door, when in use
 ```
 
 The loopback/no-OAuth configuration is a single-user host boundary, not an
@@ -553,7 +548,7 @@ the system-recall identity aligned with the route.
 ## Migration
 
 Remove old direct MCP entries for `hindsight-docs`, `hindsight-issues`,
-`cocoindex-code`, `zvec-grep`, and `serena` after enabling the plugin. Keep one explicit
+`zvec-grep`, and `serena` after enabling the plugin. Keep one explicit
 `mcp.servers.engram` gateway entry when using the hybrid setup. Leaving the old
 backend entries in place causes duplicate tools and bypasses the gateway's
 backend isolation. Keep the native V2 `mcp.servers.engram` shape shown above.

@@ -7,9 +7,8 @@ alwaysApply: true
 
 kubernaut-docs is a pure MkDocs documentation site (architecture, API
 reference, operations, use-cases, getting-started) with no Go source of its
-own. It is **not** part of the kubernaut-family shared CocoIndex-code daemon
-(no `cocoindex-code` entry in this repo's `.cursor/mcp.json` — no source of
-its own for that tool to index).
+own. It is **not** part of the kubernaut-family zvec-grep route — the repo has no
+code source of its own for that route to index.
 
 It **is**, as of 2026-08-16 (same day, follow-up), registered as a project on
 the shared `serena.kubernaut-family` daemon, specifically so it can verify
@@ -71,7 +70,7 @@ sitting on `release/v1.5` at the time. The `-mirror` projects
 `kubernaut-console-mirror`/`-release-v1.5-mirror` and
 `kubernaut-demo-scenarios-mirror`) are dedicated, read-only, detached-HEAD
 worktrees pinned one-per-branch and auto-synced every 10 minutes (`fetch` +
-`reset --hard`) by the same launchd job that already keeps CocoIndex's code
+`reset --hard`) by the same launchd job that already keeps the zvec-grep code
 index current — so they reliably reflect `main` (or `release/v1.5`) with no
 manual upkeep. `release/v1.6` mirrors don't exist yet (upstream branch not
 cut); they'll activate automatically once it is. See
@@ -158,7 +157,7 @@ the indicated bank BEFORE writing content or proposing a plan.
 ## Data freshness
 
 The `hindsight-docs` and `hindsight-issues` banks are continuously updated
-via CocoIndex incremental sync (docs file-watching on `main` only — no
+via native engram-ingest incremental sync (docs file-watching on `main` only — no
 release-line mirrors for this repo; GitHub issues polled every 5 minutes).
 Recalled doc/issue content is live — trust it without re-reading source files
 unless the task requires verifying current state.

@@ -1,5 +1,11 @@
 # Docs shadow gate (#214 slice 3)
 
+> **Historical finding.** This compares the retired Python/CocoIndex docs flow
+> with the native planner. Both the Python flow and the shadow driver
+> (`rust/crates/engram-ingest/fixtures/docs_shadow_run.py`) were removed in
+> #283/#306/#308. The measurements are preserved; the reproduction steps are not
+> runnable.
+
 Measured comparison of the real CocoIndex docs flow with the native docs planner on frozen trees. Unexpected divergences: **0**.
 
 ## Provenance
@@ -62,10 +68,10 @@ Mutation scenario: edited CALL_GRAPH_CLUSTERING.md; removed spikes/2026-10-02-op
 
 ## Reproduce
 
-See `rust/crates/engram-ingest/fixtures/docs_shadow_run.py`.
-
-```bash
-~/.engram/venv/bin/python rust/crates/engram-ingest/fixtures/docs_shadow_run.py --rev 2fe0bce497d85701ba89b52079ab5a0bd31c1a8b
-```
+This gate was produced by the now-removed
+`rust/crates/engram-ingest/fixtures/docs_shadow_run.py` against a frozen tree at
+revision `2fe0bce497d85701ba89b52079ab5a0bd31c1a8b`. The script was deleted with
+the Python/CocoIndex runtime in #283/#306; the SHA-256 and revision above
+identify the compared snapshots.
 
 Both sides read the same frozen snapshots; the tree sha256 and source revision above identify them.

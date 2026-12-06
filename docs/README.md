@@ -180,7 +180,7 @@ their capabilities barely overlap — they are complementary, not substitutable
 for one another. The one-line version: **Hindsight remembers** (distilled facts
 and decisions across sessions), **engram-ingest keeps the corpus fresh**
 (docs/issues/transcripts into Hindsight), **zvec-grep finds code** (semantic
-search, structural shape, and graph queries over fresh per-workspace indexes),
+search, regex search, and graph queries over fresh per-workspace indexes),
 and **Serena knows and edits** (exact, type-resolved facts about the code as it
 exists *right now*, via the real compiler/language server, plus refactors
 applied through that same compiler-level understanding — no memory, no
@@ -494,10 +494,24 @@ document IDs instead of creating duplicates. The old Python
 `engram.maintenance.recover_memories` command was removed with the Python
 package in #308; it is not available.
 
-To force a rebuild, use a restorable Postgres backup first. If no backup exists,
-replay the configured transcript source with `engram-ingest` after clearing the
-target bank's transcript state, following your deployment's normal backup and
-change-control procedure.
+To force a rebuild, use a restorable Postgres backup first: it covers both the
+Hindsight memories and the `engram_ingest` ledger. There is **no supported
+in-place bank reset** — `engram-ingest` exposes no reset command, and deleting
+a Hindsight bank alone leaves active ledger rows that suppress replay.
+
+If no backup exists, rebuild through a new transcript source identity:
+
+1. Stop the project's ingestion service so no worker is writing.
+2. Copy or snapshot the transcripts to a new root directory.
+3. In `~/.engram/projects.toml`, point `paths.transcripts_dir` at the new root
+   and set `transcript_bank` to a fresh bank. A new root is a new source
+   identity, so this does not trigger the `BankChanged` guard.
+4. Start the service and run a one-shot backfill into the fresh bank.
+5. Verify recall, update the project route, then remove the old bank and root
+   through your normal change-control process.
+
+Outstanding jobs for the old source stay in its ledger row and do not migrate;
+keep the old root and bank until you have verified the new one.
 
 ### Memory triage (historical, on-demand)
 
@@ -516,6 +530,6 @@ historical design record.
 - **[CocoIndex history](COCOINDEX.md)** — historical note on the retired Python ingestion engine
 - **[Issue Ingestion](ISSUE_INGESTION.md)** — native issue streams with `engram-ingest`
 - **[Metrics and Monitoring](METRICS.md)** — current observability plus the retired measurement guide
-- **[Effectiveness Dashboard](DASHBOARD.md)** — metrics trend, updated by maintenance runs
+- **[Effectiveness Dashboard](DASHBOARD.md)** — historical metrics snapshot from the retired maintenance job
 - **[Research Findings](FINDINGS.md)** — index of empirical results, incidents, and lessons learned; entries live in per-month files under `findings/` as of 2026-08-03
 - **[Red Hat Chai Bot and Fullsend Research](REDHAT_CHAI_BOT_RESEARCH.md)** — public research on Chai Bot, Fullsend memory, and the deterministic agent harness

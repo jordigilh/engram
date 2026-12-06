@@ -63,13 +63,13 @@ Use Grep only when you need exact regex matching.
 
 The code index additionally covers `release/v1.5` and `release/v1.6` mirrors
 of kubernaut, kubernaut-operator, and kubernaut-console (docs/issues stay
-main-only, unaffected). `zvec_grep_search`/`search_for_pattern`
-auto-detect which release line your current workspace belongs to -- either a
-checked-out `release/vX.Y` branch, or (the common case) a feature/fix branch
-inside a dedicated per-release-line clone directory like `kubernaut-v1.5` --
-and scope results to match, so a v1.5 workspace's searches return v1.5's
-code, not main's. Pass `branch: "v1.5"` explicitly to override detection, or
-`branch: "main"` to force main regardless of your checkout.
+main-only, unaffected). Searches are scoped to the workspace encoded in the
+gateway request -- either a checked-out `release/vX.Y` branch, or (the common
+case) a feature/fix branch inside a dedicated per-release-line clone directory
+like `kubernaut-v1.5`. A v1.5 workspace's searches return v1.5's code, not
+main's. Choose the v1.5/v1.6 checkout or its route to search that
+mirror; `search_for_pattern` has no `branch` argument and always uses the
+request workspace.
 
 Branches outside `{main, v1.5, v1.6}` (regular feature/fix work) aren't
 indexed here at all -- use Serena for those; it operates on your live
@@ -156,18 +156,18 @@ Use the right tool for the right question:
   `zvec-grep` MCP server. Call it with `{"query": "...", "limit": 10}`.
   Use for "where do we handle rate limiting?", "how does the remediation pipeline work?",
   "what functions touch this data?"
-- **`search_for_pattern`** — structural (by-example) code search, on the
-  same `zvec-grep` MCP server. Call it with
-  `{"pattern": "func \\NAME(\\(A*\\)) error", "language": "go"}`. Use for
-  "find every function shaped like X" (a signature, not a name/concept) --
-  purely syntactic, no type resolution or find-references; not a substitute
-  for Serena/gopls.
+- **`search_for_pattern`** — regex/literal text search through zvec-grep's
+  managed ripgrep. Call it with `{"substring_pattern": "func Foo"}` (the
+  pattern is a regex). Use it for exact identifiers, paths, and regex sweeps;
+  it does not do AST-shape matching. There is no supported structural
+  by-example tool in the current gateway -- use `zvec_grep_search` or the
+  call-graph tools for shape/relationship questions, and Serena for symbols.
 
 - **hindsight** — past mistakes, conventions, behavioral patterns about code.
   Use for "how should I structure this test?", "what was corrected before?"
 
 Prefer Serena for precise lookups, `zvec_grep_search` for semantic exploration,
-`search_for_pattern` for structural shape queries, and hindsight for
+`search_for_pattern` for literal/regex lookups, and hindsight for
 behavioral context. Do not redundantly call all of these for the same
 question.
 

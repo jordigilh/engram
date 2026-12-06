@@ -260,6 +260,9 @@ The helper installs `~/.engram/run-engram-ingest.sh`, renders
 Run a one-shot backfill before relying on live reconciliation:
 
 ```bash
+export GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token)}"
+# export JIRA_API_TOKEN=...  # when a Jira stream is configured
+
 ~/.engram/bin/engram-ingest run \
   --project <project> --config ~/.engram/projects.toml \
   --once --drain-timeout 120
@@ -410,9 +413,10 @@ set; do not hand-tune per-repo subsets.
 
 - **zvec-grep (search and graph):** `zvec_grep_search`, `zvec_grep_rg`,
   `search_for_pattern`, `zvec_grep_callgraph_*`, `zvec_grep_codegraph_*`.
-- **Pattern search:** `search_for_pattern` is the public, Serena-compatible
-  tool backed by zvec-grep's managed ripgrep. `zvec_grep_rg` remains available
-  for raw `rg` commands. Serena is not the pattern-search backend.
+- **Regex search:** `search_for_pattern` is the public, Serena-compatible
+  tool backed by zvec-grep's managed ripgrep and accepts `substring_pattern`.
+  `zvec_grep_rg` remains available for raw `rg` commands. Serena is not the
+  regex-search backend.
 - **Serena (exact symbols, diagnostics, edits):** `find_symbol`,
   `get_symbols_overview`, `find_declaration`, `find_referencing_symbols`,
   `find_implementations`, `get_diagnostics_for_file`, `replace_content`,

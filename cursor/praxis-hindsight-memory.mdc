@@ -75,18 +75,18 @@ Rationale: empirical data shows 61% of corrections occur in the second half of
 sessions. Re-recalling counteracts context loss from summarization and prevents
 late-session mistakes.
 
-## Code search: use `praxis_code_search` tool
+## Code search: use `zvec_grep_search` tool
 
-The MCP server **user-praxis-code** provides a tool named **`praxis_code_search`**.
+The MCP server **zvec-grep** provides a tool named **`zvec_grep_search`**.
 Call it with `{"query": "your search terms", "limit": 10}`.
 
-Use `praxis_code_search` when:
-- You need to find code by concept: `praxis_code_search(query="how does the Grid Operator render a routing overlay")`
-- You need to locate an identifier: `praxis_code_search(query="ParseConfig")`
+Use `zvec_grep_search` when:
+- You need to find code by concept: `zvec_grep_search(query="how does the Grid Operator render a routing overlay")`
+- You need to locate an identifier: `zvec_grep_search(query="ParseConfig")`
 - You want to understand a subsystem before modifying it
 - You need to find callers or dependents of a function/type
 
-Prefer `praxis_code_search` over Grep/SemanticSearch when searching by meaning.
+Prefer `zvec_grep_search` over Grep/SemanticSearch when searching by meaning.
 Use Grep only when you need exact regex matching.
 
 ## When to recall again (mid-session)
@@ -108,9 +108,9 @@ Call `recall` again if:
 | PR/commit workflow | hindsight | commit conventions, PR structure, review expectations |
 | Debugging/troubleshooting | praxis-issues | known bugs, past failures, related issues |
 | Prioritization / "what ships first" questions | praxis-issues | `praxis-roadmap-priorities` mental model — org Project (v2) board Status, milestone due dates |
-| Exploring unfamiliar code | `praxis_code_search` | semantic search for the feature/subsystem being investigated |
-| Understanding blast radius | `praxis_code_search` | what depends on the function/type being changed |
-| Refactoring / renaming | `praxis_code_search` | all references and callers of the target symbol |
+| Exploring unfamiliar code | `zvec_grep_search` | semantic search for the feature/subsystem being investigated |
+| Understanding blast radius | `zvec_grep_search` | what depends on the function/type being changed |
+| Refactoring / renaming | `zvec_grep_search` | all references and callers of the target symbol |
 
 These are NOT optional. When you transition into one of these phases, recall
 the indicated bank or call the indicated tool BEFORE writing code or proposing a plan.
@@ -139,28 +139,28 @@ Use the right tool for the right question:
 - **Serena** (rust-analyzer-backed LSP) — precise type info, symbol references,
   symbol-level edits, diagnostics. Use for "what is the type of X?", "who
   calls this function?", "rename this symbol", "what errors exist?"
-- **`praxis_code_search`** — semantic code search by meaning. The tool is on the
-  `user-praxis-code` MCP server. Call it with `{"query": "...", "limit": 10}`.
+- **`zvec_grep_search`** — semantic code search by meaning. The tool is on the
+  `zvec-grep` MCP server. Call it with `{"query": "...", "limit": 10}`.
   Use for "where do we handle candidate scoring and ordering?", "how does the
   SWIM/CRDT state broadcast work?", "what functions touch this data?"
-- **`praxis_code_pattern_search`** — structural (by-example) code search, on
-  the same `user-praxis-code` MCP server. Call it with
-  `{"pattern": "fn \\NAME(\\(A*\\))", "language": "rust"}`. Use for
-  "find every function shaped like X" (a signature, not a name/concept) --
-  purely syntactic, no type resolution or find-references; not a substitute
-  for Serena.
+- **`search_for_pattern`** — regex/literal text search through zvec-grep's
+  managed ripgrep. Call it with `{"substring_pattern": "fn handle_"}` (the
+  pattern is a regex). Use it for exact identifiers, paths, and regex sweeps;
+  it does not do AST-shape matching. There is no supported structural
+  by-example tool in the current gateway -- use `zvec_grep_search` or the
+  call-graph tools for shape/relationship questions, and Serena for symbols.
 - **hindsight** — past mistakes, conventions, behavioral patterns about code.
   Use for "how should I structure this test?", "what was corrected before?"
 
-Prefer Serena for precise lookups/edits, `praxis_code_search` for semantic
-exploration, `praxis_code_pattern_search` for structural shape queries, and
+Prefer Serena for precise lookups/edits, `zvec_grep_search` for semantic
+exploration, `search_for_pattern` for literal/regex lookups, and
 hindsight for behavioral context. Do not redundantly call all of these for
 the same question. **Known limitation** (confirmed 2026-08-10 on `praxis-ai`):
 rust-analyzer's cold-start indexing for a full Cargo workspace can take
 several minutes, and `find_referencing_symbols` on a broad/common symbol name
 in a larger crate can time out even after indexing completes. If a Serena
 reference lookup times out, don't retry blindly — fall back to
-`praxis_code_search`/Grep for that query, and prefer symbol names you can
+`zvec_grep_search`/Grep for that query, and prefer symbol names you can
 already narrow down (a specific struct/fn, not a generic word) when using
 Serena's reference tools on the larger repos (`praxis`, `praxis-ai`).
 

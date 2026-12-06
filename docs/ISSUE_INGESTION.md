@@ -78,10 +78,24 @@ security find-generic-password \
 ## Backfill once
 
 Install the native binary first (see
-[`RELEASE-RUST-BINARIES.md`](RELEASE-RUST-BINARIES.md) or build it with
-`cargo build --release -p engram-ingest --locked`). Then run one scan and drain:
+[`RELEASE-RUST-BINARIES.md`](RELEASE-RUST-BINARIES.md)), or build and install
+it from the repository root:
 
 ```bash
+cargo build --manifest-path rust/Cargo.toml --release --locked -p engram-ingest
+mkdir -p ~/.engram/bin
+install -m 0755 rust/target/release/engram-ingest ~/.engram/bin/engram-ingest
+```
+
+Then run one scan and drain. A direct binary invocation does not read the
+macOS Keychain or `gh` token itself; populate the provider environment first,
+or use the installed `~/.engram/run-engram-ingest.sh` wrapper after the service
+helper has run.
+
+```bash
+export GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token)}"
+# export JIRA_API_TOKEN=...  # when a Jira stream is configured
+
 ENGRAM_PROJECTS_CONFIG=~/.engram/projects.toml \
   ~/.engram/bin/engram-ingest run \
     --project <project> --once --drain-timeout 120

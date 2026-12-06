@@ -27,6 +27,8 @@ was validated on RHEL 9.
   environment, not for Engram.
 - [gh](https://cli.github.com/) and [jq](https://jqlang.github.io/jq/) —
   `sudo dnf install gh jq` (or see each tool's Linux install docs).
+- Python 3.11+ as `python3` for the native service helper (it reads TOML with
+  `tomllib`).
 - Rust 1.88+ when building the Engram binaries from source, or install the
   prebuilt release assets.
 - Google Cloud SDK (`gcloud`) with Application Default Credentials configured.
@@ -173,8 +175,13 @@ dependency. Hindsight keeps its own Python environment inside its container.
 ## 8. Schedule the always-on ingestion service
 
 `engram-ingest` is the native docs/PDF/issue/transcript ingestion service. It
-reads project configuration from `~/.engram/projects.toml`. Render and enable
-the per-project systemd unit:
+reads project configuration from `~/.engram/projects.toml`.
+
+Before enabling the unit, create `~/.engram/projects.toml` and add the selected
+`[projects.<project>]` table (see
+[`projects.toml.example`](projects.toml.example) and
+[`NEW_PROJECT_SETUP.md`](NEW_PROJECT_SETUP.md)). The helper rejects a missing
+file or project table. Then render and enable the per-project systemd unit:
 
 ```bash
 scripts/engram-ingest-cutover.sh --project <project> --enable \

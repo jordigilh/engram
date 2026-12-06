@@ -164,18 +164,18 @@ Use the right tool for the right question:
   `workspaces/boost/`. The tool is on the `zvec-grep` MCP server. Call
   it with `{"query": "...", "limit": 10}`. Use for "where do we handle
   category-scoped permissions?", "how does SkillBundle RBAC filtering work?"
-- **`search_for_pattern`** — structural (by-example) code
-  search, on the same `zvec-grep` MCP server. Call it with
-  `{"pattern": "export const \\NAME = (\\(A*\\)) =>", "language": "typescript"}`.
-  Use for "find every function shaped like X" (a signature, not a
-  name/concept) — purely syntactic, no type resolution or find-references;
-  not a substitute for Serena.
+- **`search_for_pattern`** — regex/literal text search through zvec-grep's
+  managed ripgrep. Call it with `{"substring_pattern": "export const use"}`.
+  Use it for exact identifiers, paths, and regex sweeps; it does not do
+  AST-shape matching. There is no supported structural by-example tool in the
+  current gateway -- use `zvec_grep_search` or the call-graph tools for
+  shape/relationship questions, and Serena for symbols.
 - **hindsight** — past mistakes, conventions, behavioral patterns about code.
   Use for "how should I structure this test?", "what was corrected before?"
 
 Prefer Serena for precise lookups/edits, `zvec_grep_search` for
-semantic exploration, `search_for_pattern` for structural
-shape queries, and hindsight for behavioral context. Do not redundantly call
+semantic exploration, `search_for_pattern` for literal/regex
+lookups, and hindsight for behavioral context. Do not redundantly call
 all of these for the same question.
 
 ## Retain/reflect: on-demand, suggest-then-confirm

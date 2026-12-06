@@ -58,6 +58,10 @@ code_exclude = ["**/.git/**", "**/vendor/**", "**/node_modules/**"]
 # github, jira, github_discussions, github_projects. Tokens come from the
 # process environment (GITHUB_TOKEN/GH_TOKEN, JIRA_API_TOKEN), never this file.
 #
+# IMPORTANT: defining any [[projects.example.issue_sources]] disables the legacy
+# issues_repos/pr_repos/jira_* keys for this project. When you migrate to
+# issue_sources, move every existing stream here, including the GitHub block.
+#
 # [[projects.example.issue_sources]]
 # provider = "github"
 # repos = ["example/example"]

@@ -97,10 +97,15 @@ either condition so an automated backfill cannot claim success.
 ### Inspecting ingestion
 
 ```bash
-# One-shot backfill with a non-zero exit on skipped/guarded sources
+# One-shot backfill with a non-zero exit on skipped/guarded sources.
+# Direct invocations need provider tokens; the wrapper fills them from gh/Keychain.
+export GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token)}"
 ~/.engram/bin/engram-ingest run \
   --project <project> --config ~/.engram/projects.toml \
   --once --drain-timeout 120
+
+# Or, after the service helper installed the wrapper:
+# ~/.engram/run-engram-ingest.sh run --project <project> --once --drain-timeout 120
 
 # Resident service health
 launchctl print "gui/$(id -u)/io.vectorize.engram-ingest.<project>"

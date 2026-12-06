@@ -82,8 +82,8 @@ not interchangeable ways to search the same data:
 - **engram-ingest keeps the corpus fresh** — native Rust ingestion feeds
   Hindsight's document banks for docs, issues, and transcripts. It is
   ingestion-only: it does not serve code search.
-- **zvec-grep searches code** — per-workspace semantic search, structural
-  pattern search (`search_for_pattern`), managed ripgrep, and call-graph/code-graph
+- **zvec-grep searches code** — per-workspace semantic search, regex
+  search (`search_for_pattern`), managed ripgrep, and call-graph/code-graph
   queries all come from the zvec-grep MCP daemon.
 - **Serena knows and edits exact code** — language-server-backed symbol lookup,
   references, diagnostics, semantic rename, and body replacement operate on
@@ -117,7 +117,7 @@ divide responsibility.
 - **Call-graph queries via the zvec-grep daemon** — structural graph queries that answer relational questions grep/glob can't: blast radius ("what breaks if I change this"), shortest path between two functions, and compiler-attested code-graph navigation, resolved with certainty classes instead of name matching. The earlier Graphify-inspired CocoIndex spike was retired (issue [#199](https://github.com/jordigilh/engram/issues/199)); its history is recorded in [docs/CALL_GRAPH_CLUSTERING.md](docs/CALL_GRAPH_CLUSTERING.md) and [docs/COCOINDEX.md](docs/COCOINDEX.md)
 - **LSP-backed code intelligence, language-agnostic by construction** — the same tool surface (`find_symbol`/`find_referencing_symbols`/diagnostics) works identically whether the repo is Go, Python, Rust, or TypeScript, wrapping each language's real LSP (`gopls`, `pyright`, `rust-analyzer`, `typescript-language-server`). Includes **semantic refactoring** (`rename_symbol`, `replace_symbol_body`): a rename or body replacement is resolved and applied via the compiler's own understanding of the code, not text search-replace, so every real reference updates correctly and an unrelated same-named match elsewhere is never touched — see [docs/NEW_PROJECT_SETUP.md](docs/NEW_PROJECT_SETUP.md#7-choose-your-code-intelligence-backend) for setup
 - **Hybrid code search via zvec-grep** — per-workspace indexes combine lexical and vector retrieval; results carry bounded source snippets and freshness metadata
-- **Structural pattern search** — zvec-grep's `search_for_pattern` runs tree-sitter by-example matching to answer "find code shaped like X" (e.g. every function matching a signature)
+- **Literal and regex search** — zvec-grep's `search_for_pattern` runs managed ripgrep (the `substring_pattern` argument is a regex); use it for exact identifiers, paths, and regex sweeps. Structural by-example matching was retired as an accepted drop (#259), not replaced by this tool
 - **Fresh code search** — `engram-ingest` keeps docs/issues/transcripts current in Hindsight. Gateway code searches refresh the requested zvec-grep workspace and wait for indexing before they return. Direct zvec-grep clients use eventual freshness and may not yet reflect recent edits.
 - **Hindsight knowledge graph** — entities link across sessions for richer retrieval
 - **Mental models** — agent-authored, curated documents (not scattered facts)

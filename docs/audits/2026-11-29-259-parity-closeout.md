@@ -3,8 +3,10 @@
 > **Later closure (2026-12-06).** The G7/G8/G9/G11 rows below show their state
 > at this decision date. They are now **closed**: #283/#306 removed the Python
 > CocoIndex runtime, #308 removed the remaining Python package and services,
-> and `docs/COCOINDEX_DEPRECATION.md` records the closure evidence. Read the
-> "Blocked"/"Due" cells as history.
+> and `docs/COCOINDEX_DEPRECATION.md` records the closure. The G11 backup,
+> restore rehearsal, schema drop, and archive evidence is in the #283 record
+> and under `~/.engram/artifacts/cocoindex-removal-20261204T042244Z/`. Read the
+> "Blocked"/"Due" cells below as history.
 
 Date: 2026-11-29
 Scope: issue #259 removal-gate umbrella; Rust `engram-ingest`, Python rollback

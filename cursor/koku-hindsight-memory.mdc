@@ -84,7 +84,7 @@ late-session mistakes.
 
 ## Code search: use `zvec_grep_search` tool
 
-The MCP server **zvec-grep** provides a tool named **`zvec_grep_search`**.
+The MCP server **user-zvec-grep** provides a tool named **`zvec_grep_search`**.
 Call it with `{"query": "your search terms", "limit": 10}`.
 
 Use `zvec_grep_search` when:
@@ -134,9 +134,7 @@ the indicated bank or call the indicated tool BEFORE writing code or proposing a
 
 ## Data freshness
 
-The `koku-docs` and `koku-issues` banks are continuously updated
-via native engram-ingest incremental sync. Recalled doc/issue content is live — trust it
-without re-reading source files unless the task requires verifying current state.
+The configured Hindsight banks are periodically reconciled by native `engram-ingest` (default scan interval: 300s). Recalled content can lag the current file, and ingestion failures can delay it further; verify the current file when freshness matters.
 
 ## Serena: per-workspace Rust supervisor serves koku (Python) and koku-service-operator (Go)
 
@@ -184,7 +182,7 @@ Use the right tool for the right question:
   calls this function?", "rename this symbol", "what errors exist?"
 - **`zvec_grep_search`** — semantic code search by meaning, spanning both
   koku (Python) and koku-service-operator (Go) source in the one shared
-  zvec-grep workspace index. The tool is on the `zvec-grep` MCP
+  zvec-grep workspace index. The tool is on the `user-zvec-grep` MCP
   server. Call it with `{"query": "...", "limit": 10}`.
   Use for "where do we handle cost model markup?", "how does the report
   processing pipeline work?", "how does the operator reconcile GatewayReady?"

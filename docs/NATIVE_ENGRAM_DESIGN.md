@@ -628,7 +628,9 @@ must remain the single owner of the code embedding runtime for code search.
 ### Stage 2D — complete code feature parity
 
 - Route all eligible project code search to zvec-grep.
-- Finish pattern search through zvec or the native tree-sitter service.
+- **Exception:** structural by-example pattern search was accepted as a drop
+  (#259 / G4), not delivered; literal/regex search is served by managed
+  ripgrep.
 - Retire `callgraph.py`/CocoIndex graph cache after zvec graph parity passes.
 - Validate worktree/branch/release-line provenance and tombstones.
 

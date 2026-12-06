@@ -30,7 +30,7 @@ has been applied, **re-recall `hindsight`** with:
 
 ## Code search: use `zvec_grep_search` tool
 
-The MCP server **zvec-grep** provides a tool named **`zvec_grep_search`**.
+The MCP server **user-zvec-grep** provides a tool named **`zvec_grep_search`**.
 Call it with `{"query": "your search terms", "limit": 10}`.
 
 Use `zvec_grep_search` when:

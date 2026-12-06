@@ -143,7 +143,7 @@ tail -50 ~/.engram/logs/engram-ingest-<project>-stderr.log
 
 # Linux
 systemctl --user status engram-ingest-<project>.service
-journalctl --user -u engram-ingest-<project>.service -n 50
+tail -50 ~/.engram/logs/engram-ingest-<project>-stderr.log
 ```
 
 Expected evidence includes the startup reconciliation summary, per-stream poll

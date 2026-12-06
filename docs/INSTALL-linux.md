@@ -194,11 +194,11 @@ The helper installs `~/.engram/run-engram-ingest.sh`, writes
 exists, pass `--retire-python <unit>` instead so the helper stops it before the
 native writer starts.
 
-Verify the service and its project log:
+Verify the service and its project logs:
 
 ```bash
 systemctl --user status engram-ingest-<project>.service
-journalctl --user -u engram-ingest-<project>.service -n 50
+tail -50 ~/.engram/logs/engram-ingest-<project>-stderr.log
 ```
 
 > **Add project paths, banks, and issue streams to `~/.engram/projects.toml`**

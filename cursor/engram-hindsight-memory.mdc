@@ -85,7 +85,7 @@ late-session mistakes.
 
 ## Code search: use `zvec_grep_search` tool
 
-The MCP server **zvec-grep** provides a tool named **`zvec_grep_search`**.
+The MCP server **user-zvec-grep** provides a tool named **`zvec_grep_search`**.
 Call it with `{"query": "your search terms", "limit": 10}`.
 
 Use `zvec_grep_search` when:
@@ -135,9 +135,7 @@ the indicated bank or call the indicated tool BEFORE writing code or proposing a
 
 ## Data freshness
 
-The `hindsight-docs` bank is continuously updated via native engram-ingest incremental
-sync. Recalled doc content is live — trust it without re-reading source files
-unless the task requires verifying current state.
+The configured Hindsight banks are periodically reconciled by native `engram-ingest` (default scan interval: 300s). Recalled content can lag the current file, and ingestion failures can delay it further; verify the current file when freshness matters.
 
 ## max_tokens controls recall payload size
 

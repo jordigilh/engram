@@ -90,10 +90,11 @@ late-session mistakes.
 
 ## Code search: use `zvec_grep_search` tool
 
-The MCP server **zvec-grep** provides a tool named
+The MCP server **user-zvec-grep** provides a tool named
 **`zvec_grep_search`**. Call it with
-`{"query": "your search terms", "limit": 10}`. Scoped to
-`workspaces/boost/` only (see the onboarding-scope note above).
+`{"query": "your search terms", "limit": 10}`. The rhdh-plugins route is
+configured for the onboarding workspace (see the scope note above); the search
+call itself has no path argument, so the route is what limits scope.
 
 Use `zvec_grep_search` when:
 - You need to find code by concept: `zvec_grep_search(query="how does graduated visibility permission checking work")`
@@ -144,10 +145,7 @@ the indicated bank or call the indicated tool BEFORE writing code or proposing a
 
 ## Data freshness
 
-The `rhdh-plugins-docs` and `rhdh-plugins-issues` banks are continuously
-updated via native engram-ingest incremental sync (docs/code file-watching; Jira issues
-polled every 5 minutes). Recalled doc/issue content is live — trust it
-without re-reading source files unless the task requires verifying current state.
+The configured Hindsight banks are periodically reconciled by native `engram-ingest` (default scan interval: 300s). Recalled content can lag the current file, and ingestion failures can delay it further; verify the current file when freshness matters.
 
 ## TypeScript code: three-tier code guidance
 
@@ -160,9 +158,10 @@ Use the right tool for the right question:
   `find_symbol` on this 23-package monorepo can take ~2 minutes cold (first
   touch indexes every package); pass `relative_path` to scope the query and
   avoid this, or rely on the cache built up over the session.
-- **`zvec_grep_search`** — semantic code search by meaning, scoped to
-  `workspaces/boost/`. The tool is on the `zvec-grep` MCP server. Call
-  it with `{"query": "...", "limit": 10}`. Use for "where do we handle
+- **`zvec_grep_search`** — semantic code search by meaning through the
+  rhdh-plugins route, which is configured for the onboarding workspace. The
+  tool is on the `user-zvec-grep` MCP server. Call it with
+  `{"query": "...", "limit": 10}`. Use for "where do we handle
   category-scoped permissions?", "how does SkillBundle RBAC filtering work?"
 - **`search_for_pattern`** — regex/literal text search through zvec-grep's
   managed ripgrep. Call it with `{"substring_pattern": "export const use"}`.

@@ -58,8 +58,11 @@ Log retention is covered in [LOG_RETENTION.md](LOG_RETENTION.md): 300 MiB /
 tail -50 ~/.engram/logs/gateway-calls.jsonl \
   | jq -c '{ts,project,backend,tool,outcome,latency_ms,est_tokens}'
 
-# Error rate in the current log
-jq -s 'group_by(.outcome) | map({outcome: .[0].outcome, count: length})' \
+# Error rate in the current log. Both `error` and `tool_error` count as errors.
+jq -s '{total: length,
+        errors: (map(select(.outcome == "error" or .outcome == "tool_error")) | length),
+        error_rate: ((map(select(.outcome == "error" or .outcome == "tool_error")) | length)
+                     / (if length == 0 then 1 else length end))}' \
   ~/.engram/logs/gateway-calls.jsonl
 
 # Slowest recent calls
@@ -76,19 +79,20 @@ tail -500 ~/.engram/logs/gateway-calls.jsonl \
 ~/.engram/logs/engram-ingest-<project>-stderr.log
 ```
 
-The process prints a startup reconciliation summary and a Prometheus snapshot
-on exit. Resident mode exposes the same counters through its metrics output.
-Watch these signals:
+The process prints the startup reconciliation summary and a Prometheus snapshot
+only when it finishes; resident mode does not publish a live metrics snapshot.
+Use the logs for live observation. The summary fields (`scanned_files`,
+`matched_files`, etc.) are internal, not literal log keys. Watch these emitted
+signals:
 
 | Signal | Meaning |
 |---|---|
-| `scanned_files` / `matched_files` | Docs/PDF files seen in the pass |
-| `skipped` / `guarded` | A source root was missing or unexpectedly empty; deletions were withheld |
-| `applied`, `unchanged`, `deleted` | Ledger reconciliation result |
-| `issues poll: complete` | An issue stream finished a poll |
-| `rate limited` | Provider quota; the cursor retries next pass |
-| `engram_ingest_git_sync_total{outcome}` | Pull success, skip, or failure |
-| `engram_ingest_git_sync_last_success_timestamp_seconds` | Freshness gauge |
+| `engram-ingest: <project>/<tag>: … scanned, … retained …, … deleted, … tombstoned` | Docs/PDF source outcome |
+| `engram-ingest: <label>: <N> item(s), <P> page(s), …` | Issue stream applied |
+| `engram-ingest: <label>: not modified (<N> item(s))` | Issue stream used its cursor/ETag |
+| `engram-ingest: issue stream failed: …` | Provider error or rate limit; retried later |
+| `engram-ingest: … stream skipped` | Missing credential or provider configuration |
+| `engram_ingest_git_sync_*` | Only in the shutdown snapshot, not live |
 
 A rate-limited stream is not data loss. A guarded empty source is deliberate:
 an unmounted bind mount must not tombstone a bank. `--once` exits non-zero for
@@ -108,7 +112,11 @@ export GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token)}"
 # ~/.engram/run-engram-ingest.sh run --project <project> --once --drain-timeout 120
 
 # Resident service health
+# macOS
 launchctl print "gui/$(id -u)/io.vectorize.engram-ingest.<project>"
+# Linux
+systemctl --user status engram-ingest-<project>.service
+
 tail -50 ~/.engram/logs/engram-ingest-<project>-stderr.log
 ```
 
@@ -119,8 +127,8 @@ curl -fsS http://localhost:8888/health
 curl -fsS http://localhost:8888/v1/default/banks
 ```
 
-Recall latency and result counts are visible in the gateway log rows for
-recall tools. The Hindsight proxy (`engram-proxy`) re-reads
+Recall latency and response size (`result_chars`) are visible in the gateway
+log rows for recall tools. The Hindsight proxy (`engram-proxy`) re-reads
 `~/.engram/state/active-backend.port` per connection, so a blue/green restart
 does not change the client-visible port.
 

@@ -41,8 +41,9 @@ trigger = { mode = "full", refresh_after_consolidation = false }
 [projects.example.paths]
 
 # Add one source for each repository or workspace. A source may provide docs
-# or code. The native engram-ingest service and zvec-grep use these patterns
-# exactly as written; no runtime code change is needed for a new project.
+# or code. The native engram-ingest service applies only docs patterns and
+# skips code-only sources. Code indexing is configured outside this file.
+# No runtime code change is needed for a new project.
 [[projects.example.sources]]
 tag = "example"
 aliases = ["example"] # optional public/legacy scope names accepted by code tools
@@ -51,8 +52,9 @@ root = "~/src/example"
 language = "go"
 docs_include = ["**/*.md"]
 docs_exclude = ["**/node_modules/**", "**/vendor/**"]
+# code_include only marks a code-only source for git-sync root collection; it
+# does not filter zvec-grep's index. Configure code patterns in zvec-grep.
 code_include = ["**/*.go", "**/*.py"]
-code_exclude = ["**/.git/**", "**/vendor/**", "**/node_modules/**"]
 
 # Native issue streams. Each entry becomes one polled source. Providers:
 # github, jira, github_discussions, github_projects. Tokens come from the

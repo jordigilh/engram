@@ -1,7 +1,8 @@
 # MCP Response Shaping Benchmark
 
-> **Historical spike.** The spike module referenced below was removed with the
-> Python package in #308. This is a findings record, not runnable code.
+> **Historical spike.** `spike/response_shaping.py` remains tracked, but the
+> benchmark commands below depend on the removed Python gateway and `.venv`;
+> they are non-operational records, not runnable steps.
 
 ## Scope
 

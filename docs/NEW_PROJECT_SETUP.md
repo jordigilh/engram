@@ -207,6 +207,10 @@ Copy [`projects.toml.example`](projects.toml.example) to
 [projects.<project>]
 docs_bank = "<project>-docs"
 issues_bank = "<project>-issues" # omit when issues are out of scope
+# Optional transcript ingestion: all three keys are required when enabled.
+transcripts = true
+transcript_bank = "<project>-transcripts"
+workspace_prefixes = ["<workspace-prefix>"]
 
 [projects.<project>.paths]
 transcripts_dir = "~/.cursor/projects"
@@ -225,8 +229,10 @@ checkout independently.
 
 ### 4. Create the banks and models
 
-Create only the banks named by the project table. The native `engram-ingest`
-service writes to those banks; code search does not use Hindsight.
+Create only the banks named by the project table (`<project>-docs`,
+`<project>-issues`, and `<project>-transcripts` when transcripts are enabled).
+The native `engram-ingest` service writes to those banks; code search does not
+use Hindsight.
 
 ### 5. Configure issue streams
 
@@ -428,12 +434,17 @@ set; do not hand-tune per-repo subsets.
 
 Onboarding check: query the project route's `tools/list` and confirm the zvec
 and Serena sets above match every other repo. If a repo lacks zvec, add the
-zvec backend; do not fall back to Serena pattern search.
+zvec backend; do not substitute an unrelated search backend.
 
-Validate the registry and route before onboarding clients:
+Validate the edited registry by restarting the native gateway; a registry that
+fails to load stops startup. Then query the project route:
 
 ```bash
-~/.engram/bin/engram-mcp --config ~/.engram/runtime/native-instances.toml --help >/dev/null
+# macOS
+launchctl kickstart -k "gui/$(id -u)/io.vectorize.engram-mcp"
+# Linux
+systemctl --user restart engram-mcp.service
+
 curl -fsS -X POST http://127.0.0.1:8898/mcp/<project> \
   -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' >/dev/null

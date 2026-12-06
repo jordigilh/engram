@@ -99,9 +99,10 @@ the indicated bank or call the indicated tool BEFORE writing code or proposing a
 
 ## Data freshness
 
-The `{{DOCS_BANK}}` and `{{ISSUES_BANK}}` banks are continuously updated
-via native engram-ingest sync. Recalled doc/issue content is live — trust it
-without re-reading source files unless the task requires verifying current state.
+The `{{DOCS_BANK}}` and `{{ISSUES_BANK}}` banks are periodically reconciled by
+native `engram-ingest` (default scan interval: 300s). Recalled content can lag
+the current file, and ingestion failures can delay it further; verify the
+current file when freshness matters.
 
 ## Go code: three-tier code guidance
 

@@ -22,10 +22,15 @@ engine was retired, and no current gateway route reads that table.
 | Docs/PDF, issue, discussion, board, and transcript polling/scanning | Rust `engram-ingest` |
 | Incremental state and job bookkeeping | `engram_ingest` Postgres ledger, manifests, leases, and cursors |
 | Semantic code search, call graph, code graph | zvec-grep (:7999) |
-| Literal/regex text search | zvec-grep `search_for_pattern` / `zvec_grep_rg` |
+| Literal/regex text search | `search_for_pattern` — Serena's tool when that backend exposes it; otherwise a gateway-injected zvec-grep managed-ripgrep alias. `zvec_grep_rg` is available only when the registry exposes it and the gateway does not filter it. |
 | Structural pattern search | Accepted drop (#259 / G4); no replacement |
 | Exact symbols, references, diagnostics, and safe edits | Serena behind the Rust gateway |
 | Hindsight front door | Rust `engram-proxy` (:8888) |
+
+In the supplied native registry the `code` backend filters `zvec_grep_rg`, and
+Serena exposes `search_for_pattern`; that name therefore routes to Serena and
+the gateway does not inject the zvec alias. A registry without Serena's
+`search_for_pattern` gets the zvec managed-ripgrep alias instead.
 
 Current setup lives in [`INSTALL.md`](INSTALL.md),
 [`ISSUE_INGESTION.md`](ISSUE_INGESTION.md), and

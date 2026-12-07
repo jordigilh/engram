@@ -148,7 +148,7 @@ graph TB
 | Doc/issue/transcript ingestion | `engram-ingest` (Rust) | Native docs, PDF, issue, discussion, board, and transcript ingestion |
 | Mental models | `docs_manual_mental_model` / `issues_manual_mental_model` | Store complete agent-generated Markdown replacements |
 | MCP hook | `cursor/hooks.json` + `cursor/hooks/log-mcp-calls.sh` | Optional real-time MCP call logging with hit/miss |
-| Code search | zvec-grep daemon behind the gateway | Semantic/structural code search, call graph, code graph, and managed ripgrep over per-workspace indexes |
+| Code search | zvec-grep daemon behind the gateway | Semantic/regex code search, call graph, code graph, and managed ripgrep over per-workspace indexes |
 | Gateway | `engram-mcp` (Rust) | Sole client-facing MCP route; aggregates Hindsight, zvec-grep, Serena, and optional backends |
 | Hindsight proxy | `engram-proxy` (Rust) | Sole owner of port 8888; blue/green API restarts happen behind it |
 | Service plists | `~/Library/LaunchAgents/io.vectorize.hindsight.*` and `io.vectorize.engram-*` | KeepAlive native services |
@@ -172,7 +172,7 @@ graph TB
 
 > **Current topology.** CocoIndex was removed in #283. Docs, issues, PDFs, and
 > transcripts are ingested by the Rust `engram-ingest` service; code search,
-> structural search, and graph queries are served by zvec-grep; Serena remains
+> regex search, and graph queries are served by zvec-grep; Serena remains
 > the live LSP authority. The CocoIndex comparison below is historical.
 
 Hindsight, engram-ingest, zvec-grep, and Serena sit at different layers and
@@ -499,19 +499,30 @@ Hindsight memories and the `engram_ingest` ledger. There is **no supported
 in-place bank reset** — `engram-ingest` exposes no reset command, and deleting
 a Hindsight bank alone leaves active ledger rows that suppress replay.
 
-If no backup exists, rebuild through a new transcript source identity:
+If no backup exists, rebuild through a new transcript source identity while
+keeping the live Cursor root connected:
 
 1. Stop the project's ingestion service so no worker is writing.
-2. Copy or snapshot the transcripts to a new root directory.
-3. In `~/.engram/projects.toml`, point `paths.transcripts_dir` at the new root
-   and set `transcript_bank` to a fresh bank. A new root is a new source
-   identity, so this does not trigger the `BankChanged` guard.
-4. Start the service and run a one-shot backfill into the fresh bank.
-5. Verify recall, update the project route, then remove the old bank and root
-   through your normal change-control process.
+2. Create a recovery mirror and seed it from the live root:
+   `mkdir -p ~/.engram/transcripts-rebuild` then
+   `rsync -a ~/.cursor/projects/ ~/.engram/transcripts-rebuild/`.
+   Do not use `--delete`; the live root is shared Cursor data.
+3. Keep the mirror current with a one-way sync while recovery runs, for example
+   a launchd/systemd timer every minute running the same `rsync -a` command.
+   This preserves live writes from sessions started after the copy.
+4. In `~/.engram/projects.toml`, point `paths.transcripts_dir` at the mirror and
+   set `transcript_bank` to a fresh bank. A new root is a new source identity,
+   so this does not trigger the `BankChanged` guard.
+5. Add or update the gateway route for the fresh transcript bank **before**
+   verifying recall (the example native registry has no transcript-bank route).
+   Start the service, run a one-shot backfill, and verify recall through that
+   route. Keep the old root and bank until this check passes.
+6. After verification, keep `~/.cursor/projects` in place permanently; it is
+   the live Cursor root and contains other workspaces. Remove only the recovery
+   mirror and old bank through change control once their retention is no longer
+   needed.
 
-Outstanding jobs for the old source stay in its ledger row and do not migrate;
-keep the old root and bank until you have verified the new one.
+Outstanding jobs for the old source stay in its ledger row and do not migrate.
 
 ### Memory triage (historical, on-demand)
 

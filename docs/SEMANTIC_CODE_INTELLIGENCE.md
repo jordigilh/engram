@@ -9,7 +9,7 @@
 
 **Status (updated 2026-12-06):** CocoIndex and the Python runtime are removed.
 Docs, issues, PDFs, and transcripts ingest through Rust `engram-ingest`; code
-search, structural search, and graph queries come from zvec-grep. The pilot
+search, regex search, and graph queries come from zvec-grep. The pilot
 status text below is retained as the original 2026-09-22 decision record.
 
 **Original status (2026-09-22):** The local gateway integration now routes Kubernaut and
@@ -131,7 +131,7 @@ Serena row remains current.
 | CocoIndex hybrid search (removed) | Dense plus BM25/RRF retrieval over AST-aware code chunks | Concept and identifier discovery |
 | CocoIndex structural graph (removed) | Tree-sitter extraction, cross-file call graph, blast radius, shortest path, and Leiden clustering | Fast broad structural analysis |
 | Serena | LSP-backed symbols, references, implementations, diagnostics, and safe edits | Exact type-resolved navigation and refactoring |
-| zvec-grep (current) | Hybrid search, structural search, call graph, code graph, managed ripgrep | Current code-search and graph authority |
+| zvec-grep (current) | Hybrid search, regex search, call graph, code graph, managed ripgrep | Current code-search and graph authority |
 
 The Graphify-inspired changes are an Engram-local extension built on
 CocoIndex's `match_code()` primitive. They are not a separate Graphify service.

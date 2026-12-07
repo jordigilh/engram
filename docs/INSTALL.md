@@ -177,7 +177,10 @@ the proxy and swap script, then install all three plists (proxy + both colors):
 
 ```bash
 mkdir -p ~/.engram/bin
+# Source build (step 9):
 install -m 0755 rust/target/release/engram-proxy ~/.engram/bin/engram-proxy
+# Prebuilt release instead:
+# install -m 0755 /usr/local/bin/engram-proxy ~/.engram/bin/engram-proxy
 ln -sf "$(pwd)/hindsight-blue-green-restart.sh" ~/.engram/hindsight-blue-green-restart.sh
 mkdir -p ~/.engram/state
 

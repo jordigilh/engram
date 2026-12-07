@@ -420,7 +420,8 @@ set; do not hand-tune per-repo subsets.
 - **zvec-grep (search and graph):** `zvec_grep_search`, `zvec_grep_rg`,
   `search_for_pattern`, `zvec_grep_callgraph_*`, `zvec_grep_codegraph_*`.
 - **Regex search:** `search_for_pattern` is the public, Serena-compatible
-  tool backed by zvec-grep's managed ripgrep and accepts `substring_pattern`.
+  tool backed by Serena when it exposes the name, otherwise by zvec-grep's
+  managed ripgrep; it accepts `substring_pattern`.
   `zvec_grep_rg` remains available for raw `rg` commands. Serena is not the
   regex-search backend.
 - **Serena (exact symbols, diagnostics, edits):** `find_symbol`,

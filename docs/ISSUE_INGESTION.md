@@ -77,9 +77,16 @@ security find-generic-password \
 
 ## Backfill once
 
-Install the native binary first (see
-[`RELEASE-RUST-BINARIES.md`](RELEASE-RUST-BINARIES.md)), or build and install
-it from the repository root:
+Install the native binary into `~/.engram/bin` first. To use a prebuilt
+release, follow [`RELEASE-RUST-BINARIES.md`](RELEASE-RUST-BINARIES.md) to
+extract the tarball, then copy the binary:
+
+```bash
+mkdir -p ~/.engram/bin
+install -m 0755 engram-<version>-<platform>/engram-ingest ~/.engram/bin/engram-ingest
+```
+
+Or build and install it from the repository root:
 
 ```bash
 cargo build --manifest-path rust/Cargo.toml --release --locked -p engram-ingest

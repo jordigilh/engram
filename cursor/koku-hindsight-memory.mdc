@@ -186,8 +186,8 @@ Use the right tool for the right question:
   server. Call it with `{"query": "...", "limit": 10}`.
   Use for "where do we handle cost model markup?", "how does the report
   processing pipeline work?", "how does the operator reconcile GatewayReady?"
-- **`search_for_pattern`** — regex/literal text search through zvec-grep's
-  managed ripgrep. Call it with `{"substring_pattern": "def \\w+\\("}`.
+- **`search_for_pattern`** — regex/literal text search (Serena's tool when exposed, otherwise
+  zvec-grep's managed-ripgrep alias). Call it with `{"substring_pattern": "def \\w+\\("}`.
   Use it for exact identifiers, paths, and regex sweeps; it does not do
   AST-shape matching. There is no supported structural by-example tool in the
   current gateway -- use `zvec_grep_search` or the call-graph tools for

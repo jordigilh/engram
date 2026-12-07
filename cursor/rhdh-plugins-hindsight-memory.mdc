@@ -88,20 +88,21 @@ Rationale: empirical data shows 61% of corrections occur in the second half of
 sessions. Re-recalling counteracts context loss from summarization and prevents
 late-session mistakes.
 
-## Code search: use `rhdh_plugins_code_search` tool
+## Code search: use `zvec_grep_search` tool
 
-The MCP server **cocoindex-code** provides a tool named
-**`rhdh_plugins_code_search`**. Call it with
-`{"query": "your search terms", "limit": 10}`. Scoped to
-`workspaces/boost/` only (see the onboarding-scope note above).
+The MCP server **user-zvec-grep** provides a tool named
+**`zvec_grep_search`**. Call it with
+`{"query": "your search terms", "limit": 10}`. The rhdh-plugins route is
+configured for the onboarding workspace (see the scope note above); the search
+call itself has no path argument, so the route is what limits scope.
 
-Use `rhdh_plugins_code_search` when:
-- You need to find code by concept: `rhdh_plugins_code_search(query="how does graduated visibility permission checking work")`
-- You need to locate an identifier: `rhdh_plugins_code_search(query="AiCatalogFilterBlueprint")`
+Use `zvec_grep_search` when:
+- You need to find code by concept: `zvec_grep_search(query="how does graduated visibility permission checking work")`
+- You need to locate an identifier: `zvec_grep_search(query="AiCatalogFilterBlueprint")`
 - You want to understand a subsystem before modifying it
 - You need to find callers or dependents of a function/component
 
-Prefer `rhdh_plugins_code_search` over Grep/SemanticSearch when searching by
+Prefer `zvec_grep_search` over Grep/SemanticSearch when searching by
 meaning. Use Grep only when you need exact regex matching.
 
 ## When to recall again (mid-session)
@@ -124,9 +125,9 @@ Call `recall` again if:
 | Designing permission model / APIs | rhdh-plugins-docs | AI Catalog RBAC design, permission contracts |
 | PR/commit workflow | hindsight | commit conventions, PR structure, review expectations |
 | Debugging/troubleshooting | rhdh-plugins-issues | epic/story status, known blockers |
-| Exploring unfamiliar code | `rhdh_plugins_code_search` | semantic search for the feature/subsystem being investigated |
-| Understanding blast radius | `rhdh_plugins_code_search` | what depends on the component/permission being changed |
-| Refactoring / renaming | `rhdh_plugins_code_search` | all references and callers of the target symbol |
+| Exploring unfamiliar code | `zvec_grep_search` | semantic search for the feature/subsystem being investigated |
+| Understanding blast radius | `zvec_grep_search` | what depends on the component/permission being changed |
+| Refactoring / renaming | `zvec_grep_search` | all references and callers of the target symbol |
 
 These are NOT optional. When you transition into one of these phases, recall
 the indicated bank or call the indicated tool BEFORE writing code or proposing a plan.
@@ -144,10 +145,7 @@ the indicated bank or call the indicated tool BEFORE writing code or proposing a
 
 ## Data freshness
 
-The `rhdh-plugins-docs` and `rhdh-plugins-issues` banks are continuously
-updated via CocoIndex incremental sync (docs/code file-watching; Jira issues
-polled every 5 minutes). Recalled doc/issue content is live — trust it
-without re-reading source files unless the task requires verifying current state.
+The configured Hindsight banks are periodically reconciled by native `engram-ingest` (default scan interval: 300s). Recalled content can lag the current file, and ingestion failures can delay it further; verify the current file when freshness matters.
 
 ## TypeScript code: three-tier code guidance
 
@@ -160,22 +158,23 @@ Use the right tool for the right question:
   `find_symbol` on this 23-package monorepo can take ~2 minutes cold (first
   touch indexes every package); pass `relative_path` to scope the query and
   avoid this, or rely on the cache built up over the session.
-- **`rhdh_plugins_code_search`** — semantic code search by meaning, scoped to
-  `workspaces/boost/`. The tool is on the `cocoindex-code` MCP server. Call
-  it with `{"query": "...", "limit": 10}`. Use for "where do we handle
+- **`zvec_grep_search`** — semantic code search by meaning through the
+  rhdh-plugins route, which is configured for the onboarding workspace. The
+  tool is on the `user-zvec-grep` MCP server. Call it with
+  `{"query": "...", "limit": 10}`. Use for "where do we handle
   category-scoped permissions?", "how does SkillBundle RBAC filtering work?"
-- **`rhdh_plugins_code_pattern_search`** — structural (by-example) code
-  search, on the same `cocoindex-code` MCP server. Call it with
-  `{"pattern": "export const \\NAME = (\\(A*\\)) =>", "language": "typescript"}`.
-  Use for "find every function shaped like X" (a signature, not a
-  name/concept) — purely syntactic, no type resolution or find-references;
-  not a substitute for Serena.
+- **`search_for_pattern`** — regex/literal text search (Serena's tool when exposed, otherwise
+  zvec-grep's managed-ripgrep alias). Call it with `{"substring_pattern": "export const use"}`.
+  Use it for exact identifiers, paths, and regex sweeps; it does not do
+  AST-shape matching. There is no supported structural by-example tool in the
+  current gateway -- use `zvec_grep_search` or the call-graph tools for
+  shape/relationship questions, and Serena for symbols.
 - **hindsight** — past mistakes, conventions, behavioral patterns about code.
   Use for "how should I structure this test?", "what was corrected before?"
 
-Prefer Serena for precise lookups/edits, `rhdh_plugins_code_search` for
-semantic exploration, `rhdh_plugins_code_pattern_search` for structural
-shape queries, and hindsight for behavioral context. Do not redundantly call
+Prefer Serena for precise lookups/edits, `zvec_grep_search` for
+semantic exploration, `search_for_pattern` for literal/regex
+lookups, and hindsight for behavioral context. Do not redundantly call
 all of these for the same question.
 
 ## Retain/reflect: on-demand, suggest-then-confirm

@@ -3,21 +3,18 @@
 This is the Linux counterpart to [`INSTALL.md`](INSTALL.md). It only covers
 the steps that differ by platform: prerequisites, running the Hindsight
 service itself, and scheduling the always-on ingestion service. Everything else
-in `INSTALL.md` — OpenCode integration, the rule, CocoIndex setup, mental
+in `INSTALL.md` — OpenCode integration, the rule, native ingestion, mental
 models, and docs/issues ingestion — is platform-agnostic and applies unchanged
 on Linux. Follow this doc for the platform-specific pieces, then continue with
 `INSTALL.md` and `NEW_PROJECT_SETUP.md`.
 
 **Architecture**: unlike macOS (native process, no container), Hindsight
-itself runs **containerized** on Linux via Podman, while the Engram flow
-and maintenance commands (`engram-flows-configured`,
-`engram-nightly-learn`) run
-**natively** via the same hermetic `uv`-managed Python venv the macOS install
-uses — see [FINDINGS.md](FINDINGS.md) 2026-07-29 ("Decided architecture") for
-why the split isn't symmetric, and 2026-07-29 ("#9 Implemented") for what was
-actually validated (build, boot, full retain/recall round-trip, real data
-persistence across container restarts, and this doc's Quadlet + systemd units
-all deployed and tested end-to-end via real systemd on RHEL 9).
+itself runs **containerized** on Linux via Podman, while the Engram Rust
+binaries (`engram-mcp`, `engram-ingest`, `engram-proxy`, and the Serena
+supervisor) run **natively** under systemd user units. See
+[FINDINGS.md](FINDINGS.md) 2026-07-29 ("Decided architecture") for why the
+Hindsight split is not symmetric, and 2026-07-29 ("#9 Implemented") for what
+was validated on RHEL 9.
 
 ## Prerequisites
 
@@ -26,13 +23,14 @@ all deployed and tested end-to-end via real systemd on RHEL 9).
   by default and this project's prior container deployment already used it.
 - Podman 4.x+ with **Quadlet** support (`/usr/libexec/podman/quadlet -version`
   should print a version; if missing, `sudo dnf install podman`).
-- [uv](https://docs.astral.sh/uv/) — `curl -LsSf https://astral.sh/uv/install.sh | sh`.
-  Exactly like the macOS install, this gives the batch scripts a
-  version-pinned Python (3.14) independent of whatever the distro ships
-  (RHEL 9's default `python3` is 3.9 — too old for this project's syntax —
-  but that's irrelevant once `uv venv --python 3.14` is in the picture).
+- [uv](https://docs.astral.sh/uv/) — only needed for Hindsight's own Python
+  environment, not for Engram.
 - [gh](https://cli.github.com/) and [jq](https://jqlang.github.io/jq/) —
   `sudo dnf install gh jq` (or see each tool's Linux install docs).
+- Python 3.11+ as `python3` for the native service helper (it reads TOML with
+  `tomllib`).
+- Rust 1.88+ when building the Engram binaries from source, or install the
+  prebuilt release assets.
 - Google Cloud SDK (`gcloud`) with Application Default Credentials configured.
 - Vertex AI API enabled, Claude models enabled — same as `INSTALL.md`.
 - **SELinux**: if enforcing (the Fedora/RHEL default), every bind-mounted
@@ -153,59 +151,64 @@ destroys and recreates the container, per Quadlet's `--rm` semantics) was
 still present after — confirmed both via the app's own "Existing pg0 data
 directory detected" startup log line and by querying the bank after restart.
 
-## 7. Install the batch scripts (native, same as macOS)
+## 7. Install the native Engram binaries
+
+Build from source, or install the verified release assets (see
+[`RELEASE-RUST-BINARIES.md`](RELEASE-RUST-BINARIES.md)):
 
 ```bash
-uv venv ~/.engram/venv --python 3.14
-uv pip install --python ~/.engram/venv/bin/python -e ".[dev]"
-uv pip install --python ~/.engram/venv/bin/python 'google-cloud-aiplatform>=1.38'
-uv pip install --python ~/.engram/venv/bin/python cocoindex==1.2.0
+cargo build --manifest-path rust/Cargo.toml --release --locked \
+  -p engram-mcp -p engram-ingest -p engram-proxy
+mkdir -p ~/.engram/bin
+install -m 0755 rust/target/release/engram-mcp ~/.engram/bin/
+install -m 0755 rust/target/release/engram-ingest ~/.engram/bin/
+install -m 0755 rust/target/release/engram-proxy ~/.engram/bin/
+~/.engram/bin/engram-mcp --version
+~/.engram/bin/engram-ingest --version
+~/.engram/bin/engram-proxy --version
 ```
 
-`uv pip install -e ".[dev]"` is the one-shot editable install of the whole
-`engram` package (see [`INSTALL.md`](INSTALL.md) step 9) — it makes
-`correction_gate.py`, `contradiction_resolution.py`, `project_scope.py` etc.
-importable as `engram.*` and generates the configuration-driven
-`engram-flows-configured` / `engram-nightly-learn`
-console scripts in `~/.engram/venv/bin/`; the systemd units invoke those
-console scripts directly.
-
-These run **natively**, not containerized — the host-Python-version concern
-that would justify containerizing them doesn't apply once `uv venv --python
-3.14` is in the picture (identical reasoning to why the macOS install doesn't
-containerize them either; see the top of this doc).
+The Rust runtime replaces the removed Python flow and maintenance entry points.
+There is no Engram virtualenv to create, no `pyproject.toml`, and no CocoIndex
+dependency. Hindsight keeps its own Python environment inside its container.
 
 ## 8. Schedule the always-on ingestion service
 
-The CocoIndex flow runs as a user-level systemd service. Retain and triage
-maintenance remain on-demand rather than scheduled. Mental models are
-generated by the agent and stored through the manual mental-model writer:
+`engram-ingest` is the native docs/PDF/issue/transcript ingestion service. It
+reads project configuration from `~/.engram/projects.toml`.
+
+Before enabling the unit, create `~/.engram/projects.toml` and add the selected
+`[projects.<project>]` table (see
+[`projects.toml.example`](projects.toml.example) and
+[`NEW_PROJECT_SETUP.md`](NEW_PROJECT_SETUP.md)). The helper rejects a missing
+file or project table. Then render and enable the per-project systemd unit:
 
 ```bash
-mkdir -p ~/.config/systemd/user
-cp systemd/engram-cocoindex.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-
-systemctl --user enable --now engram-cocoindex.service
+scripts/engram-ingest-cutover.sh --project <project> --enable \
+  --python-already-retired
 ```
 
-Verify the CocoIndex service is enabled and live:
+The helper installs `~/.engram/run-engram-ingest.sh`, writes
+`~/.config/systemd/user/engram-ingest-<project>.service`, and enables it. Use
+`--render-only` to inspect the unit first. If a legacy Python flow unit still
+exists, pass `--retire-python <unit>` instead so the helper stops it before the
+native writer starts.
+
+Verify the service and its project logs:
 
 ```bash
-systemctl --user status engram-cocoindex.service
-journalctl --user -u engram-cocoindex.service -f
+systemctl --user status engram-ingest-<project>.service
+tail -50 ~/.engram/logs/engram-ingest-<project>-stderr.log
 ```
 
-> **Add project paths and repository lists to `~/.engram/projects.toml`**
-> using [`docs/projects.toml.example`](projects.toml.example). Keep
-> `~/.engram/config.env` for service credentials and runtime settings before
-> starting `engram-cocoindex.service`. The service reads them from those files,
-> not from the unit file itself.
+> **Add project paths, banks, and issue streams to `~/.engram/projects.toml`**
+> using [`docs/projects.toml.example`](projects.toml.example). The service reads
+> that file; it is not baked into the unit.
 
 > **Lingering sessions**: user-level systemd units (`systemctl --user`) only
 > keep running while a login session exists unless linger is enabled. Run
-> `loginctl enable-linger $USER` once so the timers/service survive logout —
-> the direct equivalent of launchd's LaunchAgents starting at login without
+> `loginctl enable-linger $USER` once so the services survive logout — the
+> direct equivalent of launchd's LaunchAgents starting at login without
 > needing an active terminal session.
 
 ## 9. (Optional, Repo Families Only) Serena for Shared Families
@@ -223,7 +226,7 @@ authorized workspace; no shared-daemon or multiplex unit is required.
 > **No Python multiplex on a fresh install (#289).** Do not install
 > `engram-serena-multiplex-kubernaut-family.service` or a
 > `io.vectorize.serena-liveness.*` job. The Python multiplex is rollback-only
-> during the documented soak window; see
+> during the documented soak window, which closes **2026-12-11**; see
 > [`SERENA_MULTIPLEX_CUTOVER.md`](SERENA_MULTIPLEX_CUTOVER.md).
 
 Add the supervisor block to each route in
@@ -252,9 +255,8 @@ Verify the catalog and one symbol read through the Rust gateway:
 curl -fsS -X POST http://127.0.0.1:8898/mcp/<project> \
   -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' >/tmp/engram-catalog.json
-# The Linux runtime path is scripts/run-engram-runtime.sh (public :8896), or
-# the deployment's own systemd unit for engram-mcp. There is no tracked
-# engram-mcp.service.
+# The native gateway listens on 127.0.0.1:8898. Use the tracked
+# systemd/engram-mcp.service unit (step 10).
 ```
 
 **Legacy/rollback only:** the shared Serena and project-server units remain
@@ -332,5 +334,5 @@ is the documented, validated fallback.
 
 ### Recall returns empty results
 Same as macOS: the bank needs at least one retained item. Run
-`~/.engram/venv/bin/engram-nightly-learn` manually or
-retain a test memory.
+`~/.engram/bin/engram-ingest run --project <project> --once`, or retain a test
+memory.

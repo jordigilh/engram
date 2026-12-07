@@ -7,41 +7,31 @@ How to add a new GitHub organization/project to the Engram knowledge system with
 Each project gets:
 - **Dedicated Hindsight banks**: `<project>-docs` and `<project>-issues` for isolated memory
 - **Shared memory bank (`shared-memory`)**: Behavioral corrections and coding conventions are universal
-- **Dedicated code workspace**: zvec-grep indexes per checkout; CocoIndex is
-  ingestion-only for docs/issues/transcripts
-- **Configured CocoIndex instance**: The shared generic adapter with its own state database
-- **Dedicated launchd service**: Independent process lifecycle
+- **Dedicated code workspace**: zvec-grep indexes per checkout; native
+  `engram-ingest` handles docs/issues/transcripts
+- **Native ingestion service**: one `engram-ingest` unit per project
 - **OpenCode plugin configuration**: `opencode.json` loads the unified gateway plugin and derives the project route
-- **Optional stateless runtime image**: A containerized gateway can aggregate
-  project backends from a mounted TOML registry instead of requiring a native
-  gateway process on the host
+- **Optional stateless runtime image**: no longer shipped; use the native
+  `engram-mcp` gateway
 
-> **2026-08-21 update**: the backend servers below (`hindsight-docs`,
-> `hindsight-issues`, `zvec-grep`, `serena`) are now fronted by one
-> aggregating gateway, `engram-gateway` (`src/engram/pipeline/
-> engram_gateway.py`, supervised by `launchd/io.vectorize.engram-runtime.plist`)
-> instead of each getting its own client-specific MCP entries — see
-> `docs/findings/2026-08.md`'s 2026-08-21 rollout entry for the full
-> rationale (recurring Cursor MCP client flakiness with 4 separate connections
-> per repo) and the current registry of every onboarded repo. The gateway can
-> run natively under launchd or as the stateless `Dockerfile.engram` runtime
-> image. New project onboarding must use a deployment-local TOML registry;
-> adding a project must never require editing `src/engram/` or registering a
-> new source-code entrypoint. Native and container deployments consume the
-> same registry format.
-> In either case, the client points at one route:
-> `http://127.0.0.1:8896/mcp/<project>`. Kubernaut RCA is the only intentionally
+> **2026-08-21 update (superseded topology):** the backend servers below
+> (`hindsight-docs`, `hindsight-issues`, `zvec-grep`, `serena`) are fronted by
+> one aggregating gateway. The gateway is now the Rust `engram-mcp` (:8898),
+> supervised by `launchd/io.vectorize.engram-mcp.plist`. Native and future
+> deployments consume the same deployment-local TOML registry; adding a project
+> must never require editing runtime source. The client points at one route:
+> `http://127.0.0.1:8898/mcp/<project>`. Kubernaut RCA is the only intentionally
 > project-specific optional backend; all other gateway and runtime configuration
 > is reusable across projects.
 
 ## Prerequisites
 
 - Engram repository cloned at `~/go/src/github.com/jordigilh/engram`
+- Native Engram binaries installed (`engram-mcp`, `engram-ingest`, `engram-proxy`)
 - Hindsight API running on `localhost:8888`
 - PostgreSQL with pgvector running on `localhost:5432`
-- CocoIndex Python environment at `~/.engram/venv/`
 - `gh` CLI authenticated with access to the target organization
-- Podman, if using the optional containerized runtime image
+- Optional: Podman for a containerized Hindsight deployment (Linux)
 
 ## Variants
 
@@ -66,7 +56,7 @@ a fully separate bank/table/pipeline (e.g. `kubernaut-operator`/
 `kubernaut-console`, which are still ingested into the shared `kubernaut-docs`
 bank and share kubernaut-family zvec-grep workspace indexing, already tagged by
 repo at ingestion time). No
-new bank, no new CocoIndex app, no new launchd service — just:
+new bank, no new ingestion service, no new launchd service — just:
 1. Have the agent recall the repo-tagged source material, generate the complete
    Markdown itself, and store it with the gateway's manual mental-model tool
    using `tags: ["<repo>"]`. Do not delegate creation or refresh to
@@ -91,21 +81,21 @@ from the full pattern:
 1. Step 1 (fork/clone) is usually just a single `git clone` of one existing
    checkout, not an org-wide fork loop — the target is often a single
    monorepo, not a multi-repo org.
-2. Set `issue_provider = "jira"` and configure a narrow JQL scope under
-   `[projects.<project>.jira]`. Jira credentials and endpoint access are
+2. Set `provider = "jira"` in `[[projects.<project>.issue_sources]]` and
+   configure a narrow `jql` scope. Jira credentials and endpoint access are
    prerequisites for Jira consumption; provision them through the deployment's
-   own authentication and secret-management process. The generic flow calls
+   own authentication and secret-management process. `engram-ingest` calls
    Jira's REST API directly and flattens Atlassian Document Format (ADF) to
    plain text.
 3. Scope the JQL to the target epic and its children explicitly (e.g.
    `parent = <EPIC> OR key = <EPIC> order by created asc`), not a broad
    `project = <PROJECT>` — the latter would pull in every issue in the
-   tracker, defeating the whole point of narrow-scope onboarding. The generic
-   adapter paginates the REST response without a hard-coded project limit.
-4. Omit `issues_repos` from the project's `~/.engram/projects.toml` table — it
-   specifically means "GitHub repos to total issues/PRs via `gh`," which does
-   not apply to Jira. The `<project>-issues` bank and mental models still work
-   normally for recall; only GitHub-specific totals are skipped.
+   tracker, defeating the whole point of narrow-scope onboarding. Native
+   `engram-ingest` paginates the REST response without a hard-coded project
+   limit.
+4. Use a Jira-only `[[projects.<project>.issue_sources]]` entry instead of a
+   GitHub `repos` source. The `<project>-issues` bank and mental models still
+   work normally for recall; only GitHub-specific totals are skipped.
 5. Narrow the **code** workspace to the epic's actual footprint: index only the
    intended checkout, workspace, or package root with zvec-grep
    (`zg --index <path>`), not the whole monorepo. A Jira-scoped issues bank
@@ -201,62 +191,35 @@ Use the Hindsight API or MCP to create mental models for each bank:
 - `active-priorities`: Trigger on open issues, priorities, project direction
 - `known-bugs`: Trigger on known bugs, root causes, workarounds
 
-## Add the project adapters
+## Add the project configuration
 
-The adapters are already generic. Do **not** create
-`src/engram/flows/<project>.py`, `src/engram/search/<project>.py`, a
-project-specific `[project.scripts]` entry, or a source-code registry branch.
-Those are precisely the changes this setup is designed to avoid.
+The runtime is data-driven. Do **not** create `src/engram/flows/<project>.py`,
+a Python search adapter, a project-specific console script, or a source-code
+registry branch. Those files no longer exist.
+
+### 3. Configure the project sources
 
 Copy [`projects.toml.example`](projects.toml.example) to
 `~/.engram/projects.toml` and add one `[projects.<project>]` table plus one
-`[[projects.<project>.sources]]` record for each repository/workspace. The
-configuration supplies banks, source roots, file patterns, issue repositories,
-workspace prefixes, and the per-project CocoIndex state database. The generic entrypoints are installed once with Engram:
-
-```bash
-uv pip install --python ~/.engram/venv/bin/python -e .
-```
-
-Run the same adapter for every project by changing only the project key:
-
-```bash
-~/.engram/venv/bin/engram-flows-configured \
-  --project <project> --config ~/.engram/projects.toml \
-  --mode backfill --apps docs issues
-```
-
-Code search is not a CocoIndex app. Register the project's code backend as a
-zvec-grep route in the runtime registry (`~/.engram/runtime/instances.toml` or
-`native-instances.toml`); the HTTP form in
-[`runtime-instances.toml.example`](runtime-instances.toml.example) points at
-`:7999`. Run the shared daemon (`zg --server on`) or reuse an existing one, then
-index each intended checkout once with `zg --index <path>`. Gateway searches
-refresh the requested workspace and wait for indexing; direct clients use
-eventual freshness.
-
-Omit an app whose corresponding bank/source is not configured. The only
-project-specific files are deployment-local configuration and rendered service
-files; the repository's Python source remains unchanged for each new project.
-
-### 4. Configure the project sources
-
-At minimum, configure a documentation source and its bank, or an issues bank
-with `issues_repos`:
+`[[projects.<project>.sources]]` record for each repository/workspace:
 
 ```toml
 [projects.<project>]
 docs_bank = "<project>-docs"
 issues_bank = "<project>-issues" # omit when issues are out of scope
-issues_repos = ["<org>/<repo>"]
+# Optional transcript ingestion: all three keys are required when enabled.
+transcripts = true
+transcript_bank = "<project>-transcripts"
+workspace_prefixes = ["<workspace-prefix>"]
 
 [projects.<project>.paths]
-cocoindex_db = "~/.engram/<project>-cocoindex.db"
+transcripts_dir = "~/.cursor/projects"
 
 [[projects.<project>.sources]]
 tag = "<repo>"
 root = "~/go/src/github.com/<org>/<repo>"
 docs_include = ["**/*.md"]
+docs_exclude = ["**/vendor/**"]
 ```
 
 Add more `sources` records when a project contains multiple repositories; they
@@ -264,40 +227,55 @@ share the configured bank while retaining their source tag in document
 metadata and indexed paths. Code is not configured here: zvec-grep indexes each
 checkout independently.
 
-> **Gotcha**: use the configuration-driven entrypoint rather than copying a
-> flow module. It owns one stable `coco.ContextKey` for all projects, so a
-> project's name never becomes process-global Python state and cannot create a
-> new ContextKey collision.
+### 4. Create the banks and models
 
-### 5. Create the banks and models
+Create only the banks named by the project table (`<project>-docs`,
+`<project>-issues`, and `<project>-transcripts` when transcripts are enabled).
+The native `engram-ingest` service writes to those banks; code search does not
+use Hindsight.
 
-Create only the banks named by the project table. The generic flow writes to
-those banks; code search no longer reads a configured pgvector table.
+### 5. Configure issue streams
 
-### 6. Create the deployment service
+Add provider-specific streams to the same table. See
+[`ISSUE_INGESTION.md`](ISSUE_INGESTION.md) for credentials and scope guidance.
 
-Render the generic `launchd/io.vectorize.cocoindex.configured.plist` template.
-It invokes `engram-flows-configured --project <project>` and reads all paths
-from `~/.engram/projects.toml`; it does not need a new source file or a new
-console script:
-
-Install and start (no flow/search symlinking needed — the console scripts
-from steps 4/5 are already on `PATH` inside `~/.engram/venv/bin/`):
-
-```bash
-# Replace both deployment placeholders.
-sed -e "s|__HOME__|$HOME|g" -e "s|__PROJECT__|<project>|g" \
-  launchd/io.vectorize.cocoindex.configured.plist \
-  > "$HOME/Library/LaunchAgents/io.vectorize.cocoindex.<project>.plist"
-
-launchctl bootstrap "gui/$(id -u)" \
-  "$HOME/Library/LaunchAgents/io.vectorize.cocoindex.<project>.plist"
+```toml
+[[projects.<project>.issue_sources]]
+provider = "github"
+repos = ["<org>/<repo>"]
+item_kinds = ["issue", "pr"]
 ```
 
-If you're not ready to run the new project's ingestion live yet, validate the
-generic flow with its manual backfill first and defer bootstrapping this
-deployment-local rendered plist. Nothing else in this guide depends on the
-service already being loaded.
+Use `provider = "jira"` with a narrow `jql` for Jira, or
+`github_discussions` / `github_projects` for those sources.
+
+### 6. Create the native ingestion service
+
+Render and enable the per-project native unit:
+
+```bash
+scripts/engram-ingest-cutover.sh --project <project> --enable \
+  --python-already-retired
+```
+
+The helper installs `~/.engram/run-engram-ingest.sh`, renders
+`launchd/io.vectorize.engram-ingest.<project>.plist` (macOS) or
+`systemd/engram-ingest-<project>.service` (Linux), and starts it. Use
+`--render-only` to validate the unit before enabling it.
+
+Run a one-shot backfill before relying on live reconciliation:
+
+```bash
+export GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token)}"
+# export JIRA_API_TOKEN=...  # when a Jira stream is configured
+
+~/.engram/bin/engram-ingest run \
+  --project <project> --config ~/.engram/projects.toml \
+  --once --drain-timeout 120
+```
+
+`--once` exits non-zero when a source was skipped or guarded, so a fresh
+onboarding cannot silently ingest nothing.
 
 ### Deployment-local mirror configuration
 
@@ -312,31 +290,15 @@ ENGRAM_WATCH_MIRRORS_CONFIG=~/.engram/watch-mirrors-config.sh \
 ```
 
 The same configuration is used by `refresh-watch-mirrors.sh` and the
-`io.vectorize.cocoindex.watch-sync` LaunchAgent. The LaunchAgent template is
-generic; render it with `__HOME__` replacement as above and bootstrap it with
+`io.vectorize.cocoindex.watch-sync` LaunchAgent (the name is retained even
+though the CocoIndex runtime is gone). The LaunchAgent template is generic;
+render it with `__HOME__` replacement as above and bootstrap it with
 `launchctl`. Do not commit the populated mirror configuration or deployment
 helper scripts; those belong under `~/.engram`.
 
-> **Cold start: backfill first, live-watch second (2026-09-09).** A fresh
-> project (empty pg tables + empty tracking DB) must be populated with a
-> one-shot `--mode backfill --apps code` (+ docs/issues as needed) run
-> *before* relying on the live service. Live-watch reliably tracks warm
-> incremental deltas (add → row appears, delete → row removed, verified),
-> but a cold full-scan in live mode fingerprints files without ever flushing
-> rows to pg — observed across every flow, still undiagnosed in cocoindex
-> (present in 1.0.20, unchanged in 1.0.21). Backfill is the supported
-> cold-start path, not a workaround.
->
-> Gotcha: if the tracking DB (`~/.engram/<project>-cocoindex.db`) is wiped
-> while pg tables still exist, the next run dies with
-> `DuplicateTableError: relation ... already exists` (fresh state re-issues
-> `CREATE TABLE`). Always drop the project's pg tables (plus their FTS
-> trigger/function/index — see each flow's `teardown_sql`) before
-> re-backfilling, never wipe tracking state alone.
-
 ### 7. Choose Your Code-Intelligence Backend
 
-> See [docs/README.md's Division of Labor](README.md#hindsight-vs-cocoindex-vs-zvec-grep-vs-serena-division-of-labor)
+> See [docs/README.md's Division of Labor](README.md#hindsight-vs-engram-ingest-vs-zvec-grep-vs-serena-division-of-labor)
 > for how Serena's role here differs from Hindsight (memory) and zvec-grep
 > (search) — this section is setup instructions only, not a conceptual
 > overview.
@@ -423,42 +385,31 @@ tool still works normally when this happens.
 
 ### 8. Configure Workspace-Level MCP
 
-The project should expose one MCP route through the Engram gateway. The
-recommended deployment for a new project is the stateless runtime image, which
-keeps aggregation configuration outside the image and makes the same gateway
-portable across hosts.
+The project exposes one MCP route through the Rust `engram-mcp` gateway.
+Configure its backends in `~/.engram/runtime/native-instances.toml` using
+[`native-instances.toml.example`](native-instances.toml.example) as the
+template. The gateway is native; there is no `Dockerfile.engram` or
+`runtime-latest` image in the current repository.
 
-#### Packaged runtime image
-
-Build locally or pull the published multi-architecture image:
-
-```bash
-podman build -t localhost/engram-runtime:local -f /path/to/engram/Dockerfile.engram /path/to/engram
-# Or use: quay.io/jordigilh/engram:runtime-latest
-```
-
-Start with the generic
-[`runtime-instances.toml.example`](runtime-instances.toml.example):
+Copy and edit the example:
 
 ```bash
 mkdir -p ~/.engram/runtime
-cp /path/to/engram/docs/runtime-instances.toml.example ~/.engram/runtime/instances.toml
+cp /path/to/engram/docs/native-instances.toml.example \
+  ~/.engram/runtime/native-instances.toml
 ```
 
-Replace `my-project` and the backend URLs with the exact public route and MCP
-endpoints for this deployment. Each backend can be an HTTP MCP endpoint or a
-stdio command available inside the container. Remove backend tables the project
-does not use; the example includes an optional stdio code-backend form.
-
-Include only the backend tables that the project actually uses. HTTP backends
-accept optional string-to-string `headers` and `timeout_seconds` overrides
-(1–600 seconds; default 60); stdio backends accept `args`, `env`, and an
-optional `shared_key` for sharing one subprocess across routes. Do not define
+Replace `my-project`, the Hindsight bank URLs, the zvec-grep endpoint, and the
+Serena `allowed_roots` with this deployment's values. Each backend can be an
+HTTP MCP endpoint or a stdio command; remove tables the project does not use.
+HTTP backends accept optional string-to-string `headers` and `timeout_seconds`
+overrides (1–600 seconds; default 60); stdio backends accept `args`, `env`, and
+an optional `shared_key` for sharing one subprocess across routes. Do not define
 both `endpoint` and `backends` for one instance.
 
-The tracked [`docs/runtime-kubernaut.toml.example`](runtime-kubernaut.toml.example)
-is a Kubernaut-specific example, including the optional Kubernaut RCA backend.
-Use the generic example for unrelated projects.
+Start or restart the native gateway from its launchd/systemd unit (see
+[`INSTALL.md`](INSTALL.md#10-schedule-always-on-services-with-launchd) or
+[`INSTALL-linux.md`](INSTALL-linux.md#10-run-the-native-mcp-gateway-optional)).
 
 #### Normalized MCP tool surface
 
@@ -468,9 +419,11 @@ set; do not hand-tune per-repo subsets.
 
 - **zvec-grep (search and graph):** `zvec_grep_search`, `zvec_grep_rg`,
   `search_for_pattern`, `zvec_grep_callgraph_*`, `zvec_grep_codegraph_*`.
-- **Pattern search:** `search_for_pattern` is the public, Serena-compatible
-  tool backed by zvec-grep's managed ripgrep. `zvec_grep_rg` remains available
-  for raw `rg` commands. Serena is not the pattern-search backend.
+- **Regex search:** `search_for_pattern` is the public, Serena-compatible
+  tool backed by Serena when it exposes the name, otherwise by zvec-grep's
+  managed ripgrep; it accepts `substring_pattern`.
+  `zvec_grep_rg` remains available for raw `rg` commands. Serena is not the
+  regex-search backend.
 - **Serena (exact symbols, diagnostics, edits):** `find_symbol`,
   `get_symbols_overview`, `find_declaration`, `find_referencing_symbols`,
   `find_implementations`, `get_diagnostics_for_file`, `replace_content`,
@@ -482,31 +435,25 @@ set; do not hand-tune per-repo subsets.
 
 Onboarding check: query the project route's `tools/list` and confirm the zvec
 and Serena sets above match every other repo. If a repo lacks zvec, add the
-zvec backend; do not fall back to Serena pattern search.
+zvec backend; do not substitute an unrelated search backend.
 
-Mount the registry read-only and expose the gateway port:
+Validate the edited registry by restarting the native gateway; a registry that
+fails to load stops startup. Then query the project route:
 
 ```bash
-mkdir -p ~/.engram/runtime
-$EDITOR ~/.engram/runtime/<project>.toml
+# macOS
+launchctl kickstart -k "gui/$(id -u)/io.vectorize.engram-mcp"
+# Linux
+systemctl --user restart engram-mcp.service
 
-podman pull --policy=always quay.io/jordigilh/engram:runtime-latest
-podman run --rm \
-  --add-host host.containers.internal:host-gateway \
-  -v "$HOME/.engram/runtime/<project>.toml:/etc/engram/instances.toml:ro" \
-  -p 127.0.0.1:8896:8896 \
-  --pull=never \
-  quay.io/jordigilh/engram:runtime-latest
+curl -fsS -X POST http://127.0.0.1:8898/mcp/<project> \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' >/dev/null
 ```
 
-Pull the image explicitly so a restart never silently serves a cached tag. The
-separate pull/run form is also required on Podman 5.8, where `podman run
---pull=always` can pull a multi-architecture manifest but fail to resolve the
-same reference for the container.
-
-The image is stateless and non-root. It validates backend URLs, rejects
-credentials embedded in URLs, queries configured backends concurrently, and
-keeps one unavailable backend from taking down the whole project route.
+The native gateway validates backend URLs, rejects credentials embedded in
+URLs, queries configured backends concurrently, and keeps one unavailable
+backend from taking down the whole project route.
 
 #### OpenCode configuration
 
@@ -675,8 +622,8 @@ DOMAIN_TRIGGERS="Go code, <project>, or any <domain-specific> work"
 DOCS_BANK="<project>-docs"
 DOCS_BANK_DESCRIPTION="<project> architecture, API/CRD contracts, operations"
 ISSUES_BANK="<project>-issues"
-CODE_SEARCH_TOOL="<project>_code_search"
-CODE_SEARCH_SERVER="<project>-code"
+CODE_SEARCH_TOOL="zvec_grep_search"
+CODE_SEARCH_SERVER="zvec-grep"
 EXAMPLE_CONCEPT_QUERY="how does <domain concept> work"
 EXAMPLE_SEMANTIC_QUERY_1="where do we handle <domain concept>?"
 EXAMPLE_SEMANTIC_QUERY_2="how does the <subsystem> pipeline work?"
@@ -699,28 +646,16 @@ The template (`cursor/hindsight-memory.mdc.tmpl`) contains all the structural ru
 If the generated rule needs hand-editing beyond what the template variables
 cover (e.g. dropping a language-specific section, adding tag-scoped recall
 guidance — see `cursor/engram-hindsight-memory.mdc`/`cursor/console-hindsight-memory.mdc`
-for real examples), register the canonical/deployed pair in
-`check-rule-sync.py`'s `RULE_PAIRS` dict so drift-checking covers it:
+for real examples), edit the canonical copy under `cursor/` and redeploy it
+with the same loop. The retired `check-rule-sync.py` drift checker was removed
+with the Python package.
 
-```python
-RULE_PAIRS: dict[str, tuple[Path, Path]] = {
-    "global": (CANONICAL, DEPLOYED),
-    "<project>": (
-        REPO_ROOT / "cursor" / "<project>-hindsight-memory.mdc",
-        HOME / "go" / "src" / "github.com" / "<org>" / "<repo>" / ".cursor" / "rules" / "hindsight-memory.mdc",
-    ),
-    ...
-}
-```
+### 11. Reporting
 
-`python3 check-rule-sync.py` (no `--pair`) checks every registered pair;
-`--pair <project>` checks just one.
-
-### 11. Nightly reporting
-
-Nightly learning and reporting are not currently supported onboarding features.
-Do not add project entries to `nightly_learn.py`, `report.py`, or related
-transcript analytics configuration.
+Nightly learning and reporting were retired with the Python package. Current
+observability is the Rust gateway call log and `engram-ingest` logs; see
+[`METRICS.md`](METRICS.md). Do not add project entries to removed Python
+`nightly_learn.py`/`report.py` files.
 
 ### 12. Verify End-to-End
 
@@ -728,11 +663,11 @@ transcript analytics configuration.
 # Check banks exist
 curl -s http://localhost:8888/v1/default/banks | python3 -m json.tool
 
-# Check launchd service
-launchctl list | grep cocoindex
+# Check native ingestion service
+launchctl print "gui/$(id -u)/io.vectorize.engram-ingest.<project>"
 
-# Check CocoIndex logs
-tail -20 ~/.engram/logs/cocoindex-<project>-stderr.log
+# Check native ingestion logs
+tail -20 ~/.engram/logs/engram-ingest-<project>-stderr.log
 
 # Check zvec-grep workspace index
 zg --status /path/to/tracked/checkout
@@ -760,103 +695,18 @@ because the gateway deliberately returns `405` for GET requests:
 payload='{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 curl -sS -o /dev/null -w '%{http_code}\n' \
   -X POST -H 'Content-Type: application/json' -d "$payload" \
-  http://127.0.0.1:8896/mcp/<project>       # expected: 200
+  http://127.0.0.1:8898/mcp/<project>       # expected: 200
 curl -sS -o /dev/null -w '%{http_code}\n' \
   -X POST -H 'Content-Type: application/json' -d "$payload" \
-  http://127.0.0.1:8896/mcp/<unconfigured-project>  # expected: 404
+  http://127.0.0.1:8898/mcp/<unconfigured-project>  # expected: 404
 ```
 
-### 13. Install the Deterministic Correction Enforcement Hooks (optional)
+### 13. Correction-enforcement hooks (retired)
 
-Recall and cursor rules are *advisory* — a model can always choose not to
-call `recall`, and a summarized/compacted context can silently drop a rule's
-instructions. The hook family in `hooks/` is the harness-enforced
-alternative: Cursor hooks cannot be skipped by the model the way a rule file
-can (see docs/findings/2026-08.md for the full design rationale and spike
-history).
-
-Three hooks, sharing one per-session marker:
-
-- `hooks/detect-plan-kickoff.sh` (`beforeSubmitPrompt`) — detects Cursor's
-  auto-continue "implement the plan" message, extracts the newly-confirmed
-  plan's `overview` field plus the repo name (basename of the first
-  workspace root), and caches both to a per-session marker file.
-- `hooks/post-plan-hindsight-check.py` (`preToolUse`, matcher
-  `Write|StrReplace|Shell|EditNotebook`) — on the first matched tool call
-  after a plan is confirmed, consumes that marker and runs a real
-  `contradiction_resolution.resolve()` check (in a subprocess under a hard
-  45s wall-clock watchdog) against the target project's `shared-memory`
-  bank. A genuine contradiction hard-blocks the call with
-  `permission: deny` and a `user_message` explaining the conflict; the
-  model can then retry (same or revised) and pass through cleanly — this is
-  a one-time speed bump per plan, not a permanent lock, because the check
-  detects semantic conflict, not intent (see docs/findings/2026-08.md for a
-  real false-positive example: a plan that *deliberately* superseded a
-  stale convention looks identical to one that violates a still-valid one).
-- `hooks/post-plan-checklist-reminder.py` (`postToolUse`, same matcher) —
-  fires right after the enforcer, on the same tool call. If
-  `~/.engram/review-checklists/<repo>.md` exists for the marker's repo,
-  injects it via `additional_context` as a one-time reminder (e.g. a
-  project's Pre-PR review checklist that reviewers keep having to repeat).
-  No-ops (and is not even registered in `hooks.json`, see below) for repos
-  without a checklist file — currently that's every kubernaut repo, and all
-  dcm-project repos except `osac-service-provider`.
-
-Install into a target repo:
-
-```bash
-cd /path/to/engram
-bash hooks/install.sh /path/to/target-repo
-```
-
-This is idempotent (safe to re-run) and merges into any existing
-`.cursor/hooks.json` rather than overwriting it. It also symlinks the hook
-scripts into `~/.engram/hooks/` and the whole `hooks/review-checklists/`
-directory into `~/.engram/review-checklists/` — the single stable
-locations every onboarded repo's `hooks.json` points at, so the hooks keep
-working even if engram's own checkout path ever changes (same rationale as
-`chunking.py`'s symlink into `~/.engram/`, see step 4 above and
-docs/INSTALL.md).
-
-`install.sh` auto-detects kubernaut paths (any path containing
-`/kubernaut`) and, for those, registers only the detector+enforcer pair —
-the checklist reminder hook is not added to their `hooks.json` at all, since
-the checklist feature is DCM-specific. To add a checklist for a future
-(non-kubernaut) repo, just add `hooks/review-checklists/<repo>.md` and
-commit it — no script changes needed, the enforcer and reminder both key off
-file existence, not a hardcoded project list.
-
-> **Gotcha**: the enforcer's/reminder's `command` in `hooks.json` must
-> invoke `~/.engram/venv/bin/python3`, never a bare `python3`/`python` —
-> the real `resolve()` call needs `litellm`/`vertexai`, which only exist in
-> Hindsight's venv. `hooks/install.sh` gets this right automatically; if
-> you ever hand-edit `hooks.json`, don't "simplify" the interpreter path.
-
-> **Gotcha**: `hooks.json` embeds this machine's absolute paths and is
-> gitignored via the same blanket
-> `.cursor/*` pattern — it will not exist in a fresh clone/worktree until
-> `hooks/install.sh` is re-run there.
-
-> **Gotcha (checklist content security)**: checklist files are git-tracked
-> inside engram's own repo, not committed to the target repo (e.g.
-> `osac-service-provider`'s own contributors, most of whom don't use
-> Engram, never see this file) and not stored as a bare untracked file
-> under `~/.engram/` either — `git diff`/`git log` on
-> `hooks/review-checklists/*.md` is the real integrity control against
-> tampering. `post-plan-checklist-reminder.py`'s
-> `is_safe_checklist_content()` is a cheap secondary sanity check (max
-> length, no URLs, no obvious prompt-injection phrasing), not a
-> replacement for reviewing checklist-file diffs.
-
-Known scope limits (accepted, not bugs): a `Task` subagent's tool calls
-carry a different `session_id` than its parent conversation, so
-subagent-delegated plan implementation gets zero coverage from either the
-enforcer or the reminder; the enforcer check only fires on the *first*
-matched tool call per plan (by design — the marker is consumed immediately
-unless a checklist file is deferring it, see above), not on every
-subsequent one; and a `preToolUse` deny always deletes the marker
-immediately, so a denied-then-retried plan never gets a checklist reminder
-either (`postToolUse` never fires after a `preToolUse` deny).
+The Python correction-enforcement hook family in `hooks/` was removed with the
+Python package in #308. Do not install it on a new project. Recall and Cursor
+rules remain advisory; use the git hooks in step 14 for language-server
+freshness.
 
 ### 14. Install Self-Healing Git Hooks (recommended)
 
@@ -931,25 +781,20 @@ self-healing to fire first. Use the **family** variant instead of generic
 |------|---------|
 | `~/.engram/projects.toml` | Deployment-local project and source configuration |
 | `docs/projects.toml.example` | Canonical configuration template |
-| `src/engram/flows/configured.py` | Shared configuration-driven ingestion adapter |
-| `src/engram/search/configured.py` | Shared configuration-driven code search adapter |
-| `launchd/io.vectorize.cocoindex.configured.plist` | Generic macOS service template |
-| `launchd/io.vectorize.engram-gateway-configured.plist` | Generic native gateway service template |
+| `launchd/io.vectorize.engram-ingest.plist` | Per-project native ingestion template (render with `scripts/engram-ingest-cutover.sh`) |
+| `launchd/io.vectorize.engram-mcp.plist` | Native gateway service template |
 | `cursor/projects/<project>.vars` | Template variables for cursor rule generation |
 | `cursor/hindsight-memory.mdc.tmpl` | Shared template (do not edit per-project) |
 | `cursor/generate-mdc.sh` | Generates .mdc from template + vars |
 | `opencode.json` | OpenCode plugin and unified gateway routing |
 | Each repo's `.serena/project.yml` | Per-repo Serena language-server registration (step 7); cannot be shared/symlinked, keyed by absolute path |
-| `Dockerfile.engram` | Optional stateless, project-agnostic MCP gateway image |
-| Local `instances.toml` | Mounted runtime registry of project backends (step 8) |
+| `rust/crates/engram-ingest` | Native docs/issues/PDF/transcript ingestion |
+| `~/.engram/runtime/native-instances.toml` | Native registry of project backends (step 8) |
 | `docs/runtime-kubernaut.toml.example` | Kubernaut-only example, including the optional RCA backend; do not use as the generic template |
 | `[instances.*.backends.serena]` supervisor block (step 8a) | Rust gateway spawns one Serena per workspace; no Python multiplex service is installed |
 | `docs/native-instances.toml.example` | Canonical native registry template with the Serena supervisor block |
 | `docs/native-instances.python-rollback.toml.example` | Rollback-only URL relay for the documented soak window |
 | `systemd/engram-serena-kubernaut-family.service` and `systemd/engram-serena-project-server.service` | (Optional, steps 8) Linux (`systemd --user`) analogs of the shared-daemon launchd plists above — see `docs/INSTALL-linux.md` step 9 |
-| `hooks/install.sh` | Installs the Deterministic Correction Enforcement hook family (optional, step 13) |
-| Each opted-in repo's `.cursor/hooks.json` | Harness-enforced plan-kickoff detector + contradiction-check enforcer (+ checklist reminder for non-kubernaut repos) |
-| `hooks/review-checklists/<repo>.md` | Per-repo PR review checklist content, injected by the checklist-reminder hook when present |
 | `git-hooks/generic/*.sh` | Self-healing plain git hooks, single-repo variant: restart stale gopls/serena processes on checkout/merge/rebase/reset (recommended, step 14) |
 | `git-hooks/family/*.sh.tmpl` + `git-hooks/generate-hooks.sh` + `git-hooks/families/*.vars` | Templated variant for repos sharing a long-lived HTTP MCP daemon and restarting family services (optional, steps 8a/14) |
 | `~/.engram/git-hooks/*.sh` | Per-machine install target: symlinks (generic) or `generate-hooks.sh` output (family) land here (step 14) |
@@ -963,11 +808,11 @@ self-healing to fire first. Use the **family** variant instead of generic
 - **Code index**: zvec-grep keeps a per-checkout `.zvec-grep` index; there is
   no shared pgvector code table. Cross-repo/tag-scoped lookup is scoped by
   workspace roots instead
-- **CocoIndex state**: Separate SQLite databases (`cocoindex.db` vs `<project>-cocoindex.db`)
-  (full variant only — the tag-scoped variant adds no new CocoIndex app at all)
+- **Ingestion state**: one `engram_ingest` Postgres ledger, scoped by project;
+  no CocoIndex/LMDB state exists
 - **MCP routing**: One workspace route maps to the project's mounted TOML `instances` entry; the optional Kubernaut RCA backend is configured as data, not a new gateway branch
-- **GitHub issues/PRs totals**: scoped per project via `issues_repos` in
-  `~/.engram/projects.toml` — a project with no `issues_repos` key
-  (e.g. the no-issues-bank variant) simply contributes nothing to any total, rather
-  than defaulting to one hardcoded repo (the pre-2026-07-15 behavior; see FINDINGS.md)
+- **GitHub issues/PRs totals**: scoped per project via `issue_sources` (or the
+  legacy `issues_repos`) in `~/.engram/projects.toml` — a project with no
+  issue source (e.g. the no-issues-bank variant) contributes nothing to any
+  total, rather than defaulting to one hardcoded repo
 - **Shared**: `shared-memory` bank (behavioral corrections), Hindsight API instance, PostgreSQL

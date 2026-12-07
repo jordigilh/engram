@@ -1,5 +1,9 @@
 # Rust gateway parity matrix (issue #224)
 
+> **Historical parity record (issue #224).** The Python gateway and its tests
+> were removed in #308. Rust `engram-mcp` is the only gateway; this matrix is
+> kept as the cutover evidence, not as a comparison against live Python code.
+
 Python source of truth: `src/engram/pipeline/engram_gateway.py` and
 `tests/test_engram_gateway.py` (117 collected cases, including parametrized
 ones). Rust: `rust/crates/engram-mcp`.

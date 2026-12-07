@@ -1,5 +1,9 @@
 # Rust gateway cutover and rollback (issue #224)
 
+> **Historical cutover record.** The Python gateway and rollback plist were
+> removed in #308. Rust `engram-mcp` is the only gateway. The rollback steps
+> below are historical and are not a fresh-install or current rollback path.
+
 Target: replace the Python `engram-gateway` on `127.0.0.1:8898` with
 `engram-mcp`, keeping Python installed and runnable for rollback.
 

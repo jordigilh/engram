@@ -1,7 +1,13 @@
 # Serena per-workspace invalidation (issue #204)
 
 **Status:** Design approved; Rust supervisor/freshness/liveness slices (#286–#288)
-implemented; cutover prepared in #289, live cutover and soak pending
+implemented; cutover completed in #307. The Python paths mentioned in the
+historical implementation-status section were removed in #308.
+
+> **Historical references.** `src/engram/pipeline/serena_*.py` and the Python
+> liveness watchdog no longer exist. The current owner is
+> `rust/crates/engram-mcp` with `[instances.*.backends.serena]` in
+> `~/.engram/runtime/native-instances.toml`.
 **Date:** 2026-11-20 (updated 2026-12-02)
 **Issue:** [jordigilh/engram#204](https://github.com/jordigilh/engram/issues/204)
 **Related:** `docs/NATIVE_ENGRAM_DESIGN.md` (Stage 2),

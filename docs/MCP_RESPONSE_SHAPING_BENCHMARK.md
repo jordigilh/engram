@@ -1,5 +1,9 @@
 # MCP Response Shaping Benchmark
 
+> **Historical spike.** `spike/response_shaping.py` remains tracked, but the
+> benchmark commands below depend on the removed Python gateway and `.venv`;
+> they are non-operational records, not runnable steps.
+
 ## Scope
 
 This report documents a disabled response-shaping spike in

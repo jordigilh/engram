@@ -40,9 +40,10 @@ trigger = { mode = "full", refresh_after_consolidation = false }
 
 [projects.example.paths]
 
-# Add one source for each repository or workspace.  A source may provide docs,
-# code, or both.  The generic flow and search server use these patterns exactly
-# as written; no Python module or pyproject entry is added for this project.
+# Add one source for each repository or workspace. A source may provide docs
+# or code. The native engram-ingest service applies only docs patterns and
+# skips code-only sources. Code indexing is configured outside this file.
+# No runtime code change is needed for a new project.
 [[projects.example.sources]]
 tag = "example"
 aliases = ["example"] # optional public/legacy scope names accepted by code tools
@@ -51,8 +52,28 @@ root = "~/src/example"
 language = "go"
 docs_include = ["**/*.md"]
 docs_exclude = ["**/node_modules/**", "**/vendor/**"]
+# code_include only marks a code-only source for git-sync root collection; it
+# does not filter zvec-grep's index. Configure code patterns in zvec-grep.
 code_include = ["**/*.go", "**/*.py"]
-code_exclude = ["**/.git/**", "**/vendor/**", "**/node_modules/**"]
+
+# Native issue streams. Each entry becomes one polled source. Providers:
+# github, jira, github_discussions, github_projects. Tokens come from the
+# process environment (GITHUB_TOKEN/GH_TOKEN, JIRA_API_TOKEN), never this file.
+#
+# IMPORTANT: defining any [[projects.example.issue_sources]] disables the legacy
+# issues_repos/pr_repos/jira_* keys for this project. When you migrate to
+# issue_sources, move every existing stream here, including the GitHub block.
+#
+# [[projects.example.issue_sources]]
+# provider = "github"
+# repos = ["example/example"]
+# item_kinds = ["issue", "pr"]
+#
+# [[projects.example.issue_sources]]
+# provider = "jira"
+# server = "https://example.atlassian.net"
+# email = "operator@example.com"
+# jql = "parent = EX-123 OR key = EX-123 order by created asc"
 
 # A second repository can share the same project banks/table and stay
 # distinguishable in filepath and Hindsight metadata.

@@ -1,9 +1,16 @@
 # Serena multiplex cutover and rollback (issue #289)
 
-Status: **prepared, not executed.** Issue #289 runs after the #286/#287/#288
-stack merges. The live cutover and 7-day soak are a follow-up change window
-run by the orchestrator; this document is the complete procedure and evidence
-contract.
+> **Rollback-only, expires 2026-12-11.** The Rust Serena supervisor replaced the
+> Python multiplex in #289/#307. This procedure is retained only for the soaked
+> rollback window, which closes **2026-12-11**. It is not a fresh-install path:
+> do not install the Python multiplex or its venv/artifact on a new deployment.
+> The current topology and setup are in
+> [`native-instances.toml.example`](native-instances.toml.example) and
+> [`NEW_PROJECT_SETUP.md`](NEW_PROJECT_SETUP.md#8a-optional-native-repo-families-only-give-every-family-repo-full-readwrite-via-the-rust-serena-supervisor).
+
+Historical status at authoring: **prepared, not executed.** The cutover was
+later executed in #307. This runbook's only current use is the rollback
+procedure, and that window closes 2026-12-11.
 
 Related: [SERENA_PER_WORKSPACE_INVALIDATION.md](SERENA_PER_WORKSPACE_INVALIDATION.md)
 (design), [SERENA_INVALIDATION_ROLLOUT.md](SERENA_INVALIDATION_ROLLOUT.md)

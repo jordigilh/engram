@@ -1,9 +1,16 @@
 # Semantic Code Intelligence: Findings and Pilot Decision
 
-**Status (updated 2026-11-23, issue #210):** All managed project code routes now
-go to zvec-grep; CocoIndex is ingestion-only for docs, issues, and transcripts.
-The pilot status text below is retained as the original 2026-09-22 decision
-record.
+> **HISTORICAL (2026-12-06).** This is a dated pilot/decision record. The
+> Python/CocoIndex code-search stack it describes was removed in #283/#306 and
+> the remaining Python package in #308. **zvec-grep is the only code-search and
+> graph backend**, with Serena as the live LSP authority. Do not use the
+> configuration or comparison commands below as current setup; they are kept
+> only to preserve the findings.
+
+**Status (updated 2026-12-06):** CocoIndex and the Python runtime are removed.
+Docs, issues, PDFs, and transcripts ingest through Rust `engram-ingest`; code
+search, regex search, and graph queries come from zvec-grep. The pilot
+status text below is retained as the original 2026-09-22 decision record.
 
 **Original status (2026-09-22):** The local gateway integration now routes Kubernaut and
 `kubernaut-operator` code tools to zvec-grep as primary and schedules CocoIndex
@@ -24,6 +31,9 @@ fresh callgraph MCP tools for Go, Rust, TypeScript/TSX, and Python.
 [CocoIndex operations guide](COCOINDEX.md)
 
 ## Decision Summary
+
+> **Historical decision (2026-09-22).** The CocoIndex comparator was later
+> retired in #283/#306; zvec-grep is now the only code-search backend.
 
 Engram's responsibility remains project watching and memory/document ingestion
 into Hindsight. For the interactive live-worktree code profile, the local
@@ -111,15 +121,17 @@ The Sense profile should be evaluated as a separate backend mode. It should not
 be introduced by running both code indexes for the same project and silently
 combining results.
 
-## Existing Baseline
+## Existing Baseline (historical)
 
-Engram already has three distinct code-intelligence layers:
+This was the code-intelligence inventory at the time of the pilot. Only the
+Serena row remains current.
 
-| Layer | Current capability | Authority |
+| Layer | Then-capability | Authority |
 |---|---|---|
-| CocoIndex hybrid search | Dense plus BM25/RRF retrieval over AST-aware code chunks | Concept and identifier discovery |
-| CocoIndex structural graph | Tree-sitter extraction, cross-file call graph, blast radius, shortest path, and Leiden clustering | Fast broad structural analysis |
+| CocoIndex hybrid search (removed) | Dense plus BM25/RRF retrieval over AST-aware code chunks | Concept and identifier discovery |
+| CocoIndex structural graph (removed) | Tree-sitter extraction, cross-file call graph, blast radius, shortest path, and Leiden clustering | Fast broad structural analysis |
 | Serena | LSP-backed symbols, references, implementations, diagnostics, and safe edits | Exact type-resolved navigation and refactoring |
+| zvec-grep (current) | Hybrid search, regex search, call graph, code graph, managed ripgrep | Current code-search and graph authority |
 
 The Graphify-inspired changes are an Engram-local extension built on
 CocoIndex's `match_code()` primitive. They are not a separate Graphify service.
@@ -681,10 +693,10 @@ passes.
 
 ## References
 
-- [CocoIndex hybrid and structural search](COCOINDEX.md)
+- [CocoIndex history](COCOINDEX.md)
 - [Graphify-inspired call-graph design](CALL_GRAPH_DESIGN.md)
 - [Call-graph findings and measurements](CALL_GRAPH_CLUSTERING.md)
-- [Hindsight, CocoIndex, and Serena division of labor](README.md#hindsight-vs-cocoindex-vs-serena-division-of-labor)
+- [Hindsight, engram-ingest, and Serena division of labor](README.md#hindsight-vs-engram-ingest-vs-zvec-grep-vs-serena-division-of-labor)
 - [Issue #107: Improve recall and code search for current worktree debugging](https://github.com/jordigilh/engram/issues/107)
 - [Serena](https://github.com/oraios/serena)
 - [open-codebase-index](https://github.com/Helweg/open-codebase-index)

@@ -1,169 +1,173 @@
 # Issue Ingestion
 
-Engram issue ingestion is performed by a project's CocoIndex flow. It is a
-poller, not a filesystem watcher:
+Issue ingestion is native and owned by the Rust `engram-ingest` binary. It
+polls every configured issue stream on startup and on each scan; it is not a
+filesystem watcher.
 
-- GitHub Issues and pull requests are fetched with the authenticated `gh`
-  CLI.
-- Jira work items are fetched with Jira's REST API and retained in the
-  project's `<project>-issues` bank.
-- The default poll interval is 300 seconds.
-- Local repository mirrors are not needed for issue ingestion; mirrors are
-  used by the docs and code apps.
+Supported providers:
 
-## GitHub
+- **GitHub** issues and pull requests (`github`).
+- **Jira** work items (`jira`).
+- **GitHub Discussions** (`github_discussions`).
+- **GitHub Projects / boards** (`github_projects`).
 
-Authenticate `gh` as the operating-system user that runs the flow:
+The default scan interval is 300 seconds. A cold ledger fetches a full snapshot
+per stream; later polls reuse cursors and ETags. A provider failure or rate
+limit is isolated to its stream and retried on a later pass.
 
-```bash
-gh auth login
-```
+## Configure the streams
 
-The account must be able to read every configured repository, including
-private repositories. Configure the repository list and interval in the
-project's `~/.engram/projects.toml` table:
+Add the streams to the project's `~/.engram/projects.toml` table. The bank may
+be explicit with `issues_bank`, or inferred when exactly one `banks` entry ends
+in `-issues`.
 
 ```toml
 [projects.<project>]
 issues_bank = "<project>-issues"
-issues_repos = ["owner/repo", "owner/another-repo"]
-issues_poll_seconds = 300
+
+[[projects.<project>.issue_sources]]
+provider = "github"
+repos = ["owner/repo", "owner/another-repo"]
+item_kinds = ["issue", "pr"]
+
+[[projects.<project>.issue_sources]]
+provider = "github_discussions"
+repos = ["owner/repo"]
+limit = 50
+
+[[projects.<project>.issue_sources]]
+provider = "github_projects"
+organization = "owner"
+project_numbers = [2, 7]
+
+[[projects.<project>.issue_sources]]
+provider = "jira"
+server = "https://example.atlassian.net"
+email = "operator@example.com"
+jql = "parent = EX-123 OR key = EX-123 order by created asc"
 ```
 
-The configuration-driven adapter reads these settings for every project:
+Use `jql_file` + `jql_template` for a tracked-key list. `jql_template` must
+contain `{keys}`. A Jira project or JQL scope is optional; prefer a narrow
+scope for a new integration.
 
-| Source | TOML setting | Notes |
-|--------|--------------|-------|
-| GitHub issues and pull requests | `projects.<project>.issues_repos` | Issues and pull requests |
-| GitHub pull requests only | `projects.<project>.pr_repos` | Useful when work items come from another tracker |
-| Jira work items | `projects.<project>.jira_project` or `projects.<project>.jira_jql` | Optional tracker-specific scope |
+The legacy flat keys (`issues_repos`, `pr_repos`, `issue_provider`, `jira_*`)
+are still accepted, but `[[issue_sources]]` is the explicit form.
 
-## Jira
+## Credentials
 
-The Python flows call Jira Cloud directly at
-`/rest/api/3/search/jql`. They do not invoke the `jira` CLI as a subprocess.
-The API token is read at runtime from the macOS Keychain item:
+`engram-ingest` reads tokens from the process environment:
 
-```text
-account: jira-cli
-service: jira-cloud-api-token
-```
+| Provider | Environment |
+|---|---|
+| GitHub issues, PRs, discussions, projects | `GITHUB_TOKEN` or `GH_TOKEN` |
+| Jira | `JIRA_API_TOKEN` |
 
-Verify the item without printing its value:
+Never put a token in `projects.toml` or a repository. On macOS, the service
+wrapper `scripts/run-engram-ingest.sh` fills `GITHUB_TOKEN` from `gh auth token`
+and `JIRA_API_TOKEN` from the Keychain item configured by
+`JIRA_KEYCHAIN_ACCOUNT` / `JIRA_KEYCHAIN_SERVICE` (defaults `jira-cli` /
+`jira-cloud-api-token`).
 
 ```bash
+gh auth login
 security find-generic-password \
   -a jira-cli -s jira-cloud-api-token -w >/dev/null
 ```
 
-If it does not exist, add it with the password prompt as the final option:
+## Backfill once
+
+Install the native binary into `~/.engram/bin` first. To use a prebuilt
+release, follow [`RELEASE-RUST-BINARIES.md`](RELEASE-RUST-BINARIES.md) to
+extract the tarball, then copy the binary:
 
 ```bash
-security add-generic-password \
-  -a jira-cli -s jira-cloud-api-token -w
+mkdir -p ~/.engram/bin
+install -m 0755 engram-<version>-<platform>/engram-ingest ~/.engram/bin/engram-ingest
 ```
 
-Never put the token in `config.env`, a repository, or the Jira key file.
-
-### Tracked-key scope
-
-Flows that ingest a selected set of Jira work items read one key per line from
-a local file. For example, the Praxis flow defaults to:
-
-```text
-~/.engram/scripts/jira-keys.txt
-```
-
-Override it with `<PROJECT>_JIRA_KEYS_FILE`, or provide a comma-separated list
-with `<PROJECT>_JIRA_KEYS`. Blank lines and lines beginning with `#` are
-ignored. Keep this file local and set its permissions to `0600`.
-
-### Jira scope settings
-
-Use the settings supported by the configured project:
-
-| Jira scope | Settings |
-|------------|----------|
-| Explicit tracked keys | `projects.<project>.paths.jira_keys_file`, `projects.<project>.jira_keys` |
-| Project or JQL scope | `projects.<project>.jira_project`, `projects.<project>.jira_jql` |
-
-Use a narrow JQL scope for a new Jira integration. Do not ingest an entire
-large Jira project when only one epic or workstream is relevant.
-
-## Start Ingestion
-
-First confirm Hindsight is available and the target bank exists with the
-project's configured LLM-free chunk settings:
+Or build and install it from the repository root:
 
 ```bash
-curl -fsS http://localhost:8888/health
-curl -fsS http://localhost:8888/v1/default/banks/<project>-issues
+cargo build --manifest-path rust/Cargo.toml --release --locked -p engram-ingest
+mkdir -p ~/.engram/bin
+install -m 0755 rust/target/release/engram-ingest ~/.engram/bin/engram-ingest
 ```
 
-Run an immediate one-shot issue ingestion before installing a continuous
-service. `with-config-env.sh` loads `~/.engram/config.env` for the process:
+Then run one scan and drain. A direct binary invocation does not read the
+macOS Keychain or `gh` token itself; populate the provider environment first,
+or use the installed `~/.engram/run-engram-ingest.sh` wrapper after the service
+helper has run.
 
 ```bash
-~/.engram/with-config-env.sh \
-  ~/.engram/venv/bin/engram-flows-configured --project <project> \
-  --mode backfill --apps issues
+export GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token)}"
+# export JIRA_API_TOKEN=...  # when a Jira stream is configured
+
+ENGRAM_PROJECTS_CONFIG=~/.engram/projects.toml \
+  ~/.engram/bin/engram-ingest run \
+    --project <project> --once --drain-timeout 120
 ```
 
-For continuous polling, render the project's tracked LaunchAgent template and
-bootstrap it in the logged-in user's GUI domain:
+`--once` exits non-zero when a configured stream was skipped or a job is dead.
+A missing token is reported and its stream is skipped, so the exit status is a
+useful preflight.
+
+## Run continuously
+
+Render and enable the per-project native service. The helper refuses to start a
+second writer while a retired Python unit is still enabled, so pass either
+`--python-already-retired` after confirming it is stopped, or
+`--retire-python <unit>` on a deployment that still has one.
+
+macOS:
 
 ```bash
-sed "s|__HOME__|$HOME|g" \
-  launchd/io.vectorize.cocoindex.<project>.plist \
-  > "$HOME/Library/LaunchAgents/io.vectorize.cocoindex.<project>.plist"
-
-launchctl bootstrap "gui/$(id -u)" \
-  "$HOME/Library/LaunchAgents/io.vectorize.cocoindex.<project>.plist"
-launchctl kickstart -k "gui/$(id -u)/io.vectorize.cocoindex.<project>"
+scripts/engram-ingest-cutover.sh --project <project> --enable \
+  --python-already-retired
 ```
 
-If the service is already loaded, run this idempotent reload instead:
+Linux:
 
 ```bash
-launchctl bootout "gui/$(id -u)" \
-  "$HOME/Library/LaunchAgents/io.vectorize.cocoindex.<project>.plist" \
-  2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" \
-  "$HOME/Library/LaunchAgents/io.vectorize.cocoindex.<project>.plist"
-launchctl kickstart -k "gui/$(id -u)/io.vectorize.cocoindex.<project>"
+scripts/engram-ingest-cutover.sh --project <project> --enable \
+  --python-already-retired
 ```
 
-The generic plist runs `engram-flows-configured --project <project>` and reads
-the project's Hindsight/Postgres values and issue repositories from
-`~/.engram/projects.toml`. Deployment-specific paths and source mirror
-configuration belong under `~/.engram`, not in this repository.
+The helper installs `~/.engram/run-engram-ingest.sh`, renders
+`io.vectorize.engram-ingest.<project>.plist` (macOS) or
+`engram-ingest-<project>.service` (Linux), and enables it. Use
+`--render-only` to inspect the unit before enabling. If the project sets
+`git_sync = true`, the helper adds the native git-sync selector.
 
 ## Verify
 
-Check the service and its project-specific stderr log:
+Check the native unit and its project log:
 
 ```bash
-launchctl print "gui/$(id -u)/io.vectorize.cocoindex.<project>"
-grep -E 'Fetched .* issues|Fetched .* Jira issues|issues poll: complete' \
-  "$HOME/.engram/logs/cocoindex-<project>-stderr.log" | tail -20
+# macOS
+launchctl print "gui/$(id -u)/io.vectorize.engram-ingest.<project>"
+tail -50 ~/.engram/logs/engram-ingest-<project>-stderr.log
+
+# Linux
+systemctl --user status engram-ingest-<project>.service
+tail -50 ~/.engram/logs/engram-ingest-<project>-stderr.log
 ```
 
-Expected evidence includes GitHub fetch counts, a Jira fetch count when Jira
-is configured, and `issues poll: complete`. A missing Jira key file is a
-configuration warning; a missing Keychain item is an authentication error.
-Use the project's issues MCP tool to verify recall after ingestion, for
-example by searching for a known issue title or Jira key.
+Expected evidence includes the startup reconciliation summary, per-stream poll
+results, and worker drain output. Then verify recall through the project's
+issues route, for example by searching for a known issue title or Jira key.
 
 ## Troubleshooting
 
-- `gh ... list failed`: run `gh auth status` and verify repository visibility.
-- `Could not read ... Jira key file`: check the configured file path and
-  permissions.
-- `Could not read jira-cli API token`: recreate or authorize the Keychain item
-  using the exact account/service pair above.
-- `issues poll: complete` is absent: inspect the full project stderr log for
-  Hindsight, network, or JSON errors; the poll loop logs errors and retries on
-  the next interval.
-- A fresh code/docs deployment should use `--mode backfill` before relying on
-  live file watching. Issue polling itself can be run directly because it is
-  API-backed.
+- **A stream is skipped with a missing token**: export `GITHUB_TOKEN` /
+  `GH_TOKEN` or `JIRA_API_TOKEN` in the service environment; run
+  `gh auth status` for GitHub.
+- **Jira key file cannot be read**: check `jql_file` permissions (`0600`) and
+  confirm it is non-empty.
+- **Rate limited cursor**: expected under a cold first snapshot; the stream
+  retries on a later scan and never plans deletes from a failed poll.
+- **`--once` exits non-zero**: inspect the per-stream errors in the log; the
+  run withheld the affected data rather than reporting a clean backfill.
+- **No issue source configured**: confirm the project has at least one
+  `[[projects.<project>.issue_sources]]` entry (or the legacy `issues_repos`)
+  and an `issues_bank` or unique `-issues` bank.

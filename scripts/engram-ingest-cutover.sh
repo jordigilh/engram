@@ -23,6 +23,11 @@
 #   native unit  -> ~/.config/systemd/user/engram-ingest-<name>.service
 set -euo pipefail
 
+if ! python3 -c 'import tomllib' >/dev/null 2>&1; then
+    echo "scripts/engram-ingest-cutover.sh requires Python 3.11+ (tomllib) as python3" >&2
+    exit 1
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 

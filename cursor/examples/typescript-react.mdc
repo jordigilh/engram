@@ -41,7 +41,7 @@ has been applied, **re-recall `hindsight`** with:
 
 ## Code search: use `zvec_grep_search` tool
 
-The MCP server **zvec-grep** provides a tool named **`zvec_grep_search`**.
+The MCP server **user-zvec-grep** provides a tool named **`zvec_grep_search`**.
 Call it with `{"query": "your search terms", "limit": 10}`.
 
 Use `zvec_grep_search` when:
@@ -91,16 +91,14 @@ the indicated bank or call the indicated tool BEFORE writing code or proposing a
 
 ## Data freshness
 
-The `hindsight-docs` bank is continuously updated via CocoIndex incremental
-sync. Recalled doc content is live — trust it without re-reading source files
-unless the task requires verifying current state.
+The configured Hindsight banks are periodically reconciled by native `engram-ingest` (default scan interval: 300s). Recalled content can lag the current file, and ingestion failures can delay it further; verify the current file when freshness matters.
 
 ## Code guidance
 
 Use the right tool for the right question:
 
 - **`zvec_grep_search`** — semantic code search by meaning. The tool is on the
-  `zvec-grep` MCP server. Call it with `{"query": "...", "limit": 10}`.
+  `user-zvec-grep` MCP server. Call it with `{"query": "...", "limit": 10}`.
   Use for "where do we handle routing?", "how does the auth flow work?"
 - **hindsight** — past mistakes, conventions, behavioral patterns about code.
   Use for "how should I structure this test?", "what was corrected before?"

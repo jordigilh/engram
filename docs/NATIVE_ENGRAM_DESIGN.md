@@ -1,8 +1,23 @@
 # Native Engram Runtime and CocoIndex Replacement
 
-**Status:** Design proposal — implementation intentionally not started
+**Status:** **Completed / historical (2026-12-06).** This design was approved
+and implemented. The Rust runtime now owns the gateway, Hindsight proxy,
+ingestion, and Serena supervision; the Python/CocoIndex runtime is gone
+(#283/#306/#307/#308). Read the inventory and diagrams below as the
+pre-migration snapshot from 2026-10-02, not as current instructions.
 
-**Date:** 2026-10-02
+| Stage | Result |
+|---|---|
+| 1. Replace the Python Hindsight proxy with Rust | **Complete** — `engram-proxy :8888` |
+| 2. Replace the Python gateway and resident flow/search orchestration | **Complete** — `engram-mcp :8898` and `engram-ingest` |
+| 3. Retire CocoIndex and the Python package/services | **Complete** — #283, #306, #307, #308 |
+
+Current setup: [`INSTALL.md`](INSTALL.md), [`ISSUE_INGESTION.md`](ISSUE_INGESTION.md),
+[`NEW_PROJECT_SETUP.md`](NEW_PROJECT_SETUP.md), and [`rust/README.md`](../rust/README.md).
+
+**Original status:** design proposal — implementation intentionally not started
+
+**Original date:** 2026-10-02
 
 **Decision requested:** approve the scope, contracts, and migration gates before
 adding the native runtime.
@@ -95,9 +110,13 @@ initial contract must not depend on private zvec implementation details.
 
 ## 3. Current system inventory
 
+> **Historical snapshot (2026-10-02).** The paths and processes below were the
+> pre-migration inventory. They were replaced by the Rust runtime and deleted;
+> do not use this section as a setup guide.
+
 ### 3.1 Hindsight proxy and gateway
 
-`src/engram/pipeline/hindsight_proxy.py` is a small raw TCP proxy. It:
+`src/engram/pipeline/hindsight_proxy.py` was a small raw TCP proxy. It:
 
 - permanently owns the public Hindsight port, normally `0.0.0.0:8888`;
 - reads `~/.engram/state/active-backend.port` for every new client connection;
@@ -109,7 +128,7 @@ initial contract must not depend on private zvec implementation details.
 - leaves existing connections on the old backend during a blue/green swap;
 - closes only the affected client when a backend is unavailable.
 
-`src/engram/pipeline/engram_gateway.py` is a separate Python MCP aggregator. It
+`src/engram/pipeline/engram_gateway.py` was a separate Python MCP aggregator. It
 currently:
 
 - exposes one project-scoped MCP endpoint;
@@ -555,6 +574,10 @@ must remain the single owner of the code embedding runtime for code search.
 
 ## 10. Migration stages
 
+> **Completed.** Every stage below was executed; the Rust runtime is the only
+> implementation. This section is retained as the migration plan, not as
+> remaining work.
+
 ### Stage 0 — contract and baseline
 
 - Freeze the tool/schema/source compatibility matrix.
@@ -605,7 +628,9 @@ must remain the single owner of the code embedding runtime for code search.
 ### Stage 2D — complete code feature parity
 
 - Route all eligible project code search to zvec-grep.
-- Finish pattern search through zvec or the native tree-sitter service.
+- **Exception:** structural by-example pattern search was accepted as a drop
+  (#259 / G4), not delivered; literal/regex search is served by managed
+  ripgrep.
 - Retire `callgraph.py`/CocoIndex graph cache after zvec graph parity passes.
 - Validate worktree/branch/release-line provenance and tombstones.
 

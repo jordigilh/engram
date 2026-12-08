@@ -197,17 +197,6 @@ const SERENA_TOOLS: [&str; 17] = [
     "list_queryable_projects",
     "query_project",
 ];
-const RCA_TOOLS: [&str; 8] = [
-    "ingest_test_run",
-    "triage_test_failure",
-    "generate_rca",
-    "get_evidence",
-    "get_related_events",
-    "promote_incident",
-    "get_failure_history",
-    "get_incident_timeline",
-];
-
 fn allowed_for(backend_key: &str) -> Option<&'static [&'static str]> {
     match backend_key {
         "docs" | "issues" => Some(&RELEVANT_HINDSIGHT),
@@ -217,7 +206,6 @@ fn allowed_for(backend_key: &str) -> Option<&'static [&'static str]> {
         "docs_manual" | "issues_manual" => Some(&MANUAL_TOOLS),
         "kuadrant_docs" | "kuadrant_issues" => Some(&RECALL_ONLY_HINDSIGHT),
         "kuadrant_code" => Some(&RECALL_ONLY_CODE),
-        "rca" => Some(&RCA_TOOLS),
         _ => None,
     }
 }

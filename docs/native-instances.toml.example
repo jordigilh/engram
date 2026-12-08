@@ -57,6 +57,10 @@ args = [
 ]
 allowed_roots = ["/path/to/my-project", "/path/to/another-checkout"]
 port_base = 19000
+# Budget for the HTTP-boundary workspace authorization check. Results are
+# cached for 60 s; raise this on a loaded host so a slow canonicalize/git probe
+# does not turn a valid workspace into a retryable 503.
+auth_timeout_s = 5
 idle_ttl_s = 1800
 max_processes = 3
 ready_timeout_s = 30

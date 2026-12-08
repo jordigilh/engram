@@ -1579,6 +1579,7 @@ mod tests {
                         allowed_roots: vec!["/checkout".into()],
                         port_base: 19_000,
                         port_span: 200,
+                        auth_timeout_s: 5.0,
                         idle_ttl_s: 1_800.0,
                         max_processes: Some(3),
                         ready_timeout_s: 30.0,

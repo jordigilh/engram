@@ -104,6 +104,10 @@ pub struct SerenaSupervisorSpec {
     pub allowed_roots: Vec<String>,
     pub port_base: u16,
     pub port_span: u16,
+    /// Budget for the HTTP-boundary workspace authorization check. A loaded
+    /// host can push `canonicalize` plus the per-root `git` probes past a
+    /// tight budget, turning a valid workspace into a retryable 503.
+    pub auth_timeout_s: f64,
     pub idle_ttl_s: f64,
     pub max_processes: Option<usize>,
     pub ready_timeout_s: f64,
@@ -115,6 +119,7 @@ pub struct SerenaSupervisorSpec {
 impl SerenaSupervisorSpec {
     pub const DEFAULT_PORT_BASE: u16 = 19_000;
     pub const DEFAULT_PORT_SPAN: u16 = 200;
+    pub const DEFAULT_AUTH_TIMEOUT_S: f64 = 5.0;
     pub const DEFAULT_IDLE_TTL_S: f64 = 1_800.0;
     pub const DEFAULT_MAX_PROCESSES: usize = 3;
     pub const DEFAULT_READY_TIMEOUT_S: f64 = 30.0;
@@ -527,6 +532,13 @@ fn parse_supervisor(
         "idle_ttl_s",
         SerenaSupervisorSpec::DEFAULT_IDLE_TTL_S,
     )?;
+    let auth_timeout_s = optional_positive_f64(
+        project,
+        backend,
+        settings,
+        "auth_timeout_s",
+        SerenaSupervisorSpec::DEFAULT_AUTH_TIMEOUT_S,
+    )?;
     let ready_timeout_s = optional_positive_f64(
         project,
         backend,
@@ -570,6 +582,7 @@ fn parse_supervisor(
         allowed_roots: roots,
         port_base,
         port_span,
+        auth_timeout_s,
         idle_ttl_s,
         max_processes,
         ready_timeout_s,

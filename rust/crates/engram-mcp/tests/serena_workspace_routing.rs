@@ -427,6 +427,7 @@ fn specification(roots: &[std::path::PathBuf], port_base: u16) -> SerenaSupervis
             .collect(),
         port_base,
         port_span: 20,
+        auth_timeout_s: 5.0,
         idle_ttl_s: 1_800.0,
         max_processes: Some(3),
         ready_timeout_s: 5.0,

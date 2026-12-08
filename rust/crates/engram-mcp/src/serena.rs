@@ -38,6 +38,12 @@ use crate::serena_freshness::{
 
 pub const WORKSPACE_QUERY_PARAMETER: &str = "workspace";
 pub const AUTH_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
+/// Successful authorization results are reused for this long. The check runs
+/// on every workspace-scoped request (recall, retain, search), and each miss
+/// spawns two `git` processes per allowed root plus a canonicalize, so an
+/// uncached check is both a per-call tax and a 503 risk when the host is
+/// loaded. A short TTL keeps revocation latency bounded.
+pub const AUTH_CACHE_TTL: Duration = Duration::from_secs(60);
 pub const DEFAULT_READY_POLL: Duration = Duration::from_millis(50);
 pub const TERMINATE_GRACE: Duration = Duration::from_secs(5);
 
@@ -90,6 +96,13 @@ pub trait WorkspaceAuthorizer: Send + Sync {
 pub struct SerenaWorkspaceAuthorizer {
     roots: Vec<PathBuf>,
     timeout: Duration,
+    cache_ttl: Duration,
+    cache: StdMutex<HashMap<String, CachedAuthorization>>,
+}
+
+struct CachedAuthorization {
+    workspace: String,
+    expires: Instant,
 }
 
 impl SerenaWorkspaceAuthorizer {
@@ -108,14 +121,49 @@ impl SerenaWorkspaceAuthorizer {
         Ok(Self {
             roots: resolved,
             timeout: AUTH_CHECK_TIMEOUT,
+            cache_ttl: AUTH_CACHE_TTL,
+            cache: StdMutex::new(HashMap::new()),
         })
     }
 
     /// Test hook for the bounded authorization check (the deployed value is
-    /// two seconds, matching the Python multiplex).
+    /// configurable through `auth_timeout_s` and defaults to five seconds).
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
+    }
+
+    /// Override how long a successful authorization stays cached. A zero TTL
+    /// disables the cache.
+    pub fn with_cache_ttl(mut self, cache_ttl: Duration) -> Self {
+        self.cache_ttl = cache_ttl;
+        self
+    }
+
+    fn cached(&self, key: &str) -> Option<String> {
+        if self.cache_ttl.is_zero() {
+            return None;
+        }
+        let cache = self.cache.lock().ok()?;
+        let entry = cache.get(key)?;
+        (entry.expires > Instant::now()).then(|| entry.workspace.clone())
+    }
+
+    fn remember(&self, key: &str, workspace: &str) {
+        if self.cache_ttl.is_zero() {
+            return;
+        }
+        if let Ok(mut cache) = self.cache.lock() {
+            let now = Instant::now();
+            cache.retain(|_, entry| entry.expires > now);
+            cache.insert(
+                key.to_string(),
+                CachedAuthorization {
+                    workspace: workspace.to_string(),
+                    expires: now + self.cache_ttl,
+                },
+            );
+        }
     }
 
     pub fn roots(&self) -> &[PathBuf] {
@@ -139,6 +187,9 @@ impl WorkspaceAuthorizer for SerenaWorkspaceAuthorizer {
                 "workspace must be an absolute authorized checkout path".into(),
             ));
         }
+        if let Some(cached) = self.cached(trimmed) {
+            return Ok(cached);
+        }
         let started = std::time::Instant::now();
         let requested_path = expand_home(trimmed);
         let canonical = tokio::time::timeout(
@@ -155,20 +206,25 @@ impl WorkspaceAuthorizer for SerenaWorkspaceAuthorizer {
             }
             Ok(Err(_)) | Err(_) => return Err(WorkspaceAuthError::Timeout),
         };
-        if self.roots.iter().any(|root| root == &requested) {
-            return Ok(requested.to_string_lossy().into_owned());
-        }
-        let remaining = self
-            .timeout
-            .saturating_sub(started.elapsed())
-            .max(Duration::from_nanos(1));
-        match linked_worktree_of(&requested, &self.roots, remaining).await {
-            Ok(true) => Ok(requested.to_string_lossy().into_owned()),
-            Ok(false) => Err(WorkspaceAuthError::Denied(
-                "workspace is outside the configured Serena root allowlist".into(),
-            )),
-            Err(()) => Err(WorkspaceAuthError::Timeout),
-        }
+        let authorized = if self.roots.iter().any(|root| root == &requested) {
+            requested.to_string_lossy().into_owned()
+        } else {
+            let remaining = self
+                .timeout
+                .saturating_sub(started.elapsed())
+                .max(Duration::from_nanos(1));
+            match linked_worktree_of(&requested, &self.roots, remaining).await {
+                Ok(true) => requested.to_string_lossy().into_owned(),
+                Ok(false) => {
+                    return Err(WorkspaceAuthError::Denied(
+                        "workspace is outside the configured Serena root allowlist".into(),
+                    ))
+                }
+                Err(()) => return Err(WorkspaceAuthError::Timeout),
+            }
+        };
+        self.remember(trimmed, &authorized);
+        Ok(authorized)
     }
 }
 
@@ -1792,7 +1848,10 @@ impl SerenaWorkspaceAdapter {
         generations: Arc<StdMutex<HashMap<String, u64>>>,
         prewarmed: Arc<StdMutex<HashSet<String>>>,
     ) -> Result<Self, String> {
-        let authorizer = Arc::new(SerenaWorkspaceAuthorizer::new(&spec.allowed_roots)?);
+        let authorizer = Arc::new(
+            SerenaWorkspaceAuthorizer::new(&spec.allowed_roots)?
+                .with_timeout(Duration::from_secs_f64(spec.auth_timeout_s)),
+        );
         let catalog_workspace = authorizer
             .catalog_workspace()
             .ok_or_else(|| "Serena supervisor requires at least one allowed root".to_string())?;
@@ -3191,6 +3250,7 @@ mod tests {
             allowed_roots: vec!["/workspace".into()],
             port_base: unit_port_base(),
             port_span: 10,
+            auth_timeout_s: 5.0,
             idle_ttl_s: 30.0,
             max_processes: Some(3),
             ready_timeout_s: 1.0,
@@ -3326,6 +3386,51 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, WorkspaceAuthError::Denied(_)));
         let _ = std::fs::remove_dir_all(&linked);
+    }
+
+    #[tokio::test]
+    async fn authorizer_reuses_a_cached_success_across_calls() {
+        let root = temp_dir("cache-repo");
+        let authorizer = SerenaWorkspaceAuthorizer::new(&[root.to_string_lossy().into_owned()])
+            .unwrap()
+            .with_timeout(Duration::from_secs(10));
+        let first = authorizer.authorize(root.to_str().unwrap()).await.unwrap();
+        // Removing the checkout makes a fresh check fail, so a second success
+        // proves the cached result was served instead of re-running the probe.
+        std::fs::remove_dir_all(&root).unwrap();
+        let second = authorizer.authorize(root.to_str().unwrap()).await.unwrap();
+        assert_eq!(first, second);
+    }
+
+    #[tokio::test]
+    async fn authorizer_cache_expires_so_revocation_takes_effect() {
+        let root = temp_dir("cache-expiry-repo");
+        let authorizer = SerenaWorkspaceAuthorizer::new(&[root.to_string_lossy().into_owned()])
+            .unwrap()
+            .with_timeout(Duration::from_secs(10))
+            .with_cache_ttl(Duration::from_millis(10));
+        authorizer.authorize(root.to_str().unwrap()).await.unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(matches!(
+            authorizer.authorize(root.to_str().unwrap()).await,
+            Err(WorkspaceAuthError::Denied(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn authorizer_cache_can_be_disabled() {
+        let root = temp_dir("cache-off-repo");
+        let authorizer = SerenaWorkspaceAuthorizer::new(&[root.to_string_lossy().into_owned()])
+            .unwrap()
+            .with_timeout(Duration::from_secs(10))
+            .with_cache_ttl(Duration::ZERO);
+        authorizer.authorize(root.to_str().unwrap()).await.unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(matches!(
+            authorizer.authorize(root.to_str().unwrap()).await,
+            Err(WorkspaceAuthError::Denied(_))
+        ));
     }
 
     #[tokio::test]

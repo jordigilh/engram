@@ -98,6 +98,10 @@ pub struct SerenaWorkspaceAuthorizer {
     timeout: Duration,
     cache_ttl: Duration,
     cache: StdMutex<HashMap<String, CachedAuthorization>>,
+    /// Test-only delay applied after the filesystem check, to exercise the
+    /// difference between check-start and insertion-time cache expiry.
+    #[cfg(test)]
+    test_check_delay: Option<Duration>,
 }
 
 struct CachedAuthorization {
@@ -123,6 +127,8 @@ impl SerenaWorkspaceAuthorizer {
             timeout: AUTH_CHECK_TIMEOUT,
             cache_ttl: AUTH_CACHE_TTL,
             cache: StdMutex::new(HashMap::new()),
+            #[cfg(test)]
+            test_check_delay: None,
         })
     }
 
@@ -140,6 +146,12 @@ impl SerenaWorkspaceAuthorizer {
         self
     }
 
+    #[cfg(test)]
+    pub fn with_check_delay(mut self, delay: Duration) -> Self {
+        self.test_check_delay = Some(delay);
+        self
+    }
+
     fn cached(&self, key: &str) -> Option<String> {
         if self.cache_ttl.is_zero() {
             return None;
@@ -149,7 +161,7 @@ impl SerenaWorkspaceAuthorizer {
         (entry.expires > Instant::now()).then(|| entry.workspace.clone())
     }
 
-    fn remember(&self, key: &str, workspace: &str) {
+    fn remember(&self, key: &str, workspace: &str, observed_at: Instant) {
         if self.cache_ttl.is_zero() {
             return;
         }
@@ -160,7 +172,10 @@ impl SerenaWorkspaceAuthorizer {
                 key.to_string(),
                 CachedAuthorization {
                     workspace: workspace.to_string(),
-                    expires: now + self.cache_ttl,
+                    // Expiry is measured from when the check observed the
+                    // filesystem, not from insertion, so a slow check cannot
+                    // extend the revocation bound past the promised TTL.
+                    expires: observed_at + self.cache_ttl,
                 },
             );
         }
@@ -223,7 +238,11 @@ impl WorkspaceAuthorizer for SerenaWorkspaceAuthorizer {
                 Err(()) => return Err(WorkspaceAuthError::Timeout),
             }
         };
-        self.remember(trimmed, &authorized);
+        #[cfg(test)]
+        if let Some(delay) = self.test_check_delay {
+            tokio::time::sleep(delay).await;
+        }
+        self.remember(trimmed, &authorized, started);
         Ok(authorized)
     }
 }
@@ -2889,11 +2908,13 @@ impl BackendAdapter for SerenaWorkspaceAdapter {
         Arc::clone(&self.supervisor).start_watchdog(self.watchdog_interval);
     }
 
-    fn admin_identity(&self) -> Option<(usize, usize)> {
-        Some((
+    fn admin_identity(&self) -> Option<[usize; 4]> {
+        Some([
             Arc::as_ptr(&self.supervisor) as usize,
             Arc::as_ptr(&self.runtimes) as usize,
-        ))
+            Arc::as_ptr(&self.generations) as usize,
+            Arc::as_ptr(&self.prewarmed) as usize,
+        ])
     }
 
     fn needs_admin_token(&self) -> bool {
@@ -3431,6 +3452,41 @@ mod tests {
             authorizer.authorize(root.to_str().unwrap()).await,
             Err(WorkspaceAuthError::Denied(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn cached_authorization_expiry_is_measured_from_the_check_start() {
+        let authorizer = SerenaWorkspaceAuthorizer::new(&["/workspace".into()])
+            .unwrap()
+            .with_cache_ttl(Duration::from_secs(60));
+        // A check that started before the TTL window must not be served even
+        // though it is being inserted now. Skip only on a process whose uptime
+        // is shorter than the window (not reachable on CI).
+        let Some(observed_at) = Instant::now().checked_sub(Duration::from_secs(61)) else {
+            return;
+        };
+        authorizer.remember("/workspace", "/workspace", observed_at);
+        assert!(authorizer.cached("/workspace").is_none());
+
+        authorizer.remember("/workspace", "/workspace", Instant::now());
+        assert_eq!(
+            authorizer.cached("/workspace").as_deref(),
+            Some("/workspace")
+        );
+    }
+
+    #[tokio::test]
+    async fn authorize_records_expiry_from_the_start_of_the_check() {
+        let root = temp_dir("auth-expiry-origin");
+        let authorizer = SerenaWorkspaceAuthorizer::new(&[root.to_string_lossy().into_owned()])
+            .unwrap()
+            .with_timeout(Duration::from_secs(10))
+            .with_cache_ttl(Duration::from_millis(20))
+            .with_check_delay(Duration::from_millis(80));
+        authorizer.authorize(root.to_str().unwrap()).await.unwrap();
+        // The check began more than the TTL ago, so the entry is already
+        // expired. Insertion-time expiry would still serve it here.
+        assert!(authorizer.cached(root.to_str().unwrap()).is_none());
     }
 
     #[tokio::test]

@@ -125,6 +125,18 @@ impl SerenaSupervisorSpec {
     pub const DEFAULT_READY_TIMEOUT_S: f64 = 30.0;
     pub const DEFAULT_LIVENESS_TIMEOUT_S: f64 = 15.0;
     pub const DEFAULT_LIVENESS_CACHE_S: f64 = 30.0;
+
+    /// Identity of the Serena deployment a project route describes. The
+    /// process-wide supervisor, runtime maps, and freshness registries are
+    /// shared by this key, so per-adapter policy that the supervisor never
+    /// reads (`auth_timeout_s`) must not split it. Normalizing only that field
+    /// before formatting keeps every other field, including future ones, in
+    /// the key without hand-maintaining a field list.
+    pub fn deployment_key(&self) -> String {
+        let mut deployment = self.clone();
+        deployment.auth_timeout_s = Self::DEFAULT_AUTH_TIMEOUT_S;
+        format!("{deployment:?}")
+    }
 }
 
 #[derive(Debug, Clone, Default)]

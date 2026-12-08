@@ -25,8 +25,3 @@ headers = { Host = "127.0.0.1:8898" }
 # Host-networking mode (Linux --network host): use this URL instead.
 # url = "http://127.0.0.1:8898/mcp/kubernaut"
 workspace_routing = true
-
-[instances.kubernaut.backends.rca]
-kind = "http"
-url = "http://host.containers.internal:8897/mcp"
-headers = { Host = "localhost:8897" }

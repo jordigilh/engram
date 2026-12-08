@@ -132,10 +132,11 @@ pub trait BackendAdapter: Send + Sync {
     /// Start an out-of-band liveness sweep when the adapter owns processes.
     fn start_watchdog(&self) {}
 
-    /// Stable identity for shared admin/runtime state. Two project routes that
-    /// reuse the same supervisor and freshness registry return the same value
-    /// even though they are distinct adapter objects.
-    fn admin_identity(&self) -> Option<(usize, usize)> {
+    /// Stable identity for shared admin/runtime state: supervisor, runtimes,
+    /// generations, and prewarmed set. Two project routes that reuse the same
+    /// supervisor and freshness registry return the same value even though
+    /// they are distinct adapter objects.
+    fn admin_identity(&self) -> Option<[usize; 4]> {
         None
     }
 
@@ -1074,10 +1075,11 @@ pub fn build_project_adapters_with_cache(
             // The supervisor is process-wide state: two project routes that
             // describe the same Serena deployment must share one instance or
             // they would spawn duplicate processes for the same workspace.
-            // Share the process owner by Serena deployment config only; the
-            // per-backend HTTP timeout may differ without spawning duplicate
-            // processes for the same workspace.
-            let fingerprint = format!("{supervisor:?}");
+            // Key on deployment config only: per-adapter policy the supervisor
+            // never reads (`backend.timeout_seconds`, `auth_timeout_s`) may
+            // differ without splitting the supervisor, runtime maps, or
+            // freshness registries.
+            let fingerprint = supervisor.deployment_key();
             let shared = if let Some(existing) = cache.serena_routers.get(&fingerprint) {
                 (
                     Arc::clone(&existing.supervisor),
@@ -1651,6 +1653,49 @@ mod tests {
         slower.backends[0].1.timeout_seconds = 120.0;
         let beta = build_project_adapters_with_cache("beta", &slower, &mut cache).unwrap();
         assert!(Arc::ptr_eq(
+            &alpha[0].1.serena_supervisor().unwrap(),
+            &beta[0].1.serena_supervisor().unwrap()
+        ));
+    }
+
+    #[test]
+    fn serena_supervisors_share_when_only_the_auth_timeout_differs() {
+        let mut cache = AdapterCache::default();
+        let alpha = build_project_adapters_with_cache(
+            "alpha",
+            &serena_spec_fixture("/opt/serena"),
+            &mut cache,
+        )
+        .unwrap();
+        let mut slower_auth = serena_spec_fixture("/opt/serena");
+        slower_auth.backends[0]
+            .1
+            .supervisor
+            .as_mut()
+            .unwrap()
+            .auth_timeout_s = 10.0;
+        let beta = build_project_adapters_with_cache("beta", &slower_auth, &mut cache).unwrap();
+        assert!(Arc::ptr_eq(
+            &alpha[0].1.serena_supervisor().unwrap(),
+            &beta[0].1.serena_supervisor().unwrap()
+        ));
+        assert!(alpha[0].1.admin_identity().is_some());
+        assert_eq!(alpha[0].1.admin_identity(), beta[0].1.admin_identity());
+    }
+
+    #[test]
+    fn serena_supervisors_do_not_share_when_the_port_base_differs() {
+        let mut cache = AdapterCache::default();
+        let alpha = build_project_adapters_with_cache(
+            "alpha",
+            &serena_spec_fixture("/opt/serena"),
+            &mut cache,
+        )
+        .unwrap();
+        let mut other = serena_spec_fixture("/opt/serena");
+        other.backends[0].1.supervisor.as_mut().unwrap().port_base = 20_000;
+        let beta = build_project_adapters_with_cache("beta", &other, &mut cache).unwrap();
+        assert!(!Arc::ptr_eq(
             &alpha[0].1.serena_supervisor().unwrap(),
             &beta[0].1.serena_supervisor().unwrap()
         ));

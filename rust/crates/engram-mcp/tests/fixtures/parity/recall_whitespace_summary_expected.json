@@ -2,7 +2,7 @@
   "content": [
     {
       "type": "text",
-      "text": "Engram recall (1 of 1 results; schema engram-recall.v1)\n\n[1] memory\nkey sentence"
+      "text": "Engram recall (1 of 1 results; schema engram-recall.v1)\n\n[1] memory\nfallback text"
     }
   ],
   "isError": false,
@@ -11,7 +11,7 @@
     "results": [
       {
         "id": "memory-1",
-        "summary": "key sentence"
+        "summary": "fallback text"
       }
     ],
     "total_results": 1,

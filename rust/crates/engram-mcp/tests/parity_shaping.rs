@@ -1,8 +1,9 @@
 //! Python-reference parity fixtures for response shaping.
 //!
-//! The `fixtures/parity/*.json` pairs are generated read-only from
-//! `engram.pipeline.engram_gateway` by `fixtures/parity/generate.py`. Regenerate
-//! them when the Python reference changes, then run this suite.
+//! The `fixtures/parity/*.json` recall pairs were generated from
+//! `engram.pipeline.engram_gateway` until the Python runtime was removed in
+//! #232. Since issue #317 Rust owns the recall contract; `generate.py` is
+//! historical and must not be used to overwrite the goldens.
 
 use engram_mcp::shaping::{normalize_recall_result, truncate_pattern_result};
 use serde_json::Value;
@@ -120,7 +121,7 @@ fn recall_matches_python_goldens() {
         assert_eq!(
             normalize_recall_result(input),
             expected,
-            "recall fixture {name} diverged from Python"
+            "recall fixture {name} diverged from the canonical golden"
         );
     }
 }

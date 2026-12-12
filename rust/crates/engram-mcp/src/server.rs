@@ -32,7 +32,10 @@ use crate::protocol::{
 };
 use crate::serena::{WorkspaceAuthError, WorkspaceAuthorizer};
 use crate::session::{request_id_key, BindWorkspace, SessionStore, MAX_SESSIONS_PER_PROJECT};
-use crate::shaping::{coerce_max_answer_chars, normalize_recall_result, truncate_pattern_result};
+use crate::shaping::{
+    coerce_max_answer_chars, normalize_recall_result_with_mode, truncate_pattern_result,
+    RecallSummaryMode,
+};
 
 pub const SESSION_HEADER: &str = "mcp-session-id";
 
@@ -306,6 +309,7 @@ struct AppState {
     policy: SessionPolicy,
     origins: OriginPolicy,
     admin: AdminConfig,
+    recall_summary_mode: RecallSummaryMode,
     audit_tx:
         Option<tokio::sync::mpsc::Sender<(AuditEventOwned, tokio::sync::oneshot::Sender<()>)>>,
 }
@@ -427,6 +431,7 @@ pub fn router_with_admin(
         policy,
         origins,
         admin,
+        recall_summary_mode: RecallSummaryMode::from_env(),
         audit_tx,
     });
 
@@ -1402,6 +1407,7 @@ async fn post_endpoint(
                             workspace,
                             route,
                             freshness,
+                            recall_summary_mode: state.recall_summary_mode,
                         },
                     ) => result,
                     _ = token.cancelled() => cancelled_response(
@@ -1422,6 +1428,7 @@ async fn post_endpoint(
                         workspace,
                         route,
                         freshness,
+                        recall_summary_mode: state.recall_summary_mode,
                     },
                 )
                 .await
@@ -1439,6 +1446,7 @@ struct BackendCall<'a> {
     workspace: Option<&'a str>,
     route: Option<Route>,
     freshness: FreshnessEnvelope,
+    recall_summary_mode: RecallSummaryMode,
 }
 
 async fn handle_backend_call(backends: &BackendSet, id: Value, call: BackendCall<'_>) -> Response {
@@ -1450,6 +1458,7 @@ async fn handle_backend_call(backends: &BackendSet, id: Value, call: BackendCall
         workspace,
         route,
         freshness,
+        recall_summary_mode,
     } = call;
     let Some((backend_key, raw_name)) = route else {
         return tool_result(
@@ -1558,7 +1567,7 @@ async fn handle_backend_call(backends: &BackendSet, id: Value, call: BackendCall
     match outcome {
         Ok(mut result) => {
             if raw_name == "recall" || raw_name.ends_with("_recall") {
-                result = normalize_recall_result(result);
+                result = normalize_recall_result_with_mode(result, recall_summary_mode);
             }
             if let Some(metrics) = metrics {
                 metrics.record_result_with(project, &backend_key, tool_name, &result, &observation);

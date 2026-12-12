@@ -237,13 +237,15 @@ Add `--require-session` for strict MCP behavior (the hidden
 mode, `DELETE` and cancellation fencing apply only to requests that carry
 `Mcp-Session-Id`.
 
-## Python parity harness
+## Python parity harness (historical)
 
-`tests/fixtures/parity/` holds input/expected pairs generated from the Python
-gateway (`src/engram/pipeline/engram_gateway.py`) with
-`tests/fixtures/parity/generate.py`. `tests/parity_shaping.rs` compares the
-Rust shaping functions against those files, and `tests/gateway_routing.rs`
-checks that the HTTP gateway applies them on the real request path.
+`tests/fixtures/parity/` holds input/expected pairs recorded from the Python
+gateway (`src/engram/pipeline/engram_gateway.py`). The Python runtime was
+removed in #232; the recall goldens are now Rust-owned (issue #317), and
+`tests/fixtures/parity/generate.py` is historical evidence that must not be
+used to overwrite them. `tests/parity_shaping.rs` compares the Rust shaping
+functions against those files, and `tests/gateway_routing.rs` checks that the
+HTTP gateway applies them on the real request path.
 
 Current parity coverage (issue #224 Phase 0+2):
 
@@ -270,12 +272,11 @@ Intentional divergences: Rust returns `{}` for `ping` and JSON-RPC `-32601` for
 unknown methods, while Python returns a minimal initialize-shaped success for
 any request id. Rust also refuses non-loopback binds and Host/Origin values.
 
-Cutover status: the Rust gateway is live on `:8898` and Python is the
-documented rollback . Still deferred from the
-gateway work: `shadow_http` retires with CocoIndex (#214), and Serena's
+Cutover status: the Rust gateway is live on `:8898`; the Python runtime and
+gateway were removed in #232. Still deferred from the gateway work:
+`shadow_http` retires with CocoIndex (#214), and Serena's
 `search_for_pattern` overflow shaping moves to the Serena retirement slice
-(#213). Deleting the Python code is blocked on the remaining runtime slices
-(#212, #213, #214, #215) and the Hindsight proxy cutover; tracked in #232.
+(#213).
 
 ## Contract tests
 

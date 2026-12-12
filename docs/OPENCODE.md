@@ -511,13 +511,20 @@ client.
 The gateway normalizes Hindsight `recall` results before returning them to the
 agent. Each response uses the `engram-recall.v1` structured schema and includes
 the fact summary, provenance, tags, timestamps, compact scores, and an
-explicit result count. Summaries use deterministic `key_sentences` metadata
-when available rather than returning the source document chunk. It returns at
-most eight records and bounds each summary; the `truncated` flag and text
-notice identify when a query was too broad. Full Markdown remains available
-through `get_mental_model`. Malformed or non-Hindsight tool output passes
-through unchanged for diagnosis. Use a narrower query when the response
-reports omitted results.
+explicit result count. Summaries return the per-chunk `text` that matched, so a
+chunked document returns its section body instead of the document-level
+synthesis. A `summary` is used only when it is not identical (after trimming)
+to file-level `key_sentences`; a differently worded file-level summary cannot
+be distinguished without provenance and is treated as chunk-scoped. File-level
+`key_sentences` is never the default. Set
+`ENGRAM_RECALL_SUMMARY_MODE=key_sentences` to restore it as a last-resort
+fallback for records without chunk text; the mode is read at gateway startup,
+so restart the process after changing it. The response returns at most eight
+records and bounds each summary; the `truncated` flag and text notice identify
+when a query was too broad. A result with no usable body omits `summary`.
+Full Markdown remains available through `get_mental_model`. Malformed or
+non-Hindsight tool output passes through unchanged for diagnosis. Use a
+narrower query when the response reports omitted results.
 
 ### Shared methodology memory
 

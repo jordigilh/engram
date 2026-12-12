@@ -46,5 +46,8 @@ pub use server::{
     OriginPolicy, Project, SessionPolicy,
 };
 pub use session::SessionStore;
-pub use shaping::{coerce_max_answer_chars, normalize_recall_result, truncate_pattern_result};
+pub use shaping::{
+    coerce_max_answer_chars, normalize_recall_result, normalize_recall_result_with_mode,
+    truncate_pattern_result, RecallSummaryMode, RECALL_SUMMARY_MODE_ENV,
+};
 pub use stdio::StdioSubprocessAdapter;

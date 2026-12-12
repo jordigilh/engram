@@ -55,12 +55,30 @@ These have no Python test but pin behavior the migration must preserve:
   `reason` requirement, tombstoned replay, and the structured recovery audit
   row (`tests/serena_workspace_routing.rs`).
 
+## Post-cutover shaping change (issue #317)
+
+`recall` now prefers the per-chunk `text` a Hindsight hit already carries,
+because `engram-ingest` copies one whole-file synthesis onto every section
+chunk. Showing `key_sentences` as the default collapsed every section of a
+document into the same file-level summary.
+
+Default `ENGRAM_RECALL_SUMMARY_MODE=chunk` chain:
+
+1. non-blank per-chunk `text`;
+2. a non-blank `summary` that is not identical to file-level `key_sentences`;
+3. nothing.
+
+`ENGRAM_RECALL_SUMMARY_MODE=key_sentences` appends file-level `key_sentences`
+as a final fallback. The recall goldens were updated by hand for this change;
+Python is no longer present in this repository, so Rust is the contract and
+`fixtures/parity/generate.py` remains historical evidence only.
+
 ## Post-cutover status (2026-11-24)
 
 1. Shadow run completed: 22/22 catalogs matched and representative calls were
    byte-identical (`docs/RUST_GATEWAY_SHADOW_RUN.md`).
-2. Cutover executed: `engram-mcp` serves `:8898`; Python is rollback only
-  .
+2. Cutover executed: `engram-mcp` serves `:8898`; Python served as the
+   documented rollback until #232 removed it.
 3. Serena `search_for_pattern` overflow shaping is deferred to #213.
-4. Deleting the Python code is blocked on #212, #213, #214, #215 and the
-   Hindsight proxy cutover; tracked in #232.
+4. The Python runtime and gateway (`src/`) were removed in #232; this matrix
+   remains historical cutover evidence.

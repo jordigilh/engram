@@ -135,10 +135,25 @@ jobs:
           merge-multiple: true
 
       - name: Assemble combined checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           mkdir -p release-assets
           cp artifacts/engram-* release-assets/
+          # A rerun after the local macOS upload must preserve the macOS assets
+          # and the combined checksums must cover both platforms.
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            existing="$(mktemp -d)"
+            gh release download "${RELEASE_TAG}" --dir "${existing}" --pattern 'engram-*' --clobber
+            for asset in "${existing}"/engram-*; do
+              [[ -e "${asset}" ]] || continue
+              cp -n "${asset}" release-assets/ 2>/dev/null || true
+            done
+            rm -rf "${existing}"
+          fi
           cd release-assets
           sha256sum engram-* > SHA256SUMS
           sha256sum -c SHA256SUMS

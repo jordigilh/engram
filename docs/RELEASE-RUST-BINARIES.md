@@ -57,6 +57,13 @@ smoke-tests the release binaries, writes the macOS tarball and raw binaries unde
 regenerates the release's combined `SHA256SUMS` so it covers the Linux and macOS
 assets.
 
+The workflow and the local script coordinate through a temporary
+`release-lock-<tag>` Git ref held across asset download, checksum generation,
+and upload. The workflow retries a held lock for up to 30 minutes; if the script
+reports that the lock is held, wait for the in-flight release work and rerun it.
+If a crashed run leaves a stale lock, confirm no release work is running and
+delete the `release-lock-<tag>` ref before retrying.
+
 ## Download and verify
 
 Set the version and platform, then download the assets you need:

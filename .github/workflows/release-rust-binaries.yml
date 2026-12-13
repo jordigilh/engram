@@ -138,6 +138,27 @@ jobs:
           pattern: release-*
           merge-multiple: true
 
+      - name: Acquire release publication lock
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          lock_ref="refs/tags/release-lock-${RELEASE_TAG}"
+          for attempt in $(seq 1 60); do
+            if gh api -X POST "repos/${GH_REPO}/git/refs" \
+              -f ref="${lock_ref}" -f sha="${GITHUB_SHA}" >/dev/null 2>&1; then
+              echo "acquired ${lock_ref}"
+              echo "LOCK_ACQUIRED=1" >> "${GITHUB_ENV}"
+              exit 0
+            fi
+            echo "publication lock held; retrying in 30s (${attempt}/60)"
+            sleep 30
+          done
+          echo "could not acquire publication lock ${lock_ref}" >&2
+          exit 1
+
       - name: Assemble combined checksums
         env:
           GH_TOKEN: ${{ github.token }}
@@ -179,3 +200,13 @@ jobs:
               --title "Engram Rust gateway ${version}" \
               --generate-notes
           fi
+
+      - name: Release publication lock
+        if: always() && env.LOCK_ACQUIRED == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          gh api -X DELETE "repos/${GH_REPO}/git/refs/tags/release-lock-${RELEASE_TAG}" \
+            >/dev/null 2>&1 || true

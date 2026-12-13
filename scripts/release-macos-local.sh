@@ -117,6 +117,21 @@ tar -C "${dist}" -czf "${dist}/${stage}.tar.gz" "${stage}"
 
 # Refresh the release's combined checksums so they cover Linux and macOS.
 assert_release_workflow_complete
+lock_ref="refs/tags/release-lock-${TAG}"
+lock_acquired=0
+release_lock() {
+  if [[ "${lock_acquired}" -eq 1 ]]; then
+    gh api -X DELETE "repos/{owner}/{repo}/git/refs/tags/release-lock-${TAG}" \
+      >/dev/null 2>&1 || true
+  fi
+}
+trap release_lock EXIT
+if ! gh api -X POST "repos/{owner}/{repo}/git/refs" \
+  -f ref="${lock_ref}" -f sha="${tag_commit}" >/dev/null 2>&1; then
+  echo "release publication lock for ${TAG} is held; wait for other release work and retry" >&2
+  exit 1
+fi
+lock_acquired=1
 assert_linux_assets_present
 upload="${RUST_DIR}/target/release-dist/upload-${PLATFORM}"
 rm -rf "${upload}"
@@ -129,7 +144,6 @@ cp "${dist}/${stage}.tar.gz" "${dist}/engram-mcp-${PLATFORM}" \
   shasum -a 256 engram-* > SHA256SUMS
   shasum -a 256 -c SHA256SUMS
 )
-assert_release_workflow_complete
 assert_linux_assets_present
 gh release upload "${TAG}" \
   "${upload}/${stage}.tar.gz" \

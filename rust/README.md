@@ -66,9 +66,10 @@ Implemented:
   compatibility but not enforced for stdio (Python parity).
 - Catalog aggregation and filtering: backend prefixes, collision
   qualification, per-backend allowlists, Serena `search_for_pattern`
-  passthrough, and managed zvec freshness arguments. The internal `zg` test
-  backend still exercises the zvec-backed alias; live `code` routes hide
-  `zvec_grep_rg` exactly like Python.
+  passthrough, and managed zvec freshness arguments on schema-accepting search
+  tools only (graph/lifecycle tools receive unchanged arguments). The internal
+  `zg` test backend still exercises the zvec-backed alias; live `code` routes
+  hide `zvec_grep_rg` exactly like Python.
 - Hindsight scope enforcement, gateway-owned manual mental-model writer, and
   automatic `docs_manual`/`issues_manual` synthesis.
 - Best-effort concurrent catalog prewarm after the listener binds; `tools/list`

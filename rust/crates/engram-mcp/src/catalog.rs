@@ -369,23 +369,16 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
-const ZVEC_FRESHNESS_TOOLS: [&str; 12] = [
-    "zvec_grep_search",
-    "zvec_search_code",
-    "zvec_grep_callgraph_blast_radius",
-    "zvec_grep_callgraph_shortest_path",
-    "zvec_grep_callgraph_cluster",
-    "zvec_grep_callgraph_communities",
-    "zvec_grep_codegraph_affected",
-    "zvec_grep_codegraph_node",
-    "zvec_grep_codegraph_neighbors",
-    "zvec_grep_codegraph_relation_path",
-    "zvec_grep_codegraph_explain",
-    "zvec_grep_codegraph_capabilities",
-];
+/// The only zvec-grep tool whose published input schema declares `autoUpdate`
+/// and `freshness` (#319). Every other tool, including strict callgraph and
+/// codegraph inputs, must receive the caller's arguments unchanged. Add a tool
+/// here only when its published schema accepts both fields; never relax the
+/// upstream schema.
+const ZVEC_FRESHNESS_TOOLS: [&str; 1] = ["zvec_grep_search"];
 
 /// Require managed search reads to wait for a fresh index. Applied by routed
 /// raw name, so the `search_for_pattern` alias (raw `zvec_grep_rg`) is exempt.
+/// Graph, lifecycle, and other tools receive the caller's arguments unchanged.
 pub fn managed_zvec_arguments(raw_name: &str, arguments: Value) -> Value {
     if !ZVEC_FRESHNESS_TOOLS.contains(&raw_name) {
         return arguments;
@@ -631,13 +624,52 @@ mod tests {
     }
 
     #[test]
-    fn managed_policy_targets_raw_names_only() {
-        let updated = managed_zvec_arguments("zvec_grep_search", json!({"root": "/w"}));
+    fn managed_freshness_policy_targets_schema_accepting_search_tools_only() {
+        let updated =
+            managed_zvec_arguments("zvec_grep_search", json!({"root": "/w", "query": "q"}));
+        assert_eq!(updated["root"], "/w");
+        assert_eq!(updated["query"], "q");
         assert_eq!(updated["autoUpdate"], true);
         assert_eq!(updated["freshness"], "wait_for_fresh");
 
-        let rg = managed_zvec_arguments("zvec_grep_rg", json!({"root": "/w"}));
-        assert!(rg.get("freshness").is_none());
+        // Every other zvec tool forwards the caller's object unchanged.
+        // Callgraph/codegraph inputs reject unknown fields; legacy aliases and
+        // lifecycle tools either reject them or never received injection.
+        let pass_through_tools = [
+            "zvec_search_code",
+            "zvec_grep_rg",
+            "zvec_grep_index",
+            "zvec_grep_index_drop",
+            "zvec_grep_index_status",
+            "zvec_grep_server_status",
+            "zvec_grep_callgraph_blast_radius",
+            "zvec_grep_callgraph_shortest_path",
+            "zvec_grep_callgraph_cluster",
+            "zvec_grep_callgraph_communities",
+            "zvec_grep_codegraph_affected",
+            "zvec_grep_codegraph_node",
+            "zvec_grep_codegraph_neighbors",
+            "zvec_grep_codegraph_relation_path",
+            "zvec_grep_codegraph_explain",
+            "zvec_grep_codegraph_capabilities",
+        ];
+        for name in pass_through_tools {
+            let arguments = json!({"root": "/w", "query": "q"});
+            let forwarded = managed_zvec_arguments(name, arguments.clone());
+            assert_eq!(forwarded, arguments, "{name} must pass through unchanged");
+            assert!(
+                forwarded.get("autoUpdate").is_none(),
+                "{name} must not receive autoUpdate"
+            );
+            assert!(
+                forwarded.get("freshness").is_none(),
+                "{name} must not receive freshness"
+            );
+        }
+    }
+
+    #[test]
+    fn retryable_raw_tools_match_the_gateway_contract() {
         assert!(is_retryable_raw_tool("docs_recall"));
         assert!(is_retryable_raw_tool("kuadrant_code_search"));
         assert!(!is_retryable_raw_tool("retain"));

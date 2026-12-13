@@ -1,44 +1,63 @@
 # Prebuilt Rust gateway binaries
 
 GitHub Releases publish standalone builds of the native Engram gateway binaries
-(`engram-mcp`, `engram-ingest`, `engram-proxy`). They are built on native GitHub
-runners and are **not** container images. The old Python gateway image was
-removed with the Python runtime in #308.
+(`engram-mcp`, `engram-ingest`, `engram-proxy`). Linux builds run on native
+GitHub runners. macOS arm64 builds run locally because the GitHub macOS lane is
+not reliable. These are **not** container images. The old Python gateway image
+was removed with the Python runtime in #308.
 
 Source of truth for the release process:
 [`.github/workflows/release-rust-binaries.yml`](../.github/workflows/release-rust-binaries.yml).
 
 ## Release and version policy
 
-- Release tags have the form `rust-v<version>`, for example `rust-v0.2.0`.
+- Release tags have the form `rust-v<version>`, for example `rust-v0.2.1`.
 - `<version>` must equal `[workspace.package].version` in
   [`rust/Cargo.toml`](../rust/Cargo.toml). The workflow fails before building
   when the tag and the workspace version differ.
 - A release contains builds for `linux-amd64`, `linux-arm64`, and
-  `macos-arm64`. Linux arm64 and macOS arm64 are built natively; there is no
-  QEMU, no container build, and no cross-compilation.
+  `macos-arm64`. Linux builds are produced by the GitHub workflow; macOS arm64
+  is built and uploaded locally with
+  [`scripts/release-macos-local.sh`](../scripts/release-macos-local.sh). There is
+  no QEMU, no container build, and no cross-compilation.
 
 ## Assets
 
-For release `rust-v0.2.0`:
+For release `rust-v0.2.1`:
 
 | Asset | Description |
 |-------|-------------|
-| `engram-0.2.0-linux-amd64.tar.gz` | Three binaries for linux/amd64 |
-| `engram-0.2.0-linux-arm64.tar.gz` | Three binaries for linux/arm64 |
-| `engram-0.2.0-macos-arm64.tar.gz` | Three binaries for macos/arm64 |
+| `engram-0.2.1-linux-amd64.tar.gz` | Three binaries for linux/amd64 |
+| `engram-0.2.1-linux-arm64.tar.gz` | Three binaries for linux/arm64 |
+| `engram-0.2.1-macos-arm64.tar.gz` | Three binaries for macos/arm64 |
 | `engram-mcp-<platform>`, `engram-ingest-<platform>`, `engram-proxy-<platform>` | Raw binaries, one per platform |
 | `SHA256SUMS` | SHA-256 checksums for every asset above |
 
 Each tarball extracts to `engram-<version>-<platform>/` containing the three
 binaries.
 
+## Build and upload macOS locally
+
+The GitHub release workflow builds only the Linux assets. After it publishes the
+release, run the local macOS script from an arm64 Mac with an authenticated
+`gh`:
+
+```bash
+scripts/release-macos-local.sh rust-v0.2.1
+```
+
+The script verifies the tag matches the workspace version, builds and
+smoke-tests the release binaries, writes the macOS tarball and raw binaries under
+`rust/target/release-dist/macos-arm64/`, uploads them to the release, and
+regenerates the release's combined `SHA256SUMS` so it covers the Linux and macOS
+assets.
+
 ## Download and verify
 
 Set the version and platform, then download the assets you need:
 
 ```bash
-VERSION=0.2.0
+VERSION=0.2.1
 PLATFORM=linux-amd64        # linux-amd64 | linux-arm64 | macos-arm64
 BASE="https://github.com/jordigilh/engram/releases/download/rust-v${VERSION}"
 
@@ -70,7 +89,7 @@ Use `~/.local/bin` instead of `/usr/local/bin` for a per-user install without
 `sudo`. Then confirm the binaries run and report the release version:
 
 ```bash
-engram-mcp --version        # engram-mcp 0.2.0
+engram-mcp --version        # engram-mcp 0.2.1
 engram-ingest --version
 engram-proxy --version
 engram-mcp --help >/dev/null

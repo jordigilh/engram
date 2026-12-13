@@ -62,7 +62,9 @@ The workflow and the local script coordinate through a temporary
 and upload. The workflow retries a held lock for up to 30 minutes; if the script
 reports that the lock is held, wait for the in-flight release work and rerun it.
 If a crashed run leaves a stale lock, confirm no release work is running and
-delete the `release-lock-<tag>` ref before retrying.
+delete the `release-lock-<tag>` ref before retrying. A local run also holds
+`rust/target/release-dist/.release-macos.lock`; remove it only after confirming
+no local release script is still running.
 
 ## Download and verify
 

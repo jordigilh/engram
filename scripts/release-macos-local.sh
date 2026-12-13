@@ -45,7 +45,7 @@ if [[ "${head_commit}" != "${tag_commit}" ]]; then
   echo "check out ${TAG} before building (HEAD ${head_commit}, tag ${tag_commit})" >&2
   exit 1
 fi
-if [[ -n "$(git -C "${ROOT}" status --porcelain)" ]]; then
+if [[ -n "$(git -C "${ROOT}" status --porcelain --untracked-files=all)" ]]; then
   echo "working tree is dirty; commit or stash changes before building release assets" >&2
   exit 1
 fi

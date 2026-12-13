@@ -15,6 +15,33 @@ VERSION="${TAG#rust-v}"
 PLATFORM=macos-arm64
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUST_DIR="${ROOT}/rust"
+local_lock_dir="${RUST_DIR}/target/release-dist/.release-macos.lock"
+remote_lock_ref="refs/tags/release-lock-${TAG}"
+local_lock_acquired=0
+remote_lock_acquired=0
+
+release_remote_lock() {
+  if [[ "${remote_lock_acquired}" -eq 1 ]]; then
+    gh api -X DELETE "repos/{owner}/{repo}/git/refs/tags/release-lock-${TAG}" \
+      >/dev/null 2>&1 || true
+  fi
+}
+release_local_lock() {
+  if [[ "${local_lock_acquired}" -eq 1 ]]; then
+    rmdir "${local_lock_dir}" 2>/dev/null || true
+  fi
+}
+release_locks() {
+  release_remote_lock
+  release_local_lock
+}
+trap release_locks EXIT
+mkdir -p "$(dirname "${local_lock_dir}")"
+if ! mkdir "${local_lock_dir}" 2>/dev/null; then
+  echo "another local macOS release run holds ${local_lock_dir}; wait for it or remove a stale lock" >&2
+  exit 1
+fi
+local_lock_acquired=1
 
 if [[ "$(uname -m)" != arm64 ]]; then
   echo "this script requires an arm64 Mac (uname -m=$(uname -m))" >&2
@@ -117,21 +144,12 @@ tar -C "${dist}" -czf "${dist}/${stage}.tar.gz" "${stage}"
 
 # Refresh the release's combined checksums so they cover Linux and macOS.
 assert_release_workflow_complete
-lock_ref="refs/tags/release-lock-${TAG}"
-lock_acquired=0
-release_lock() {
-  if [[ "${lock_acquired}" -eq 1 ]]; then
-    gh api -X DELETE "repos/{owner}/{repo}/git/refs/tags/release-lock-${TAG}" \
-      >/dev/null 2>&1 || true
-  fi
-}
-trap release_lock EXIT
 if ! gh api -X POST "repos/{owner}/{repo}/git/refs" \
-  -f ref="${lock_ref}" -f sha="${tag_commit}" >/dev/null 2>&1; then
+  -f ref="${remote_lock_ref}" -f sha="${tag_commit}" >/dev/null 2>&1; then
   echo "release publication lock for ${TAG} is held; wait for other release work and retry" >&2
   exit 1
 fi
-lock_acquired=1
+remote_lock_acquired=1
 assert_linux_assets_present
 upload="${RUST_DIR}/target/release-dist/upload-${PLATFORM}"
 rm -rf "${upload}"

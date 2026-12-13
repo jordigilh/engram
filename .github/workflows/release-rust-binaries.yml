@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-rust-${{ github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   build:
     name: Build ${{ matrix.platform }}
@@ -150,7 +154,7 @@ jobs:
             gh release download "${RELEASE_TAG}" --dir "${existing}" --pattern 'engram-*' --clobber
             for asset in "${existing}"/engram-*; do
               [[ -e "${asset}" ]] || continue
-              cp -n "${asset}" release-assets/ 2>/dev/null || true
+              cp -n "${asset}" release-assets/
             done
             rm -rf "${existing}"
           fi
@@ -168,7 +172,7 @@ jobs:
           set -euo pipefail
           version="${RELEASE_TAG#rust-v}"
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-            gh release upload "${RELEASE_TAG}" release-assets/* --clobber
+            gh release upload "${RELEASE_TAG}" artifacts/engram-* release-assets/SHA256SUMS --clobber
           else
             gh release create "${RELEASE_TAG}" release-assets/* \
               --verify-tag \

@@ -38,15 +38,20 @@ binaries.
 
 ## Build and upload macOS locally
 
-The GitHub release workflow builds only the Linux assets. After it publishes the
-release, run the local macOS script from an arm64 Mac with an authenticated
-`gh`:
+The GitHub release workflow builds only the Linux assets. After the workflow for
+the tag completes successfully, check out the published tag on an arm64 Mac with
+an authenticated `gh`:
 
 ```bash
+git fetch --tags --force origin
+git checkout --detach rust-v0.2.1
+test -z "$(git status --porcelain)"
 scripts/release-macos-local.sh rust-v0.2.1
 ```
 
-The script verifies the tag matches the workspace version, builds and
+The script verifies the fetched tag matches the workspace version and `HEAD`,
+requires a clean working tree, and refuses to run until the Linux release
+workflow is complete with all eight Linux assets present. It then builds and
 smoke-tests the release binaries, writes the macOS tarball and raw binaries under
 `rust/target/release-dist/macos-arm64/`, uploads them to the release, and
 regenerates the release's combined `SHA256SUMS` so it covers the Linux and macOS

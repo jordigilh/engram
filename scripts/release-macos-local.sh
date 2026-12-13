@@ -40,6 +40,10 @@ if [[ "${head_commit}" != "${tag_commit}" ]]; then
   echo "check out ${TAG} before building (HEAD ${head_commit}, tag ${tag_commit})" >&2
   exit 1
 fi
+if [[ -n "$(git -C "${ROOT}" status --porcelain)" ]]; then
+  echo "working tree is dirty; commit or stash changes before building release assets" >&2
+  exit 1
+fi
 gh release view "${TAG}" >/dev/null || {
   echo "release ${TAG} does not exist yet; wait for the Linux workflow to publish it" >&2
   exit 1
@@ -83,7 +87,12 @@ cp "${dist}/${stage}.tar.gz" "${dist}/engram-mcp-${PLATFORM}" \
   shasum -a 256 engram-* > SHA256SUMS
   shasum -a 256 -c SHA256SUMS
 )
-gh release upload "${TAG}" "${upload}"/engram-* "${upload}/SHA256SUMS" --clobber
+gh release upload "${TAG}" \
+  "${upload}/${stage}.tar.gz" \
+  "${upload}/engram-mcp-${PLATFORM}" \
+  "${upload}/engram-ingest-${PLATFORM}" \
+  "${upload}/engram-proxy-${PLATFORM}" \
+  "${upload}/SHA256SUMS" --clobber
 
 echo "uploaded ${PLATFORM} assets for ${TAG}"
 echo "local artifacts: ${dist}"

@@ -817,6 +817,115 @@ async fn managed_zvec_search_gets_freshness_controls() {
 }
 
 #[tokio::test]
+async fn every_zvec_tool_relays_only_schema_accepting_freshness_fields() {
+    // Regression for #319: the gateway must not prepend freshness controls to
+    // schema-strict graph tools or to any other tool that never accepted them.
+    // The exact forwarded-argument assertion below is the contract gate; the
+    // mock does not validate schemas and only proves relay success.
+    let cases = vec![
+        ("zvec_grep_search", json!({"root": "/w", "query": "q"})),
+        ("zvec_search_code", json!({"root": "/w", "query": "q"})),
+        ("zvec_grep_rg", json!({"root": "/w", "command": "rg x"})),
+        ("zvec_grep_index", json!({"root": "/w"})),
+        ("zvec_grep_index_drop", json!({"root": "/w"})),
+        ("zvec_grep_index_status", json!({"root": "/w"})),
+        ("zvec_grep_server_status", json!({})),
+        (
+            "zvec_grep_callgraph_blast_radius",
+            json!({"root": "/w", "function": "Reconcile"}),
+        ),
+        (
+            "zvec_grep_callgraph_shortest_path",
+            json!({"root": "/w", "source": "a", "target": "b"}),
+        ),
+        (
+            "zvec_grep_callgraph_cluster",
+            json!({"root": "/w", "function": "Reconcile"}),
+        ),
+        ("zvec_grep_callgraph_communities", json!({"root": "/w"})),
+        (
+            "zvec_grep_codegraph_affected",
+            json!({"root": "/w", "query": "Reconcile"}),
+        ),
+        (
+            "zvec_grep_codegraph_node",
+            json!({"root": "/w", "query": "Reconcile"}),
+        ),
+        (
+            "zvec_grep_codegraph_neighbors",
+            json!({"root": "/w", "query": "Reconcile"}),
+        ),
+        (
+            "zvec_grep_codegraph_relation_path",
+            json!({"root": "/w", "source": "a", "target": "b"}),
+        ),
+        (
+            "zvec_grep_codegraph_explain",
+            json!({"root": "/w", "query": "Reconcile"}),
+        ),
+        ("zvec_grep_codegraph_capabilities", json!({"root": "/w"})),
+    ];
+    let (url, zg) = spawn_mock(MockConfig {
+        tools: cases.iter().map(|(name, _)| tool(name)).collect(),
+        call_result: json!({"content": [{"type": "text", "text": "ok"}], "isError": false}),
+        ..Default::default()
+    })
+    .await;
+    let adapter: Arc<dyn BackendAdapter> =
+        Arc::new(HttpRelayAdapter::new(&url, BTreeMap::new(), 5.0, false).unwrap());
+    // An unfiltered backend key exposes the full upstream zvec catalog so this
+    // test can relay lifecycle tools as well as the agent-visible graph surface.
+    let project = Project::with_backends("alpha", vec![("zvec".into(), adapter)]);
+    project.prewarm().await;
+    let app = router([project]);
+    let session = initialize(&app, "alpha").await;
+
+    for (index, (name, arguments)) in cases.iter().enumerate() {
+        let (status, body) = call(
+            &app,
+            "/mcp/alpha",
+            Some(&session),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 100 + index,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{name} transport");
+        let payload = sse_data(&body);
+        assert!(
+            payload.get("error").is_none(),
+            "{name} JSON-RPC error: {payload}"
+        );
+        assert_eq!(payload["result"]["isError"], false, "{name}: {payload}");
+    }
+
+    let records = zg.records.lock().unwrap();
+    let routed: Vec<&Record> = records
+        .iter()
+        .filter(|record| record.method == "tools/call")
+        .collect();
+    assert_eq!(routed.len(), cases.len());
+    for ((name, arguments), record) in cases.iter().zip(routed) {
+        assert_eq!(record.tool.as_deref(), Some(*name));
+        let forwarded = record.arguments.as_ref().expect("forwarded arguments");
+        if matches!(*name, "zvec_grep_search") {
+            assert_eq!(forwarded["root"], arguments["root"], "{name}");
+            assert_eq!(forwarded["query"], arguments["query"], "{name}");
+            assert_eq!(forwarded["autoUpdate"], true, "{name}");
+            assert_eq!(forwarded["freshness"], "wait_for_fresh", "{name}");
+        } else {
+            assert_eq!(
+                forwarded, arguments,
+                "{name} must receive exactly the caller's schema-valid arguments"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn permanent_http_and_jsonrpc_errors_are_not_retried() {
     let (url, mock) = spawn_mock(MockConfig {
         call_result: json!({"content": [], "isError": false}),

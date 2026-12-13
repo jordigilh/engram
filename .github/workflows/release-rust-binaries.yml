@@ -16,14 +16,14 @@ jobs:
       contents: read
     strategy:
       fail-fast: false
+      # macOS arm64 is built and uploaded locally with
+      # scripts/release-macos-local.sh; the GitHub macOS runner is unreliable.
       matrix:
         include:
           - platform: linux-amd64
             runner: ubuntu-24.04
           - platform: linux-arm64
             runner: ubuntu-24.04-arm
-          - platform: macos-arm64
-            runner: macos-15
     defaults:
       run:
         working-directory: rust
@@ -41,7 +41,6 @@ jobs:
           case "${{ matrix.platform }}" in
             linux-amd64) expected=x86_64 ;;
             linux-arm64) expected=aarch64 ;;
-            macos-arm64) expected=arm64 ;;
             *) echo "unknown platform ${{ matrix.platform }}" >&2; exit 1 ;;
           esac
           actual="$(uname -m)"

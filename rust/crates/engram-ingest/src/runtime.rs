@@ -495,10 +495,11 @@ impl Runtime {
                     ) {
                         Ok(sweep) => eprintln!(
                             "engram-ingest: {label}: comment sweep checked={} rebuilt={} \
-                             gone={} pruned={}; {}",
+                             gone={} errors={} pruned={}; {}",
                             sweep.items_checked,
                             sweep.items_rebuilt,
                             sweep.items_gone,
+                            sweep.item_errors,
                             sweep.rows_pruned,
                             issue_stats_suffix(&sweep.requests)
                         ),

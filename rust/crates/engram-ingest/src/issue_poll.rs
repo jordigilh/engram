@@ -38,9 +38,10 @@ use crate::issues::{
 use crate::ledger::{RecordState, SourceRecord, ISSUE_LAYOUT_VERSION};
 use crate::reconcile::{reconcile_with_removed_reason, DeleteReason, Reconciliation, ScannedFile};
 use crate::store::{
-    apply_reconciliation, delete_issue_comment_rows, load_issue_comment_rows, load_issue_cursor,
-    load_manifest, load_source_revision, save_issue_comment_rows, save_issue_cursor,
-    sync_issue_comment_rows, ApplySummary, IssueCommentRow, IssueCursor, StoreError,
+    apply_reconciliation, clear_issue_page_etags, delete_issue_comment_rows,
+    load_issue_comment_rows, load_issue_cursor, load_manifest, load_source_revision,
+    save_comment_sweep_state, save_issue_comment_rows, save_issue_cursor, sync_issue_comment_rows,
+    ApplySummary, IssueCommentRow, IssueCursor, StoreError,
 };
 
 pub const DEFAULT_GITHUB_API: &str = "https://api.github.com";
@@ -981,6 +982,7 @@ pub(crate) fn poll_github_with_state(
             api_base,
             is_pr_stream,
             stream.limit,
+            &mut stats,
             cancel,
         ) {
             Ok(second) => first_identities == second,
@@ -1076,6 +1078,10 @@ pub(crate) fn poll_github_with_state(
                     );
                     had_gone = true;
                     stats.comments_gone += 1;
+                    // Keep the last known comments indexed until a successful
+                    // fetch replaces them. The cleared list cache still forces
+                    // the next pass to rebuild.
+                    comment_row_keys.insert(item_key);
                     row.map(|row| row.payload.clone()).unwrap_or_default()
                 }
             }
@@ -1181,6 +1187,7 @@ fn github_identities(items: &[Value], is_pr_stream: bool) -> Vec<u64> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fetch_github_identities(
     transport: &dyn HttpTransport,
     initial_url: &str,
@@ -1188,12 +1195,14 @@ fn fetch_github_identities(
     api_base: &str,
     is_pr_stream: bool,
     limit: usize,
+    stats: &mut IssuePollStats,
     cancel: &dyn Fn() -> bool,
 ) -> Result<Vec<u64>, PollError> {
     let mut identities = Vec::new();
     let mut url = initial_url.to_string();
     for _ in 0..MAX_PAGES {
         check_cancel(cancel)?;
+        stats.pages_requested += 1;
         let response = transport.get(&url, headers)?;
         if response.status != 200 {
             return Err(PollError::from_status(
@@ -1245,6 +1254,19 @@ fn valid_page_query(pairs: &BTreeMap<String, String>, per_page: usize) -> bool {
             .unwrap_or(true)
 }
 
+fn repository_path_matches(path: &str, prefix: &str, repo: &str, suffix: &str) -> bool {
+    if path == format!("{prefix}/repos/{repo}/{suffix}") {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix(&format!("{prefix}/repositories/")) else {
+        return false;
+    };
+    let Some((id, tail)) = rest.split_once('/') else {
+        return false;
+    };
+    !id.is_empty() && id != "0" && id.bytes().all(|byte| byte.is_ascii_digit()) && tail == suffix
+}
+
 fn github_list_page_url(
     url: &str,
     api_base: &str,
@@ -1260,7 +1282,7 @@ fn github_list_page_url(
     };
     let prefix = base.path().trim_end_matches('/');
     urls_same_origin(&url, &base)
-        && url.path() == format!("{prefix}/repos/{repo}/{endpoint}")
+        && repository_path_matches(url.path(), prefix, repo, endpoint)
         && url.fragment().is_none()
         && pairs.get("state").map(String::as_str) == Some("all")
         && pairs.get("sort").map(String::as_str) == Some("created")
@@ -1283,7 +1305,12 @@ fn comment_page_url(url: &str, api_base: &str, repo: &str, number: u64) -> bool 
     };
     let prefix = base.path().trim_end_matches('/');
     urls_same_origin(&url, &base)
-        && url.path() == format!("{prefix}/repos/{repo}/issues/{number}/comments")
+        && repository_path_matches(
+            url.path(),
+            prefix,
+            repo,
+            &format!("issues/{number}/comments"),
+        )
         && url.fragment().is_none()
         && pairs
             .keys()
@@ -2248,12 +2275,18 @@ fn changed_item_count(
     let manifest = load_manifest(client, source_id)?;
     Ok(plans
         .iter()
-        .filter(|plan| match manifest.documents.get(&plan.relative_path) {
-            Some(document) => {
-                document.state != RecordState::Active
-                    || document.content_sha256 != plan.snapshot_sha256
+        .filter(|plan| {
+            if plan.calls.is_empty() {
+                return false;
             }
-            None => true,
+            match manifest.documents.get(&plan.relative_path) {
+                Some(document) => {
+                    document.state != RecordState::Active
+                        || document.content_sha256 != plan.snapshot_sha256
+                        || document.layout_version != ISSUE_LAYOUT_VERSION
+                }
+                None => true,
+            }
         })
         .count())
 }
@@ -2395,8 +2428,15 @@ pub fn ingest_issue_stream_with_cancel(
                 last_error: None,
                 status: "ok".to_string(),
                 page_etags: snapshot.page_etags,
-                // A complete full pass is a superset of the comment sweep.
-                last_comment_sweep_at: Some(now),
+                // Only a stable pass visited every stored comment item. An
+                // unstable pass must not postpone the bounded sweep.
+                last_comment_sweep_at: if snapshot.deletions_allowed {
+                    Some(now)
+                } else {
+                    previous
+                        .as_ref()
+                        .and_then(|cursor| cursor.last_comment_sweep_at)
+                },
             };
             let stats = snapshot.stats;
             save_issue_cursor(client, source_id, &cursor, now)?;
@@ -2433,6 +2473,7 @@ pub struct CommentSweepStats {
     pub items_checked: usize,
     pub items_rebuilt: usize,
     pub items_gone: usize,
+    pub item_errors: usize,
     pub rows_pruned: usize,
     pub requests: IssuePollStats,
 }
@@ -2443,6 +2484,7 @@ struct CommentSweepPlan {
     upserts: Vec<IssueCommentRow>,
     gone: Vec<String>,
     pruned: Vec<String>,
+    errors: Vec<String>,
     stats: CommentSweepStats,
 }
 
@@ -2457,10 +2499,12 @@ pub fn comment_sweep_due(
     let Some(last) = cursor.and_then(|cursor| cursor.last_comment_sweep_at) else {
         return true;
     };
-    let Ok(interval) = chrono::Duration::from_std(interval) else {
-        return true;
-    };
-    now.signed_duration_since(last) >= interval
+    match now.signed_duration_since(last).to_std() {
+        Ok(elapsed) => elapsed >= interval,
+        // A clock in the future, or an elapsed duration outside the std range,
+        // is treated as due. An oversized configured interval is not due.
+        Err(_) => now < last,
+    }
 }
 
 /// Revalidate stored comment pages for one stream. Comment edits do not move a
@@ -2478,17 +2522,24 @@ pub fn revalidate_issue_comments(
     now: DateTime<Utc>,
     cancel: &dyn Fn() -> bool,
 ) -> Result<CommentSweepStats, IssueIngestError> {
-    let cursor = load_issue_cursor(client, source_id)?;
-    let rows = if stream.provider == IssueProvider::GitHub {
-        load_issue_comment_rows(client, source_id)?
-    } else {
-        Vec::new()
-    };
+    if stream.provider != IssueProvider::GitHub {
+        return Ok(CommentSweepStats::default());
+    }
+    if cancel() {
+        return Err(IssueIngestError::Cancelled);
+    }
+    // Capture the expected revision before observing provider content; a
+    // competing commit during the sweep must make this plan stale.
+    let base_revision = load_source_revision(client, source_id)?;
+    let rows = load_issue_comment_rows(client, source_id)?;
     let plan = match plan_comment_revalidation(transport, token, api_base, stream, &rows, cancel) {
         Ok(plan) => plan,
         Err(PollError::Cancelled) => return Err(IssueIngestError::Cancelled),
         Err(error) => return Err(IssueIngestError::Poll(error)),
     };
+    if cancel() {
+        return Err(IssueIngestError::Cancelled);
+    }
     record_issue_metric(
         "engram_ingest_issue_comments_total",
         stream,
@@ -2517,16 +2568,19 @@ pub fn revalidate_issue_comments(
             .saturating_sub(plan.stats.requests.comments_not_modified) as u64,
     );
     if let Some(snapshot) = &plan.snapshot {
-        let base_revision = load_source_revision(client, source_id)?;
         apply_snapshot(client, source_id, snapshot, base_revision, now)?;
+    }
+    if !plan.gone.is_empty() {
+        // Persist the forced list rebuild before the gone row disappears.
+        clear_issue_page_etags(client, source_id, now)?;
     }
     let mut stale = plan.gone.clone();
     stale.extend(plan.pruned.iter().cloned());
     delete_issue_comment_rows(client, source_id, &stale)?;
     save_issue_comment_rows(client, source_id, &plan.upserts, now)?;
-    let mut cursor = cursor.unwrap_or_default();
-    cursor.last_comment_sweep_at = Some(now);
-    save_issue_cursor(client, source_id, &cursor, now)?;
+    // Persist only the clock. A full poll may have committed while the sweep
+    // was making requests, so never write back the whole stale cursor.
+    save_comment_sweep_state(client, source_id, now, false)?;
     Ok(plan.stats)
 }
 
@@ -2583,167 +2637,184 @@ fn plan_comment_revalidation(
             continue;
         }
 
-        let mut rebuild = row.page_etags.is_empty();
-        if !rebuild {
-            let usable = row
-                .page_etags
-                .keys()
-                .all(|url| comment_page_url(url, api_base, repo, number));
-            if !usable {
-                rebuild = true;
-            } else {
-                let mut all_not_modified = true;
-                for (url, etag) in &row.page_etags {
-                    check_cancel(cancel)?;
-                    plan.stats.requests.comments_requested += 1;
-                    let mut request_headers = headers.clone();
-                    request_headers.push(("If-None-Match", etag.clone()));
-                    let response = transport.get(url, &request_headers)?;
-                    match response.status {
-                        304 => plan.stats.requests.comments_not_modified += 1,
-                        200 => {
-                            all_not_modified = false;
-                            break;
-                        }
-                        404 | 410 => {
-                            plan.gone.push(row.item_key.clone());
-                            plan.stats.items_gone += 1;
-                            break;
-                        }
-                        status => {
-                            return Err(PollError::from_status(
-                                status,
-                                &response.headers,
-                                response.body,
-                            ))
-                        }
-                    }
-                }
-                if plan.gone.last() == Some(&row.item_key) {
-                    continue;
-                }
-                rebuild = !all_not_modified;
-                if all_not_modified
-                    && !row.payload.is_empty()
-                    && row.payload.len() % GITHUB_PAGE_SIZE == 0
-                {
-                    let last_page = row
-                        .page_etags
-                        .keys()
-                        .filter_map(|url| comment_page_number(url))
-                        .max()
-                        .unwrap_or(1);
-                    let probe = format!(
-                        "{comments_root}/{number}/comments?per_page={GITHUB_PAGE_SIZE}&page={}",
-                        last_page + 1
-                    );
-                    check_cancel(cancel)?;
-                    plan.stats.requests.comments_requested += 1;
-                    let response = transport.get(&probe, &headers)?;
-                    match response.status {
-                        200 => {
-                            let page: Vec<Value> = serde_json::from_slice(&response.body)
-                                .map_err(|error| PollError::Invalid(error.to_string()))?;
-                            if !page.is_empty() {
-                                rebuild = true;
+        let result = (|| -> Result<(), PollError> {
+            let mut rebuild = row.page_etags.is_empty();
+            if !rebuild {
+                let usable = row
+                    .page_etags
+                    .keys()
+                    .all(|url| comment_page_url(url, api_base, repo, number));
+                if !usable {
+                    rebuild = true;
+                } else {
+                    let mut all_not_modified = true;
+                    for (url, etag) in &row.page_etags {
+                        check_cancel(cancel)?;
+                        plan.stats.requests.comments_requested += 1;
+                        let mut request_headers = headers.clone();
+                        request_headers.push(("If-None-Match", etag.clone()));
+                        let response = transport.get(url, &request_headers)?;
+                        match response.status {
+                            304 => plan.stats.requests.comments_not_modified += 1,
+                            200 => {
+                                all_not_modified = false;
+                                break;
+                            }
+                            404 | 410 => {
+                                // The item may still exist; rebuilding its item
+                                // payload below decides whether the row is gone.
+                                all_not_modified = false;
+                                break;
+                            }
+                            status => {
+                                return Err(PollError::from_status(
+                                    status,
+                                    &response.headers,
+                                    response.body,
+                                ))
                             }
                         }
-                        304 => {}
-                        404 | 410 => {
-                            plan.gone.push(row.item_key.clone());
-                            plan.stats.items_gone += 1;
-                            continue;
-                        }
-                        status => {
-                            return Err(PollError::from_status(
-                                status,
-                                &response.headers,
-                                response.body,
-                            ))
+                    }
+                    rebuild = !all_not_modified;
+                    if all_not_modified
+                        && !row.payload.is_empty()
+                        && row.payload.len() % GITHUB_PAGE_SIZE == 0
+                    {
+                        let last_page = row
+                            .page_etags
+                            .keys()
+                            .filter_map(|url| comment_page_number(url))
+                            .max()
+                            .unwrap_or(1);
+                        let probe = format!(
+                            "{comments_root}/{number}/comments?per_page={GITHUB_PAGE_SIZE}&page={}",
+                            last_page + 1
+                        );
+                        check_cancel(cancel)?;
+                        plan.stats.requests.comments_requested += 1;
+                        let response = transport.get(&probe, &headers)?;
+                        match response.status {
+                            200 => {
+                                let page: Vec<Value> = serde_json::from_slice(&response.body)
+                                    .map_err(|error| PollError::Invalid(error.to_string()))?;
+                                if !page.is_empty() {
+                                    rebuild = true;
+                                }
+                            }
+                            304 => {}
+                            404 | 410 => {
+                                // A gone trailing page is a change signal; the
+                                // item fetch below distinguishes a gone item from a
+                                // gone comment page.
+                                rebuild = true;
+                            }
+                            status => {
+                                return Err(PollError::from_status(
+                                    status,
+                                    &response.headers,
+                                    response.body,
+                                ))
+                            }
                         }
                     }
                 }
             }
-        }
-        if !rebuild {
-            continue;
-        }
+            if !rebuild {
+                return Ok(());
+            }
 
-        let item_url = format!(
-            "{}/repos/{repo}/{}/{number}",
-            api_base.trim_end_matches('/'),
-            if item_kind == GitHubKind::Pr {
-                "pulls"
+            let item_url = format!(
+                "{}/repos/{repo}/{}/{number}",
+                api_base.trim_end_matches('/'),
+                if item_kind == GitHubKind::Pr {
+                    "pulls"
+                } else {
+                    "issues"
+                }
+            );
+            check_cancel(cancel)?;
+            let item_response = transport.get(&item_url, &headers)?;
+            match item_response.status {
+                404 | 410 => {
+                    record_issue_metric("engram_ingest_issue_requests_total", stream, "error", 1);
+                    plan.gone.push(row.item_key.clone());
+                    plan.stats.items_gone += 1;
+                    return Ok(());
+                }
+                200 => {
+                    record_issue_metric("engram_ingest_issue_requests_total", stream, "ok", 1);
+                }
+                status => {
+                    return Err(PollError::from_status(
+                        status,
+                        &item_response.headers,
+                        item_response.body,
+                    ))
+                }
+            }
+            let item: Value = serde_json::from_slice(&item_response.body)
+                .map_err(|error| PollError::Invalid(error.to_string()))?;
+            let comment_count = if item_kind == GitHubKind::Issue {
+                item.get("comments")
+                    .and_then(Value::as_u64)
+                    .map(|count| count as i32)
             } else {
-                "issues"
-            }
-        );
-        check_cancel(cancel)?;
-        let item_response = transport.get(&item_url, &headers)?;
-        match item_response.status {
-            404 | 410 => {
-                record_issue_metric("engram_ingest_issue_requests_total", stream, "error", 1);
-                plan.gone.push(row.item_key.clone());
-                plan.stats.items_gone += 1;
-                continue;
-            }
-            200 => {
-                record_issue_metric("engram_ingest_issue_requests_total", stream, "ok", 1);
-            }
-            status => {
-                return Err(PollError::from_status(
-                    status,
-                    &item_response.headers,
-                    item_response.body,
-                ))
-            }
+                None
+            };
+            let first_url =
+                format!("{comments_root}/{number}/comments?per_page={GITHUB_PAGE_SIZE}");
+            let (comments, page_etags) = match github_comments_snapshot(
+                transport,
+                api_base,
+                &headers,
+                &first_url,
+                &mut plan.stats.requests,
+                cancel,
+            ) {
+                Ok(snapshot) => snapshot,
+                Err(PollError::Http {
+                    status: 404 | 410, ..
+                }) => {
+                    // The item still exists but its comments endpoint is gone.
+                    // Keep the last known row so reconciliation does not delete
+                    // indexed comments; a later sweep retries it.
+                    eprintln!(
+                        "engram-ingest: {}: comment state gone; keeping cached row",
+                        row.item_key
+                    );
+                    plan.stats.requests.comments_gone += 1;
+                    record_issue_metric("engram_ingest_issue_comments_total", stream, "gone", 1);
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            let issue = GitHubIssue::from_rest(&item, item_kind, &comments)?;
+            plans.push(plan_github_issue(
+                &issue,
+                repo,
+                stream.document_prefix.as_deref(),
+                stream.chunk_size,
+                stream.chunk_overlap,
+            )?);
+            plan.upserts.push(IssueCommentRow {
+                item_key: row.item_key.clone(),
+                fingerprint: fingerprint.clone(),
+                page_etags,
+                payload: comments,
+                comment_count,
+            });
+            plan.stats.items_rebuilt += 1;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {}
+            Err(PollError::Cancelled) => return Err(PollError::Cancelled),
+            Err(error @ PollError::RateLimited { .. }) => return Err(error),
+            Err(error) => plan.errors.push(error.to_string()),
         }
-        let item: Value = serde_json::from_slice(&item_response.body)
-            .map_err(|error| PollError::Invalid(error.to_string()))?;
-        let comment_count = if item_kind == GitHubKind::Issue {
-            item.get("comments")
-                .and_then(Value::as_u64)
-                .map(|count| count as i32)
-        } else {
-            None
-        };
-        let first_url = format!("{comments_root}/{number}/comments?per_page={GITHUB_PAGE_SIZE}");
-        let (comments, page_etags) = match github_comments_snapshot(
-            transport,
-            api_base,
-            &headers,
-            &first_url,
-            &mut plan.stats.requests,
-            cancel,
-        ) {
-            Ok(snapshot) => snapshot,
-            Err(PollError::Http {
-                status: 404 | 410, ..
-            }) => {
-                plan.gone.push(row.item_key.clone());
-                plan.stats.items_gone += 1;
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        let issue = GitHubIssue::from_rest(&item, item_kind, &comments)?;
-        plans.push(plan_github_issue(
-            &issue,
-            repo,
-            stream.document_prefix.as_deref(),
-            stream.chunk_size,
-            stream.chunk_overlap,
-        )?);
-        plan.upserts.push(IssueCommentRow {
-            item_key: row.item_key.clone(),
-            fingerprint: fingerprint.clone(),
-            page_etags,
-            payload: comments,
-            comment_count,
-        });
-        plan.stats.items_rebuilt += 1;
     }
 
+    plan.stats.item_errors = plan.errors.len();
     plan.stats.requests.items_changed = plans.len();
     plan.stats.rows_pruned = plan.pruned.len();
     if !plans.is_empty() {
@@ -4321,7 +4392,8 @@ mod tests {
     #[test]
     fn full_pass_replays_stored_page_urls_and_all_304_is_not_modified() {
         let first = list_url();
-        let second = list_page_url(2);
+        // GitHub may switch a `Link: next` URL to the repository-id form.
+        let second = "https://api.github.com/repositories/42/issues?state=all&per_page=100&sort=created&direction=desc&page=2".to_string();
         let transport = ScriptedTransport::new(vec![not_modified(), not_modified()]);
         let cursor = IssueCursor {
             fingerprint: Some(stream_fingerprint(&stream())),
@@ -4772,11 +4844,14 @@ mod tests {
             payload: vec![comment(1, "A long enough human comment.")],
             comment_count: Some(1),
         };
-        let transport = ScriptedTransport::new(vec![HttpResponse {
-            status: 404,
-            headers: BTreeMap::new(),
-            body: b"gone".to_vec(),
-        }]);
+        let transport = ScriptedTransport::new(vec![
+            response(200, json!([comment(1, "A changed comment body.")])),
+            HttpResponse {
+                status: 404,
+                headers: BTreeMap::new(),
+                body: b"gone".to_vec(),
+            },
+        ]);
         let plan = plan_comment_revalidation(
             &transport,
             "token",
@@ -4807,12 +4882,22 @@ mod tests {
                 body: b"gone".to_vec(),
             },
         ]);
-        let IssuePollOutcome::Snapshot(snapshot) = poll_github(
+        let stream = stream();
+        let row = IssueCommentRow {
+            item_key: "issue:1".to_string(),
+            fingerprint: stream_fingerprint(&stream),
+            page_etags: BTreeMap::from([(comment_url(1, 1), "\"c1\"".to_string())]),
+            payload: vec![comment(1, "The previously stored comment body.")],
+            comment_count: Some(1),
+        };
+        let IssuePollOutcome::Snapshot(snapshot) = poll_github_with_comments(
             &transport,
             "token",
             "https://api.github.com",
-            &stream(),
+            &stream,
             None,
+            &[row],
+            &|| false,
         )
         .unwrap() else {
             panic!("gone comments must not fail the snapshot");
@@ -4820,6 +4905,14 @@ mod tests {
         assert_eq!(snapshot.plans.len(), 1);
         assert!(snapshot.deletions_allowed);
         assert_eq!(snapshot.stats.comments_gone, 1);
+        assert!(
+            snapshot.comment_row_keys.contains("issue:1"),
+            "the last known comment row must survive a transient 404"
+        );
+        assert!(snapshot.plans[0]
+            .calls
+            .iter()
+            .any(|call| call.content.contains("The previously stored comment body.")));
         assert!(
             snapshot.page_etags.is_empty(),
             "a gone comment page must force the next list rebuild"
@@ -4909,6 +5002,60 @@ mod tests {
         )
         .unwrap();
         assert_eq!(transport.requests()[0].1.get("if-none-match"), None);
+    }
+
+    #[test]
+    fn comment_sweep_due_handles_missing_future_and_oversized_clocks() {
+        let now = Utc::now();
+        assert!(comment_sweep_due(None, Duration::from_secs(900), now));
+        let cursor = IssueCursor {
+            last_comment_sweep_at: Some(now - chrono::Duration::seconds(1)),
+            ..IssueCursor::default()
+        };
+        assert!(!comment_sweep_due(Some(&cursor), Duration::MAX, now));
+        let future = IssueCursor {
+            last_comment_sweep_at: Some(now + chrono::Duration::hours(1)),
+            ..IssueCursor::default()
+        };
+        assert!(comment_sweep_due(
+            Some(&future),
+            Duration::from_secs(900),
+            now
+        ));
+    }
+
+    #[test]
+    fn sweep_item_failure_does_not_abort_healthy_items() {
+        let stream = stream();
+        let first = IssueCommentRow {
+            item_key: "issue:1".to_string(),
+            fingerprint: stream_fingerprint(&stream),
+            page_etags: BTreeMap::from([(comment_url(1, 1), "\"c1\"".to_string())]),
+            payload: vec![comment(1, "A long enough human comment.")],
+            comment_count: Some(1),
+        };
+        let second = IssueCommentRow {
+            item_key: "issue:2".to_string(),
+            fingerprint: stream_fingerprint(&stream),
+            page_etags: BTreeMap::from([(comment_url(2, 1), "\"c2\"".to_string())]),
+            payload: vec![comment(2, "Another long enough comment.")],
+            comment_count: Some(1),
+        };
+        let transport = ScriptedTransport::new(vec![
+            response(500, json!({"message": "boom"})),
+            not_modified(),
+        ]);
+        let plan = plan_comment_revalidation(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream,
+            &[first, second],
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(plan.stats.items_checked, 2);
+        assert_eq!(plan.stats.item_errors, 1);
     }
 
     #[test]

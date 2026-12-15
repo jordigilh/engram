@@ -115,6 +115,12 @@ fn issue_pass_metrics() -> &'static Mutex<BTreeMap<IssuePassKey, u64>> {
     ISSUE_PASS_METRICS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+/// Record a stream-level failure before/without a poll result (deferred retry,
+/// missing credential). It uses the same AU-12 request counter family.
+pub(crate) fn record_issue_failure(stream: &IssueStream, outcome: &str) {
+    record_issue_metric("engram_ingest_issue_requests_total", stream, outcome, 1);
+}
+
 /// AU-12 evidence: record the selected mode and the item change classes for a
 /// completed pass. `stream` is the stable stream identity.
 pub fn record_issue_pass(
@@ -810,54 +816,16 @@ pub fn poll_issue_stream_with_cancel(
     cursor: Option<&IssueCursor>,
     cancel: &dyn Fn() -> bool,
 ) -> Result<IssuePollOutcome, PollError> {
-    poll_issue_stream_with_state(
+    poll_issue_stream_with_state_at(
         transport,
         token,
         DEFAULT_GITHUB_API,
         stream,
         cursor,
         &[],
-        true,
+        Utc::now(),
         cancel,
     )
-}
-
-/// Poll one stream with persisted comment rows. `allow_page_etags` is false for
-/// a delta pass; comment rows still participate in both modes.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn poll_issue_stream_with_state(
-    transport: &dyn HttpTransport,
-    token: &str,
-    api_base: &str,
-    stream: &IssueStream,
-    cursor: Option<&IssueCursor>,
-    comment_rows: &[IssueCommentRow],
-    allow_page_etags: bool,
-    cancel: &dyn Fn() -> bool,
-) -> Result<IssuePollOutcome, PollError> {
-    check_cancel(cancel)?;
-    stream.validate()?;
-    let outcome = match stream.provider {
-        IssueProvider::GitHub => poll_github_with_state(
-            transport,
-            token,
-            api_base,
-            stream,
-            cursor,
-            comment_rows,
-            allow_page_etags,
-            cancel,
-        ),
-        IssueProvider::Jira => poll_jira_with_cancel(transport, token, stream, cursor, cancel),
-        IssueProvider::GitHubDiscussions => {
-            poll_discussions_with_cancel(transport, token, stream, cursor, cancel)
-        }
-        IssueProvider::GitHubProjects => poll_board_with_cancel(transport, token, stream, cancel),
-    }?;
-    // Final boundary check: a provider can finish between two loop checks
-    // (for example a single empty page) after the caller asked to stop.
-    check_cancel(cancel)?;
-    Ok(outcome)
 }
 
 /// Delta-aware stream poll with persisted comment rows and an explicit clock.
@@ -942,14 +910,14 @@ pub fn poll_github_with_cancel(
     cursor: Option<&IssueCursor>,
     cancel: &dyn Fn() -> bool,
 ) -> Result<IssuePollOutcome, PollError> {
-    poll_github_with_state(
+    poll_github_with_state_at(
         transport,
         token,
         api_base,
         stream,
         cursor,
         &[],
-        true,
+        Utc::now(),
         cancel,
     )
 }
@@ -965,14 +933,14 @@ pub fn poll_github_with_comments(
     comment_rows: &[IssueCommentRow],
     cancel: &dyn Fn() -> bool,
 ) -> Result<IssuePollOutcome, PollError> {
-    poll_github_with_state(
+    poll_github_with_state_at(
         transport,
         token,
         api_base,
         stream,
         cursor,
         comment_rows,
-        true,
+        Utc::now(),
         cancel,
     )
 }
@@ -1713,17 +1681,15 @@ fn poll_github_delta(
         if stop {
             break;
         }
-        if !same_origin(&next, api_base) {
-            return Err(PollError::Invalid(format!(
-                "refusing to follow a GitHub page on another origin: {next}"
-            )));
-        }
-        if !visited.insert(next.clone()) {
-            return Err(PollError::Invalid(format!(
-                "GitHub pagination repeated a page: {next}"
-            )));
-        }
-        url = next;
+        url = canonical_page_link(
+            &next,
+            api_base,
+            repo,
+            endpoint,
+            per_page,
+            PageLink::DeltaList,
+            &mut visited,
+        )?;
     }
 
     if matched_count as i64 > i64::from(cursor.item_count) {
@@ -1748,6 +1714,9 @@ fn poll_github_delta(
             &initial_url,
             &headers,
             api_base,
+            repo,
+            endpoint,
+            per_page,
             is_pr_stream,
             cutoff,
             stream.limit,
@@ -1791,6 +1760,27 @@ fn poll_github_delta(
         "ok",
         requests_ok,
     );
+    record_issue_metric("engram_ingest_issue_pages_total", stream, "ok", requests_ok);
+    record_issue_metric(
+        "engram_ingest_issue_pages_total",
+        stream,
+        "not_modified",
+        stats.pages_not_modified as u64,
+    );
+    record_issue_metric(
+        "engram_ingest_issue_comments_total",
+        stream,
+        "fetched",
+        stats
+            .comments_requested
+            .saturating_sub(stats.comments_not_modified) as u64,
+    );
+    record_issue_metric(
+        "engram_ingest_issue_comments_total",
+        stream,
+        "not_modified",
+        stats.comments_not_modified as u64,
+    );
     check_cancel(cancel)?;
     Ok(IssuePollOutcome::Snapshot(IssueSnapshot {
         plans,
@@ -1820,6 +1810,9 @@ fn fetch_github_delta_identities(
     initial_url: &str,
     headers: &[(&str, String)],
     api_base: &str,
+    repo: &str,
+    endpoint: &str,
+    per_page: usize,
     is_pr_stream: bool,
     cutoff: DateTime<Utc>,
     limit: usize,
@@ -1872,17 +1865,15 @@ fn fetch_github_delta_identities(
         if stop {
             return Ok(identities);
         }
-        if !same_origin(&next, api_base) {
-            return Err(PollError::Invalid(format!(
-                "refusing to follow a GitHub page on another origin: {next}"
-            )));
-        }
-        if !visited.insert(next.clone()) {
-            return Err(PollError::Invalid(format!(
-                "GitHub pagination repeated a page: {next}"
-            )));
-        }
-        url = next;
+        url = canonical_page_link(
+            &next,
+            api_base,
+            repo,
+            endpoint,
+            per_page,
+            PageLink::DeltaList,
+            &mut visited,
+        )?;
     }
     Err(PollError::Truncated(limit))
 }
@@ -1939,14 +1930,6 @@ pub fn stream_fingerprint(stream: &IssueStream) -> String {
         "issue_layout_version": ISSUE_LAYOUT_VERSION,
     });
     ContentHash::of(&serde_json::to_vec(&value).unwrap_or_default()).to_string()
-}
-
-fn same_origin(candidate: &str, base: &str) -> bool {
-    let (Ok(candidate), Ok(base)) = (reqwest::Url::parse(candidate), reqwest::Url::parse(base))
-    else {
-        return false;
-    };
-    urls_same_origin(&candidate, &base)
 }
 
 fn github_identities(items: &[Value], is_pr_stream: bool) -> Vec<u64> {
@@ -2034,6 +2017,7 @@ fn valid_page_query(pairs: &BTreeMap<String, String>, per_page: usize) -> bool {
 enum PageLink {
     List,
     Comments,
+    DeltaList,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2094,6 +2078,17 @@ fn canonical_page_link(
         PageLink::Comments => pairs
             .keys()
             .all(|key| matches!(key.as_str(), "per_page" | "page")),
+        PageLink::DeltaList => {
+            pairs.get("state").map(String::as_str) == Some("all")
+                && pairs.get("sort").map(String::as_str) == Some("updated")
+                && pairs.get("direction").map(String::as_str) == Some("desc")
+                && pairs.keys().all(|key| {
+                    matches!(
+                        key.as_str(),
+                        "state" | "sort" | "direction" | "per_page" | "page" | "since"
+                    )
+                })
+        }
     };
     if !query_allowed || !valid_page_query(&pairs, per_page) {
         return Err(PollError::Invalid(format!(
@@ -6736,12 +6731,12 @@ mod tests {
         let mut first = response(200, json!([github_item(1, "2026-01-02T00:10:00Z")]));
         first.headers.insert(
             "link".to_string(),
-            "<https://api.github.com/repos/org/repo/issues?page=2>; rel=\"next\"".to_string(),
+            "<https://api.github.com/repos/org/repo/issues?state=all&per_page=100&sort=updated&direction=desc&since=2026-01-01T23:59:00Z&page=2>; rel=\"next\"".to_string(),
         );
         let mut first_again = response(200, json!([github_item(1, "2026-01-02T00:10:00Z")]));
         first_again.headers.insert(
             "link".to_string(),
-            "<https://api.github.com/repos/org/repo/issues?page=2>; rel=\"next\"".to_string(),
+            "<https://api.github.com/repos/org/repo/issues?state=all&per_page=100&sort=updated&direction=desc&since=2026-01-01T23:59:00Z&page=2>; rel=\"next\"".to_string(),
         );
         let transport = ScriptedTransport::new(vec![
             first,
@@ -6779,12 +6774,12 @@ mod tests {
         let mut first = response(200, json!([github_item(1, "2026-01-02T00:10:00Z")]));
         first.headers.insert(
             "link".to_string(),
-            "<https://api.github.com/repos/org/repo/issues?page=2>; rel=\"next\"".to_string(),
+            "<https://api.github.com/repos/org/repo/issues?state=all&per_page=100&sort=updated&direction=desc&since=2026-01-01T23:59:00Z&page=2>; rel=\"next\"".to_string(),
         );
         let mut first_again = response(200, json!([github_item(1, "2026-01-02T00:10:00Z")]));
         first_again.headers.insert(
             "link".to_string(),
-            "<https://api.github.com/repos/org/repo/issues?page=2>; rel=\"next\"".to_string(),
+            "<https://api.github.com/repos/org/repo/issues?state=all&per_page=100&sort=updated&direction=desc&since=2026-01-01T23:59:00Z&page=2>; rel=\"next\"".to_string(),
         );
         let transport = ScriptedTransport::new(vec![
             first,
@@ -6821,12 +6816,12 @@ mod tests {
         let mut page_one = response(200, json!([github_item(1, "2026-01-02T00:10:00Z")]));
         page_one.headers.insert(
             "link".to_string(),
-            "<https://api.github.com/repos/org/repo/pulls?page=2>; rel=\"next\"".to_string(),
+            "<https://api.github.com/repos/org/repo/pulls?state=all&per_page=100&sort=updated&direction=desc&page=2>; rel=\"next\"".to_string(),
         );
         let mut page_one_again = response(200, json!([github_item(1, "2026-01-02T00:10:00Z")]));
         page_one_again.headers.insert(
             "link".to_string(),
-            "<https://api.github.com/repos/org/repo/pulls?page=2>; rel=\"next\"".to_string(),
+            "<https://api.github.com/repos/org/repo/pulls?state=all&per_page=100&sort=updated&direction=desc&page=2>; rel=\"next\"".to_string(),
         );
         let mut page_two = response(
             200,

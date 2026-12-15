@@ -17,8 +17,8 @@ use crate::config::{ConfigError, DocsSource, RuntimeConfig};
 use crate::git_sync::{GitSync, GitSyncHandle, GitSyncOutcome};
 use crate::http::{HttpTransport, ReqwestTransport};
 use crate::issue_poll::{
-    comment_sweep_due, ingest_issue_stream_with_cancel, revalidate_issue_comments,
-    IssueIngestError, IssueIngestOutcome, IssuePollStats, PollError,
+    comment_sweep_due, ingest_issue_stream_with_cancel, record_issue_failure,
+    revalidate_issue_comments, IssueIngestError, IssueIngestOutcome, IssuePollStats, PollError,
 };
 use crate::reconcile::{reconcile, Reconciliation};
 use crate::scan::{scan_source_with_shutdown, ScanError};
@@ -397,6 +397,7 @@ impl Runtime {
                 if Instant::now() < deadline {
                     let reason =
                         format!("{label}: deferred until the provider retry delay elapses");
+                    record_issue_failure(stream, "deferred");
                     eprintln!("engram-ingest: {reason}");
                     failures.push(reason);
                     continue;
@@ -408,6 +409,7 @@ impl Runtime {
                      JIRA_API_TOKEN); stream skipped",
                     stream.provider.as_str()
                 );
+                record_issue_failure(stream, "no_credential");
                 eprintln!("engram-ingest: {reason}");
                 failures.push(reason);
                 continue;

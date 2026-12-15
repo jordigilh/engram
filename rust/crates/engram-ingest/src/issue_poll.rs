@@ -4599,6 +4599,22 @@ mod tests {
             snapshot.deletions_allowed,
             "identity pass must follow the canonicalized ID link"
         );
+        let cursor = IssueCursor {
+            fingerprint: Some(stream_fingerprint(&stream())),
+            page_etags: snapshot.page_etags,
+            ..IssueCursor::default()
+        };
+        let replay = ScriptedTransport::new(vec![not_modified(), not_modified()]);
+        let outcome = poll_github(
+            &replay,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            Some(&cursor),
+        )
+        .unwrap();
+        assert!(matches!(outcome, IssuePollOutcome::NotModified(_)));
+        assert_eq!(replay.requests().len(), 2);
     }
 
     #[test]

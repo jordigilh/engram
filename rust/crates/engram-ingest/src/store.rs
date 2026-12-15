@@ -174,6 +174,7 @@ pub fn migrate(client: &mut Client) -> Result<(), StoreError> {
         ("issue_cursors", "status"),
         ("issue_cursors", "page_etags"),
         ("issue_cursors", "last_comment_sweep_at"),
+        ("issue_cursors", "state_revision"),
         ("issue_comment_etags", "source_id"),
         ("issue_comment_etags", "item_key"),
         ("issue_comment_etags", "fingerprint"),
@@ -1650,6 +1651,16 @@ pub fn load_issue_cursor(
     .transpose()
 }
 
+pub fn load_issue_state_revision(client: &mut Client, source_id: i64) -> Result<i64, StoreError> {
+    Ok(client
+        .query_opt(
+            "SELECT state_revision FROM engram_ingest.issue_cursors WHERE source_id = $1",
+            &[&source_id],
+        )?
+        .map(|row| row.get(0))
+        .unwrap_or(0))
+}
+
 pub fn save_issue_cursor(
     client: &mut Client,
     source_id: i64,
@@ -1672,6 +1683,7 @@ pub fn save_issue_cursor(
              status = EXCLUDED.status,
              page_etags = EXCLUDED.page_etags,
              last_comment_sweep_at = EXCLUDED.last_comment_sweep_at,
+             state_revision = engram_ingest.issue_cursors.state_revision + 1,
              updated_at = EXCLUDED.updated_at",
         &[
             &source_id,
@@ -1691,45 +1703,83 @@ pub fn save_issue_cursor(
     Ok(())
 }
 
-/// Invalidate only the list-page cache. The sweep calls this before deleting a
-/// gone comment row so a crash cannot leave a cached all-304 list with no row to
-/// revalidate.
-pub fn clear_issue_page_etags(
+/// Atomically apply one sweep's cache/row/clock changes against the cursor's
+/// DB-managed state token. A full poll that commits during the sweep bumps the
+/// token and makes this write stale.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_comment_sweep_state(
     client: &mut Client,
     source_id: i64,
+    expected_state_revision: i64,
+    clear_page_etags: bool,
+    stale_keys: &[String],
+    upserts: &[IssueCommentRow],
     now: DateTime<Utc>,
 ) -> Result<(), StoreError> {
-    client.execute(
+    let mut transaction = client.transaction()?;
+    transaction.execute(
+        "INSERT INTO engram_ingest.issue_cursors (source_id, status)
+         VALUES ($1, 'idle')
+         ON CONFLICT (source_id) DO NOTHING",
+        &[&source_id],
+    )?;
+    let state_revision: i64 = transaction
+        .query_one(
+            "SELECT state_revision FROM engram_ingest.issue_cursors
+              WHERE source_id = $1 FOR UPDATE",
+            &[&source_id],
+        )?
+        .get(0);
+    if state_revision != expected_state_revision {
+        transaction.rollback()?;
+        return Err(StoreError::StaleSnapshot);
+    }
+    if clear_page_etags {
+        transaction.execute(
+            "UPDATE engram_ingest.issue_cursors
+                SET page_etags = '{}'::jsonb
+              WHERE source_id = $1",
+            &[&source_id],
+        )?;
+    }
+    if !stale_keys.is_empty() {
+        transaction.execute(
+            "DELETE FROM engram_ingest.issue_comment_etags
+              WHERE source_id = $1 AND item_key = ANY($2)",
+            &[&source_id, &stale_keys],
+        )?;
+    }
+    for row in upserts {
+        transaction.execute(
+            "INSERT INTO engram_ingest.issue_comment_etags
+                 (source_id, item_key, fingerprint, page_etags, payload, comment_count, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (source_id, item_key) DO UPDATE SET
+                 fingerprint = EXCLUDED.fingerprint,
+                 page_etags = EXCLUDED.page_etags,
+                 payload = EXCLUDED.payload,
+                 comment_count = EXCLUDED.comment_count,
+                 updated_at = EXCLUDED.updated_at",
+            &[
+                &source_id,
+                &row.item_key,
+                &row.fingerprint,
+                &json_object(&row.page_etags),
+                &Value::Array(row.payload.clone()),
+                &row.comment_count,
+                &now,
+            ],
+        )?;
+    }
+    transaction.execute(
         "UPDATE engram_ingest.issue_cursors
-            SET page_etags = '{}'::jsonb, updated_at = $2
+            SET last_comment_sweep_at = $2,
+                state_revision = state_revision + 1,
+                updated_at = $2
           WHERE source_id = $1",
         &[&source_id, &now],
     )?;
-    Ok(())
-}
-
-/// Advance only the comment-sweep clock, optionally invalidating the list-page
-/// cache. This targeted update must not write back the rest of a cursor read
-/// before the sweep's provider requests: a full poll may commit in that window.
-pub fn save_comment_sweep_state(
-    client: &mut Client,
-    source_id: i64,
-    now: DateTime<Utc>,
-    clear_page_etags: bool,
-) -> Result<(), StoreError> {
-    client.execute(
-        "INSERT INTO engram_ingest.issue_cursors AS c
-             (source_id, status, last_comment_sweep_at, updated_at)
-         VALUES ($1, 'idle', $2, $2)
-         ON CONFLICT (source_id) DO UPDATE SET
-             last_comment_sweep_at = EXCLUDED.last_comment_sweep_at,
-             page_etags = CASE
-                 WHEN $3 THEN '{}'::jsonb
-                 ELSE c.page_etags
-             END,
-             updated_at = EXCLUDED.updated_at",
-        &[&source_id, &now, &clear_page_etags],
-    )?;
+    transaction.commit()?;
     Ok(())
 }
 
@@ -1803,42 +1853,6 @@ pub fn load_issue_comment_rows(
     Ok(rows)
 }
 
-pub fn save_issue_comment_rows(
-    client: &mut Client,
-    source_id: i64,
-    rows: &[IssueCommentRow],
-    now: DateTime<Utc>,
-) -> Result<(), StoreError> {
-    if rows.is_empty() {
-        return Ok(());
-    }
-    let mut transaction = client.transaction()?;
-    for row in rows {
-        transaction.execute(
-            "INSERT INTO engram_ingest.issue_comment_etags
-                 (source_id, item_key, fingerprint, page_etags, payload, comment_count, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
-             ON CONFLICT (source_id, item_key) DO UPDATE SET
-                 fingerprint = EXCLUDED.fingerprint,
-                 page_etags = EXCLUDED.page_etags,
-                 payload = EXCLUDED.payload,
-                 comment_count = EXCLUDED.comment_count,
-                 updated_at = EXCLUDED.updated_at",
-            &[
-                &source_id,
-                &row.item_key,
-                &row.fingerprint,
-                &json_object(&row.page_etags),
-                &Value::Array(row.payload.clone()),
-                &row.comment_count,
-                &now,
-            ],
-        )?;
-    }
-    transaction.commit()?;
-    Ok(())
-}
-
 pub fn delete_issue_comment_rows(
     client: &mut Client,
     source_id: i64,
@@ -1869,6 +1883,16 @@ pub fn sync_issue_comment_rows(
     now: DateTime<Utc>,
 ) -> Result<(), StoreError> {
     let mut transaction = client.transaction()?;
+    // Acquire the cursor row first. The sweep takes the same row lock first;
+    // taking it here keeps both writers in one lock order.
+    transaction.execute(
+        "INSERT INTO engram_ingest.issue_cursors (source_id, status)
+         VALUES ($1, 'idle')
+         ON CONFLICT (source_id) DO UPDATE SET
+             state_revision = engram_ingest.issue_cursors.state_revision + 1,
+             updated_at = $2",
+        &[&source_id, &now],
+    )?;
     for row in rows {
         transaction.execute(
             "INSERT INTO engram_ingest.issue_comment_etags
@@ -2390,7 +2414,7 @@ mod tests {
             .all(|pair| pair[0].version < pair[1].version));
         assert_eq!(
             MIGRATIONS.last().map(|migration| migration.version),
-            Some(10)
+            Some(11)
         );
     }
 

@@ -5,11 +5,12 @@ use std::sync::Mutex;
 
 use chrono::Utc;
 use engram_ingest::{
-    apply_snapshot, connect, ingest_issue_stream, load_issue_comment_rows, load_issue_cursor,
-    load_source_revision, migrate, revalidate_issue_comments, save_issue_cursor,
-    stream_fingerprint, sync_issue_comment_rows, upsert_source, GitHubKind, HttpResponse,
-    HttpTransport, IssueCursor, IssueIngestError, IssueIngestOutcome, IssueSnapshot, IssueStream,
-    PollError, StoreError, DEFAULT_GITHUB_API,
+    apply_comment_sweep_state, apply_snapshot, connect, ingest_issue_stream,
+    load_issue_comment_rows, load_issue_cursor, load_issue_state_revision, load_source_revision,
+    migrate, revalidate_issue_comments, save_issue_cursor, stream_fingerprint,
+    sync_issue_comment_rows, upsert_source, GitHubKind, HttpResponse, HttpTransport, IssueCursor,
+    IssueIngestError, IssueIngestOutcome, IssueSnapshot, IssueStream, PollError, StoreError,
+    DEFAULT_GITHUB_API,
 };
 use postgres::Client;
 use serde_json::{json, Value};
@@ -1323,6 +1324,105 @@ fn sweep_rebuilds_one_item_additively() {
 }
 
 #[test]
+fn empty_poll_bumps_state_token_and_stale_sweep_write_is_rejected() {
+    let Some(url) = test_url() else {
+        return;
+    };
+    let mut client = connect(&url).expect("connect");
+    let database: String = client
+        .query_one("SELECT current_database()", &[])
+        .expect("database name")
+        .get(0);
+    assert_eq!(database, "engram_ingest_test");
+    client
+        .execute("SELECT pg_advisory_lock($1)", &[&918_273_i64])
+        .expect("harness lock");
+    migrate(&mut client).expect("migrate");
+    truncate(&mut client);
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    let routes = Routes::default()
+        .get(
+            &github_list_url(),
+            response_with_headers(
+                200,
+                json!([github_item(1, "open", &[], 1)]),
+                &[("etag", "\"list-v1\"")],
+            ),
+        )
+        .get(
+            &github_comments_url(1),
+            response_with_headers(
+                200,
+                json!([{
+                    "id": 9,
+                    "body": "A long enough human comment.",
+                    "author_association": "MEMBER",
+                    "user": {"login": "alice"}
+                }]),
+                &[("etag", "\"comments-v1\"")],
+            ),
+        );
+    ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("seed");
+    let token = load_issue_state_revision(&mut client, source_id).expect("token");
+    let revision = load_source_revision(&mut client, source_id).expect("revision");
+    let cursor = load_issue_cursor(&mut client, source_id)
+        .expect("cursor")
+        .expect("row");
+
+    // Simulate an empty-reconciliation full poll: it still writes comment rows
+    // and the cursor without bumping sources.revision.
+    sync_issue_comment_rows(
+        &mut client,
+        source_id,
+        &[],
+        &BTreeSet::new(),
+        false,
+        Utc::now(),
+    )
+    .expect("empty poll rows");
+    save_issue_cursor(&mut client, source_id, &cursor, Utc::now()).expect("empty poll cursor");
+    assert!(load_issue_state_revision(&mut client, source_id).expect("token") > token);
+    assert_eq!(
+        load_source_revision(&mut client, source_id).expect("revision"),
+        revision
+    );
+
+    let stale = vec!["issue:1".to_string()];
+    let error =
+        apply_comment_sweep_state(&mut client, source_id, token, true, &stale, &[], Utc::now())
+            .expect_err("stale sweep must be rejected");
+    assert!(matches!(error, StoreError::StaleSnapshot));
+    assert_eq!(
+        load_issue_comment_rows(&mut client, source_id)
+            .expect("rows")
+            .len(),
+        1
+    );
+    assert!(!load_issue_cursor(&mut client, source_id)
+        .expect("cursor")
+        .expect("row")
+        .page_etags
+        .is_empty());
+
+    // A sweep that captures the current token can write, and a second sweep
+    // capturing the bumped token also succeeds.
+    for _ in 0..2 {
+        let current = load_issue_state_revision(&mut client, source_id).expect("token");
+        apply_comment_sweep_state(&mut client, source_id, current, false, &[], &[], Utc::now())
+            .expect("current sweep");
+    }
+}
+
+#[test]
 fn cancelled_sweep_is_not_reported_as_a_stream_failure() {
     let Some(url) = test_url() else {
         return;
@@ -1421,14 +1521,37 @@ fn migration_v10_is_rerunnable_against_populated_rows() {
         .expect("comment row");
     client
         .execute(
+            "UPDATE engram_ingest.issue_cursors SET state_revision = 7 WHERE source_id = $1",
+            &[&source_id],
+        )
+        .expect("mark state revision");
+    let state_revision: i64 = client
+        .query_one(
+            "SELECT state_revision FROM engram_ingest.issue_cursors WHERE source_id = $1",
+            &[&source_id],
+        )
+        .expect("state revision")
+        .get(0);
+    client
+        .execute(
             "DELETE FROM engram_ingest.schema_migrations WHERE version >= 10",
             &[],
         )
         .expect("drop migration marker");
-    migrate(&mut client).expect("reapply v10");
+    migrate(&mut client).expect("reapply v10-v11");
     let cursor = load_issue_cursor(&mut client, source_id)
         .expect("cursor")
         .expect("cursor survived");
+    assert_eq!(
+        client
+            .query_one(
+                "SELECT state_revision FROM engram_ingest.issue_cursors WHERE source_id = $1",
+                &[&source_id],
+            )
+            .expect("state revision survived")
+            .get::<_, i64>(0),
+        state_revision
+    );
     assert_eq!(
         cursor
             .page_etags

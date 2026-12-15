@@ -146,6 +146,12 @@ fn github_list_url() -> String {
         .to_string()
 }
 
+fn github_list_url_for(per_page: u64) -> String {
+    format!(
+        "https://api.github.com/repos/org/repo/issues?state=all&per_page={per_page}&sort=created&direction=desc"
+    )
+}
+
 fn github_comments_url(number: u64) -> String {
     format!("https://api.github.com/repos/org/repo/issues/{number}/comments?per_page=100")
 }
@@ -405,7 +411,11 @@ fn github_failure_does_not_delete_and_records_the_cursor_error() {
     let source_id = seed_source(&mut client, &stream);
     let routes = Routes::default().get(
         &github_list_url(),
-        response(200, json!([github_item(1, "open", &[], 0)])),
+        response_with_headers(
+            200,
+            json!([github_item(1, "open", &[], 0)]),
+            &[("etag", "\"list-v1\"")],
+        ),
     );
     ingest_issue_stream(
         &mut client,
@@ -447,6 +457,96 @@ fn github_failure_does_not_delete_and_records_the_cursor_error() {
     };
     assert_eq!(cursor.status, "error");
     assert!(cursor.last_error.unwrap().contains("500"));
+    let cursor = load_issue_cursor(&mut client, source_id)
+        .expect("cursor")
+        .expect("cursor row");
+    assert!(
+        cursor.page_etags.is_empty(),
+        "a failed pass must clear the page-ETag cache"
+    );
+}
+
+#[test]
+fn page_etags_are_cleared_on_rate_limit_and_truncation() {
+    let Some(url) = test_url() else {
+        return;
+    };
+    let mut client = connect(&url).expect("connect");
+    let database: String = client
+        .query_one("SELECT current_database()", &[])
+        .expect("database name")
+        .get(0);
+    assert_eq!(database, "engram_ingest_test");
+    client
+        .execute("SELECT pg_advisory_lock($1)", &[&918_273_i64])
+        .expect("harness lock");
+    migrate(&mut client).expect("migrate");
+    truncate(&mut client);
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 1);
+    let source_id = seed_source(&mut client, &stream);
+    let cached = || IssueCursor {
+        fingerprint: Some(stream_fingerprint(&stream)),
+        page_etags: BTreeMap::from([(github_list_url_for(1), "\"list-v1\"".to_string())]),
+        status: "ok".to_string(),
+        ..IssueCursor::default()
+    };
+
+    save_issue_cursor(&mut client, source_id, &cached(), Utc::now()).expect("cursor");
+    let routes = Routes::default().get(
+        &github_list_url_for(1),
+        response_with_headers(
+            429,
+            json!({"message": "slow down"}),
+            &[("retry-after", "9")],
+        ),
+    );
+    let error = ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect_err("rate limited");
+    assert!(matches!(
+        error,
+        IssueIngestError::Poll(PollError::RateLimited { .. })
+    ));
+    assert!(load_issue_cursor(&mut client, source_id)
+        .expect("cursor")
+        .expect("row")
+        .page_etags
+        .is_empty());
+
+    save_issue_cursor(&mut client, source_id, &cached(), Utc::now()).expect("cursor");
+    let page_two = format!("{}&page=2", github_list_url_for(1));
+    let mut first = response(200, json!([github_item(1, "open", &[], 0)]));
+    first
+        .headers
+        .insert("link".to_string(), format!("<{page_two}>; rel=\"next\""));
+    let routes = Routes::default().get(&github_list_url_for(1), first).get(
+        &page_two,
+        response(200, json!([github_item(2, "open", &[], 0)])),
+    );
+    let error = ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect_err("truncated");
+    assert!(matches!(
+        error,
+        IssueIngestError::Poll(PollError::Truncated(1))
+    ));
+    assert!(load_issue_cursor(&mut client, source_id)
+        .expect("cursor")
+        .expect("row")
+        .page_etags
+        .is_empty());
 }
 
 #[test]
@@ -1137,6 +1237,65 @@ fn sweep_rebuilds_one_item_additively() {
         rows[0].payload[0]["body"],
         json!("An edited comment body that is long enough.")
     );
+}
+
+#[test]
+fn cancelled_sweep_is_not_reported_as_a_stream_failure() {
+    let Some(url) = test_url() else {
+        return;
+    };
+    let mut client = connect(&url).expect("connect");
+    let database: String = client
+        .query_one("SELECT current_database()", &[])
+        .expect("database name")
+        .get(0);
+    assert_eq!(database, "engram_ingest_test");
+    client
+        .execute("SELECT pg_advisory_lock($1)", &[&918_273_i64])
+        .expect("harness lock");
+    migrate(&mut client).expect("migrate");
+    truncate(&mut client);
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    let routes = Routes::default()
+        .get(
+            &github_list_url(),
+            response(200, json!([github_item(1, "open", &[], 1)])),
+        )
+        .get(
+            &github_comments_url(1),
+            response_with_headers(
+                200,
+                json!([{
+                    "id": 9,
+                    "body": "A long enough human comment.",
+                    "author_association": "MEMBER",
+                    "user": {"login": "alice"}
+                }]),
+                &[("etag", "\"comments-v1\"")],
+            ),
+        );
+    ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("seed");
+    let error = revalidate_issue_comments(
+        &mut client,
+        source_id,
+        &stream,
+        &Routes::default(),
+        "token",
+        DEFAULT_GITHUB_API,
+        Utc::now(),
+        &|| true,
+    )
+    .expect_err("cancelled sweep");
+    assert!(matches!(error, IssueIngestError::Cancelled), "{error}");
 }
 
 #[test]

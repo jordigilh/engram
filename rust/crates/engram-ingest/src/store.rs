@@ -1809,6 +1809,7 @@ pub fn sync_issue_comment_rows(
     source_id: i64,
     rows: &[IssueCommentRow],
     keep: &BTreeSet<String>,
+    prune: bool,
     now: DateTime<Utc>,
 ) -> Result<(), StoreError> {
     let mut transaction = client.transaction()?;
@@ -1834,12 +1835,14 @@ pub fn sync_issue_comment_rows(
             ],
         )?;
     }
-    let keep: Vec<String> = keep.iter().cloned().collect();
-    transaction.execute(
-        "DELETE FROM engram_ingest.issue_comment_etags
-          WHERE source_id = $1 AND NOT (item_key = ANY($2))",
-        &[&source_id, &keep],
-    )?;
+    if prune {
+        let keep: Vec<String> = keep.iter().cloned().collect();
+        transaction.execute(
+            "DELETE FROM engram_ingest.issue_comment_etags
+              WHERE source_id = $1 AND NOT (item_key = ANY($2))",
+            &[&source_id, &keep],
+        )?;
+    }
     transaction.commit()?;
     Ok(())
 }

@@ -509,6 +509,15 @@ impl Runtime {
                             break;
                         }
                         Err(error) => {
+                            if let IssueIngestError::Poll(PollError::RateLimited {
+                                retry_after: Some(delay),
+                            }) = &error
+                            {
+                                self.issue_retry_after
+                                    .lock()
+                                    .expect("issue retry deadlines")
+                                    .insert(source_id, Instant::now() + *delay);
+                            }
                             let reason = format!("{label}: comment sweep failed: {error}");
                             eprintln!("engram-ingest: {reason}");
                             failures.push(reason);
@@ -1074,6 +1083,7 @@ impl RuntimeHandle {
         let audit = self.runtime.audit_metrics();
         let audit_empty = self.runtime.audit.is_empty();
         let git_sync = self.runtime.git_sync.metrics();
+        let issues = crate::issue_poll::issue_prometheus_metrics();
         self.shutdown.cancel();
         self.worker.shutdown();
         let joined = self.worker.join_timeout(WORKER_JOIN_TIMEOUT);
@@ -1085,6 +1095,12 @@ impl RuntimeHandle {
         }
         if !git_sync.is_empty() {
             eprintln!("{git_sync}");
+        }
+        if issues
+            .lines()
+            .any(|line| line.starts_with("engram_ingest_issue_"))
+        {
+            eprintln!("{issues}");
         }
         match (failure, joined) {
             (Some(error), _) => Err(error),
@@ -1102,12 +1118,13 @@ fn log_outcomes(outcomes: &[SourceOutcome]) {
 fn issue_stats_suffix(stats: &IssuePollStats) -> String {
     format!(
         "mode={} pages_requested={} pages_304={} comments_requested={} comments_304={} \
-         items_changed={}",
+         comments_gone={} items_changed={}",
         stats.mode,
         stats.pages_requested,
         stats.pages_not_modified,
         stats.comments_requested,
         stats.comments_not_modified,
+        stats.comments_gone,
         stats.items_changed
     )
 }

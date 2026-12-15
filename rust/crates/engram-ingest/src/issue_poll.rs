@@ -35,7 +35,7 @@ use crate::issues::{
     plan_github_issue, plan_jira_issue, short_repo, GitHubIssue, GitHubKind, IssueError, IssuePlan,
     JiraIssue, ISSUE_CHUNK_OVERLAP, ISSUE_CHUNK_SIZE,
 };
-use crate::ledger::{SourceRecord, ISSUE_LAYOUT_VERSION};
+use crate::ledger::{RecordState, SourceRecord, ISSUE_LAYOUT_VERSION};
 use crate::reconcile::{reconcile_with_removed_reason, DeleteReason, Reconciliation, ScannedFile};
 use crate::store::{
     apply_reconciliation, delete_issue_comment_rows, load_issue_comment_rows, load_issue_cursor,
@@ -618,6 +618,7 @@ pub struct IssuePollStats {
     pub pages_not_modified: usize,
     pub comments_requested: usize,
     pub comments_not_modified: usize,
+    pub comments_gone: usize,
     pub items_changed: usize,
 }
 
@@ -969,7 +970,7 @@ pub(crate) fn poll_github_with_state(
     // Offset-based pages have no snapshot token. Run a second full pass and
     // require the ordered issue identities to match before deleting absent
     // issues; a shift between pages makes the two passes disagree.
-    let mut deletions_allowed = if page_count <= 1 {
+    let deletions_allowed = if page_count <= 1 {
         true
     } else {
         let first_identities = github_identities(&items, is_pr_stream);
@@ -998,6 +999,11 @@ pub(crate) fn poll_github_with_state(
     let mut plans = Vec::new();
     let mut comment_rows_out = Vec::new();
     let mut comment_row_keys = BTreeSet::new();
+    let mut had_gone = false;
+    let comment_rows_by_key: BTreeMap<(&str, &str), &IssueCommentRow> = comment_rows
+        .iter()
+        .map(|row| ((row.item_key.as_str(), row.fingerprint.as_str()), row))
+        .collect();
     for item in items.iter() {
         check_cancel(cancel)?;
         let is_pr = is_pr_stream || item.get("pull_request").is_some();
@@ -1026,9 +1032,9 @@ pub(crate) fn poll_github_with_state(
         let comments = if !should_fetch_comments {
             Vec::new()
         } else {
-            let row = comment_rows
-                .iter()
-                .find(|row| row.item_key == item_key && row.fingerprint == fingerprint);
+            let row = comment_rows_by_key
+                .get(&(item_key.as_str(), fingerprint.as_str()))
+                .copied();
             match github_comments_conditional(
                 transport,
                 api_base,
@@ -1061,14 +1067,16 @@ pub(crate) fn poll_github_with_state(
                     comments
                 }
                 CommentFetch::Gone => {
-                    // A gone item never fails the stream and never plans
-                    // deletes; leave the full-pass removal decision to a later
-                    // complete list snapshot.
+                    // A gone comment page must not fail the stream or delete the
+                    // item. Keep the previous payload when available, prune the
+                    // invalid row, and force the next pass to rebuild instead of
+                    // 304-ing the list cache and never repairing the item.
                     eprintln!(
                         "engram-ingest: {repo}#{number}: comment state gone; pruning cached row"
                     );
-                    deletions_allowed = false;
-                    continue;
+                    had_gone = true;
+                    stats.comments_gone += 1;
+                    row.map(|row| row.payload.clone()).unwrap_or_default()
                 }
             }
         };
@@ -1082,7 +1090,18 @@ pub(crate) fn poll_github_with_state(
         )?);
     }
 
+    // A gone comment page, or a delta-mode pass, must not seed a cache that a
+    // later full pass could replay as an all-304 no-op.
+    if had_gone || !allow_page_etags {
+        page_etags.clear();
+    }
     stats.items_changed = plans.len();
+    record_issue_metric(
+        "engram_ingest_issue_comments_total",
+        stream,
+        "gone",
+        stats.comments_gone as u64,
+    );
     let requests_ok = stats
         .pages_requested
         .saturating_sub(stats.pages_not_modified) as u64;
@@ -1383,7 +1402,13 @@ fn github_comments_conditional(
         }
     }
     let (comments, page_etags) =
-        github_comments_snapshot(transport, api_base, headers, &first_url, stats, cancel)?;
+        match github_comments_snapshot(transport, api_base, headers, &first_url, stats, cancel) {
+            Ok(snapshot) => snapshot,
+            Err(PollError::Http {
+                status: 404 | 410, ..
+            }) => return Ok(CommentFetch::Gone),
+            Err(error) => return Err(error),
+        };
     Ok(CommentFetch::Fetched {
         comments,
         page_etags,
@@ -2215,6 +2240,24 @@ pub fn poll_board_with_cancel(
     }))
 }
 
+fn changed_item_count(
+    client: &mut Client,
+    source_id: i64,
+    plans: &[IssuePlan],
+) -> Result<usize, StoreError> {
+    let manifest = load_manifest(client, source_id)?;
+    Ok(plans
+        .iter()
+        .filter(|plan| match manifest.documents.get(&plan.relative_path) {
+            Some(document) => {
+                document.state != RecordState::Active
+                    || document.content_sha256 != plan.snapshot_sha256
+            }
+            None => true,
+        })
+        .count())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IssueIngestOutcome {
     NotModified {
@@ -2308,10 +2351,11 @@ pub fn ingest_issue_stream_with_cancel(
             save_issue_cursor(client, source_id, &cursor, now)?;
             Ok(IssueIngestOutcome::NotModified { cursor, stats })
         }
-        IssuePollOutcome::Snapshot(snapshot) => {
+        IssuePollOutcome::Snapshot(mut snapshot) => {
             if cancel() {
                 return Err(IssueIngestError::Cancelled);
             }
+            snapshot.stats.items_changed = changed_item_count(client, source_id, &snapshot.plans)?;
             // Drop the old inventory before applying so a crash between the
             // ledger commit and the new cursor cannot replay a 304 for the old
             // list or old comment state.
@@ -2337,6 +2381,7 @@ pub fn ingest_issue_stream_with_cancel(
                     source_id,
                     &snapshot.comment_rows,
                     &snapshot.comment_row_keys,
+                    snapshot.deletions_allowed,
                     now,
                 )?;
             }
@@ -2439,7 +2484,11 @@ pub fn revalidate_issue_comments(
     } else {
         Vec::new()
     };
-    let plan = plan_comment_revalidation(transport, token, api_base, stream, &rows, cancel)?;
+    let plan = match plan_comment_revalidation(transport, token, api_base, stream, &rows, cancel) {
+        Ok(plan) => plan,
+        Err(PollError::Cancelled) => return Err(IssueIngestError::Cancelled),
+        Err(error) => return Err(IssueIngestError::Poll(error)),
+    };
     record_issue_metric(
         "engram_ingest_issue_comments_total",
         stream,
@@ -2633,11 +2682,14 @@ fn plan_comment_revalidation(
         let item_response = transport.get(&item_url, &headers)?;
         match item_response.status {
             404 | 410 => {
+                record_issue_metric("engram_ingest_issue_requests_total", stream, "error", 1);
                 plan.gone.push(row.item_key.clone());
                 plan.stats.items_gone += 1;
                 continue;
             }
-            200 => {}
+            200 => {
+                record_issue_metric("engram_ingest_issue_requests_total", stream, "ok", 1);
+            }
             status => {
                 return Err(PollError::from_status(
                     status,
@@ -2656,14 +2708,24 @@ fn plan_comment_revalidation(
             None
         };
         let first_url = format!("{comments_root}/{number}/comments?per_page={GITHUB_PAGE_SIZE}");
-        let (comments, page_etags) = github_comments_snapshot(
+        let (comments, page_etags) = match github_comments_snapshot(
             transport,
             api_base,
             &headers,
             &first_url,
             &mut plan.stats.requests,
             cancel,
-        )?;
+        ) {
+            Ok(snapshot) => snapshot,
+            Err(PollError::Http {
+                status: 404 | 410, ..
+            }) => {
+                plan.gone.push(row.item_key.clone());
+                plan.stats.items_gone += 1;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let issue = GitHubIssue::from_rest(&item, item_kind, &comments)?;
         plans.push(plan_github_issue(
             &issue,
@@ -4727,6 +4789,41 @@ mod tests {
         assert_eq!(plan.gone, vec!["issue:1".to_string()]);
         assert_eq!(plan.stats.items_gone, 1);
         assert!(plan.snapshot.is_none());
+    }
+
+    #[test]
+    fn gone_comment_page_keeps_the_item_without_disabling_deletions() {
+        let transport = ScriptedTransport::new(vec![
+            with_etag(
+                response(
+                    200,
+                    json!([github_item_with_comments(1, "2026-01-02T00:00:00Z", 1)]),
+                ),
+                "\"list-v1\"",
+            ),
+            HttpResponse {
+                status: 404,
+                headers: BTreeMap::new(),
+                body: b"gone".to_vec(),
+            },
+        ]);
+        let IssuePollOutcome::Snapshot(snapshot) = poll_github(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            None,
+        )
+        .unwrap() else {
+            panic!("gone comments must not fail the snapshot");
+        };
+        assert_eq!(snapshot.plans.len(), 1);
+        assert!(snapshot.deletions_allowed);
+        assert_eq!(snapshot.stats.comments_gone, 1);
+        assert!(
+            snapshot.page_etags.is_empty(),
+            "a gone comment page must force the next list rebuild"
+        );
     }
 
     #[test]

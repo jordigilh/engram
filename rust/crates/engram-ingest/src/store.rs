@@ -172,6 +172,14 @@ pub fn migrate(client: &mut Client) -> Result<(), StoreError> {
         ("issue_cursors", "etag"),
         ("issue_cursors", "fingerprint"),
         ("issue_cursors", "status"),
+        ("issue_cursors", "page_etags"),
+        ("issue_cursors", "last_comment_sweep_at"),
+        ("issue_comment_etags", "source_id"),
+        ("issue_comment_etags", "item_key"),
+        ("issue_comment_etags", "fingerprint"),
+        ("issue_comment_etags", "page_etags"),
+        ("issue_comment_etags", "payload"),
+        ("issue_comment_etags", "comment_count"),
         ("tombstones", "generation"),
         ("transcript_watermarks", "message_count"),
         ("transcript_watermarks", "relative_path"),
@@ -1591,6 +1599,24 @@ pub struct IssueCursor {
     pub page_count: i32,
     pub last_error: Option<String>,
     pub status: String,
+    /// Full-pass list ETags keyed by the absolute page URL from the `Link`
+    /// chain. Empty means conditional replay is disabled.
+    pub page_etags: BTreeMap<String, String>,
+    /// Last time a full pass or comment revalidation sweep refreshed comment
+    /// state. `None` makes the sweep due immediately.
+    pub last_comment_sweep_at: Option<DateTime<Utc>>,
+}
+
+/// One item's conditional comment state. The payload is the raw comment array
+/// from the last complete comment snapshot; replaying it is what makes a 304
+/// byte-identical for reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IssueCommentRow {
+    pub item_key: String,
+    pub fingerprint: String,
+    pub page_etags: BTreeMap<String, String>,
+    pub payload: Vec<Value>,
+    pub comment_count: Option<i32>,
 }
 
 pub fn load_issue_cursor(
@@ -1598,21 +1624,27 @@ pub fn load_issue_cursor(
     source_id: i64,
 ) -> Result<Option<IssueCursor>, StoreError> {
     let row = client.query_opt(
-        "SELECT etag, fingerprint, last_updated, last_polled_at, item_count, page_count, last_error, status
+        "SELECT etag, fingerprint, last_updated, last_polled_at, item_count, page_count, last_error, status,
+                page_etags, last_comment_sweep_at
            FROM engram_ingest.issue_cursors
           WHERE source_id = $1",
         &[&source_id],
     )?;
-    Ok(row.map(|row| IssueCursor {
-        etag: row.get(0),
-        fingerprint: row.get(1),
-        last_updated: row.get(2),
-        last_polled_at: row.get(3),
-        item_count: row.get(4),
-        page_count: row.get(5),
-        last_error: row.get(6),
-        status: row.get(7),
-    }))
+    row.map(|row| {
+        Ok(IssueCursor {
+            etag: row.get(0),
+            fingerprint: row.get(1),
+            last_updated: row.get(2),
+            last_polled_at: row.get(3),
+            item_count: row.get(4),
+            page_count: row.get(5),
+            last_error: row.get(6),
+            status: row.get(7),
+            page_etags: json_string_map(row.get::<_, Value>(8), "issue_cursors.page_etags")?,
+            last_comment_sweep_at: row.get(9),
+        })
+    })
+    .transpose()
 }
 
 pub fn save_issue_cursor(
@@ -1623,8 +1655,9 @@ pub fn save_issue_cursor(
 ) -> Result<(), StoreError> {
     client.execute(
         "INSERT INTO engram_ingest.issue_cursors
-             (source_id, etag, fingerprint, last_updated, last_polled_at, item_count, page_count, last_error, status, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+             (source_id, etag, fingerprint, last_updated, last_polled_at, item_count, page_count, last_error, status,
+              page_etags, last_comment_sweep_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
          ON CONFLICT (source_id) DO UPDATE SET
              etag = EXCLUDED.etag,
              fingerprint = EXCLUDED.fingerprint,
@@ -1634,6 +1667,8 @@ pub fn save_issue_cursor(
              page_count = EXCLUDED.page_count,
              last_error = EXCLUDED.last_error,
              status = EXCLUDED.status,
+             page_etags = EXCLUDED.page_etags,
+             last_comment_sweep_at = EXCLUDED.last_comment_sweep_at,
              updated_at = EXCLUDED.updated_at",
         &[
             &source_id,
@@ -1645,9 +1680,167 @@ pub fn save_issue_cursor(
             &cursor.page_count,
             &cursor.last_error,
             &cursor.status,
+            &json_object(&cursor.page_etags),
+            &cursor.last_comment_sweep_at,
             &now,
         ],
     )?;
+    Ok(())
+}
+
+fn json_object(map: &BTreeMap<String, String>) -> Value {
+    Value::Object(
+        map.iter()
+            .map(|(key, value)| (key.clone(), Value::String(value.clone())))
+            .collect(),
+    )
+}
+
+fn json_string_map(value: Value, context: &str) -> Result<BTreeMap<String, String>, StoreError> {
+    let Some(object) = value.as_object() else {
+        return Err(StoreError::InvalidState(format!(
+            "{context} is not a JSON object"
+        )));
+    };
+    object
+        .iter()
+        .map(|(key, value)| {
+            value
+                .as_str()
+                .map(|value| (key.clone(), value.to_string()))
+                .ok_or_else(|| {
+                    StoreError::InvalidState(format!("{context}[{key:?}] is not a string"))
+                })
+        })
+        .collect()
+}
+
+pub fn load_issue_comment_rows(
+    client: &mut Client,
+    source_id: i64,
+) -> Result<Vec<IssueCommentRow>, StoreError> {
+    client
+        .query(
+            "SELECT item_key, fingerprint, page_etags, payload, comment_count
+               FROM engram_ingest.issue_comment_etags
+              WHERE source_id = $1
+              ORDER BY item_key",
+            &[&source_id],
+        )?
+        .into_iter()
+        .map(|row| {
+            let payload = row.get::<_, Value>(3);
+            let payload = payload.as_array().cloned().ok_or_else(|| {
+                StoreError::InvalidState(format!(
+                    "issue_comment_etags.payload for {:?} is not a JSON array",
+                    row.get::<_, String>(0)
+                ))
+            })?;
+            Ok(IssueCommentRow {
+                item_key: row.get(0),
+                fingerprint: row.get(1),
+                page_etags: json_string_map(row.get(2), "issue_comment_etags.page_etags")?,
+                payload,
+                comment_count: row.get(4),
+            })
+        })
+        .collect()
+}
+
+pub fn save_issue_comment_rows(
+    client: &mut Client,
+    source_id: i64,
+    rows: &[IssueCommentRow],
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut transaction = client.transaction()?;
+    for row in rows {
+        transaction.execute(
+            "INSERT INTO engram_ingest.issue_comment_etags
+                 (source_id, item_key, fingerprint, page_etags, payload, comment_count, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (source_id, item_key) DO UPDATE SET
+                 fingerprint = EXCLUDED.fingerprint,
+                 page_etags = EXCLUDED.page_etags,
+                 payload = EXCLUDED.payload,
+                 comment_count = EXCLUDED.comment_count,
+                 updated_at = EXCLUDED.updated_at",
+            &[
+                &source_id,
+                &row.item_key,
+                &row.fingerprint,
+                &json_object(&row.page_etags),
+                &Value::Array(row.payload.clone()),
+                &row.comment_count,
+                &now,
+            ],
+        )?;
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+pub fn delete_issue_comment_rows(
+    client: &mut Client,
+    source_id: i64,
+    item_keys: &[String],
+) -> Result<(), StoreError> {
+    if item_keys.is_empty() {
+        return Ok(());
+    }
+    client.execute(
+        "DELETE FROM engram_ingest.issue_comment_etags
+          WHERE source_id = $1 AND item_key = ANY($2)",
+        &[&source_id, &item_keys],
+    )?;
+    Ok(())
+}
+
+/// Reconcile the comment-row inventory for a complete list snapshot: upsert
+/// only rows this pass fetched or refreshed, and prune every row whose item key
+/// is absent from `keep`. Reused rows are kept without a rewrite, so an
+/// unchanged item does not produce a row write on every applied pass. Pruning
+/// is independent of whether the pass planned document deletes.
+pub fn sync_issue_comment_rows(
+    client: &mut Client,
+    source_id: i64,
+    rows: &[IssueCommentRow],
+    keep: &BTreeSet<String>,
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    let mut transaction = client.transaction()?;
+    for row in rows {
+        transaction.execute(
+            "INSERT INTO engram_ingest.issue_comment_etags
+                 (source_id, item_key, fingerprint, page_etags, payload, comment_count, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (source_id, item_key) DO UPDATE SET
+                 fingerprint = EXCLUDED.fingerprint,
+                 page_etags = EXCLUDED.page_etags,
+                 payload = EXCLUDED.payload,
+                 comment_count = EXCLUDED.comment_count,
+                 updated_at = EXCLUDED.updated_at",
+            &[
+                &source_id,
+                &row.item_key,
+                &row.fingerprint,
+                &json_object(&row.page_etags),
+                &Value::Array(row.payload.clone()),
+                &row.comment_count,
+                &now,
+            ],
+        )?;
+    }
+    let keep: Vec<String> = keep.iter().cloned().collect();
+    transaction.execute(
+        "DELETE FROM engram_ingest.issue_comment_etags
+          WHERE source_id = $1 AND NOT (item_key = ANY($2))",
+        &[&source_id, &keep],
+    )?;
+    transaction.commit()?;
     Ok(())
 }
 
@@ -2117,6 +2310,7 @@ mod tests {
             "leases",
             "tombstones",
             "issue_cursors",
+            "issue_comment_etags",
             "transcript_watermarks",
             "transcript_windows",
             "ingest_events",
@@ -2137,8 +2331,26 @@ mod tests {
             .all(|pair| pair[0].version < pair[1].version));
         assert_eq!(
             MIGRATIONS.last().map(|migration| migration.version),
-            Some(9)
+            Some(10)
         );
+    }
+
+    #[test]
+    fn issue_etag_json_helpers_round_trip_and_reject_non_string_values() {
+        let map = BTreeMap::from([
+            ("https://api.github.com/a".to_string(), "\"a\"".to_string()),
+            ("https://api.github.com/b".to_string(), "\"b\"".to_string()),
+        ]);
+        let value = json_object(&map);
+        assert_eq!(json_string_map(value, "test").expect("round trip"), map);
+        assert!(matches!(
+            json_string_map(Value::Array(Vec::new()), "test"),
+            Err(StoreError::InvalidState(_))
+        ));
+        assert!(matches!(
+            json_string_map(serde_json::json!({"https://api.github.com/a": 1}), "test"),
+            Err(StoreError::InvalidState(_))
+        ));
     }
 
     #[test]

@@ -1,18 +1,26 @@
 //! GitHub/Jira issue polling and ledger application (issue #243).
 //!
-//! The pollers fetch a **full snapshot** on every pass, matching the Python
-//! `issues_main` flow. That is what makes out-of-scope deletion exact: an issue
-//! missing from a complete snapshot really did leave scope. A delta would make
-//! `reconcile` delete every unchanged issue, so no delta path is exposed here.
+//! Full passes fetch a **complete snapshot**, which is what makes out-of-scope
+//! deletion exact: an issue missing from a complete snapshot really did leave
+//! scope. Issue #323 adds conditional full passes: a non-empty `page_etags`
+//! inventory replays every stored list-page URL with its own `If-None-Match`.
+//! Only an all-304 replay is `NotModified`; any 200 (or an unusable URL set)
+//! discards the inventory and rebuilds from page 1. An empty map always fetches
+//! unconditionally, so a cleared cache can never make a stream vacuous.
 //!
-//! ETags are still honoured as an optimisation: a stored ETag is only replayed
-//! when the previous snapshot fit in one page. A 304 on page 1 of a multi-page
-//! response cannot prove later pages are unchanged.
+//! Comment lists have their own per-page ETag inventory plus the raw payload
+//! from the last complete comment snapshot. Comment edits do not move a list
+//! page ETag, so the runtime also runs a bounded comment revalidation sweep in
+//! every poll mode. A sweep replays stored comment pages, probes for a new
+//! trailing page, and rebuilds at most the items that actually changed. It
+//! applies additively (`deletions_allowed = false`), never plans
+//! `issue_removed`, and never changes the full-pass cursor counters.
 //!
 //! All HTTP access goes through [`HttpTransport`] so tests can script
 //! pagination, 304s, rate limits, and failures without a network.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
@@ -30,14 +38,73 @@ use crate::issues::{
 use crate::ledger::{SourceRecord, ISSUE_LAYOUT_VERSION};
 use crate::reconcile::{reconcile_with_removed_reason, DeleteReason, Reconciliation, ScannedFile};
 use crate::store::{
-    apply_reconciliation, load_issue_cursor, load_manifest, load_source_revision,
-    save_issue_cursor, ApplySummary, IssueCursor, StoreError,
+    apply_reconciliation, delete_issue_comment_rows, load_issue_comment_rows, load_issue_cursor,
+    load_manifest, load_source_revision, save_issue_comment_rows, save_issue_cursor,
+    sync_issue_comment_rows, ApplySummary, IssueCommentRow, IssueCursor, StoreError,
 };
 
 pub const DEFAULT_GITHUB_API: &str = "https://api.github.com";
 pub const GITHUB_PAGE_SIZE: usize = 100;
 pub const JIRA_PAGE_SIZE: usize = 100;
 const MAX_PAGES: usize = 1_000;
+
+type IssueMetricKey = (String, String, String, String);
+static ISSUE_METRICS: OnceLock<Mutex<BTreeMap<IssueMetricKey, u64>>> = OnceLock::new();
+
+fn issue_metrics() -> &'static Mutex<BTreeMap<IssueMetricKey, u64>> {
+    ISSUE_METRICS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn record_issue_metric(metric: &str, stream: &IssueStream, outcome: &str, count: u64) {
+    if count == 0 {
+        return;
+    }
+    let key = (
+        metric.to_string(),
+        stream.provider.as_str().to_string(),
+        stream.identity(),
+        outcome.to_string(),
+    );
+    *issue_metrics()
+        .lock()
+        .expect("issue metrics")
+        .entry(key)
+        .or_default() += count;
+}
+
+fn prometheus_label(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+/// Render the issue provider counters required by the AU-12 audit evidence.
+pub fn issue_prometheus_metrics() -> String {
+    let counters = issue_metrics().lock().expect("issue metrics").clone();
+    let mut output = String::from(
+        "# HELP engram_ingest_issue_requests_total GitHub issue provider requests by outcome.\n\
+         # TYPE engram_ingest_issue_requests_total counter\n\
+         # HELP engram_ingest_issue_pages_total GitHub issue list pages by outcome.\n\
+         # TYPE engram_ingest_issue_pages_total counter\n\
+         # HELP engram_ingest_issue_comments_total GitHub comment page requests by outcome.\n\
+         # TYPE engram_ingest_issue_comments_total counter\n",
+    );
+    for ((metric, provider, stream, outcome), count) in counters {
+        output.push_str(&format!(
+            "{metric}{{provider=\"{}\",stream=\"{}\",outcome=\"{}\"}} {count}\n",
+            prometheus_label(&provider),
+            prometheus_label(&stream),
+            prometheus_label(&outcome)
+        ));
+    }
+    output
+}
+
+#[cfg(test)]
+fn reset_issue_metrics() {
+    issue_metrics().lock().expect("issue metrics").clear();
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum PollError {
@@ -544,7 +611,17 @@ pub fn validate_bank_streams(streams: &[IssueStream]) -> Result<(), PollError> {
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IssuePollStats {
+    pub mode: &'static str,
+    pub pages_requested: usize,
+    pub pages_not_modified: usize,
+    pub comments_requested: usize,
+    pub comments_not_modified: usize,
+    pub items_changed: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct IssueSnapshot {
     pub plans: Vec<IssuePlan>,
     pub page_count: usize,
@@ -554,11 +631,21 @@ pub struct IssueSnapshot {
     /// False when a multi-page page sequence could not be proven stable; the
     /// snapshot may still retain changed issues but must not delete absent ones.
     pub deletions_allowed: bool,
+    /// Full-pass list ETags keyed by the absolute page URL. Empty disables
+    /// conditional replay.
+    pub page_etags: BTreeMap<String, String>,
+    /// Per-item comment rows written or refreshed by this complete snapshot.
+    /// Reused rows are named by `comment_row_keys` instead of being rewritten.
+    pub comment_rows: Vec<IssueCommentRow>,
+    /// Item keys whose comment inventory must survive this snapshot. Rows not
+    /// in this set are pruned.
+    pub comment_row_keys: BTreeSet<String>,
+    pub stats: IssuePollStats,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IssuePollOutcome {
-    NotModified,
+    NotModified(IssuePollStats),
     Snapshot(IssueSnapshot),
 }
 
@@ -613,12 +700,44 @@ pub fn poll_issue_stream_with_cancel(
     cursor: Option<&IssueCursor>,
     cancel: &dyn Fn() -> bool,
 ) -> Result<IssuePollOutcome, PollError> {
+    poll_issue_stream_with_state(
+        transport,
+        token,
+        DEFAULT_GITHUB_API,
+        stream,
+        cursor,
+        &[],
+        true,
+        cancel,
+    )
+}
+
+/// Poll one stream with persisted comment rows. `allow_page_etags` is false for
+/// a delta pass; comment rows still participate in both modes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn poll_issue_stream_with_state(
+    transport: &dyn HttpTransport,
+    token: &str,
+    api_base: &str,
+    stream: &IssueStream,
+    cursor: Option<&IssueCursor>,
+    comment_rows: &[IssueCommentRow],
+    allow_page_etags: bool,
+    cancel: &dyn Fn() -> bool,
+) -> Result<IssuePollOutcome, PollError> {
     check_cancel(cancel)?;
     stream.validate()?;
     let outcome = match stream.provider {
-        IssueProvider::GitHub => {
-            poll_github_with_cancel(transport, token, DEFAULT_GITHUB_API, stream, cursor, cancel)
-        }
+        IssueProvider::GitHub => poll_github_with_state(
+            transport,
+            token,
+            api_base,
+            stream,
+            cursor,
+            comment_rows,
+            allow_page_etags,
+            cancel,
+        ),
         IssueProvider::Jira => poll_jira_with_cancel(transport, token, stream, cursor, cancel),
         IssueProvider::GitHubDiscussions => {
             poll_discussions_with_cancel(transport, token, stream, cursor, cancel)
@@ -657,6 +776,54 @@ pub fn poll_github_with_cancel(
     cursor: Option<&IssueCursor>,
     cancel: &dyn Fn() -> bool,
 ) -> Result<IssuePollOutcome, PollError> {
+    poll_github_with_state(
+        transport,
+        token,
+        api_base,
+        stream,
+        cursor,
+        &[],
+        true,
+        cancel,
+    )
+}
+
+/// GitHub poll with the caller's persisted comment inventory. Existing callers
+/// that do not have a ledger use [`poll_github_with_cancel`].
+pub fn poll_github_with_comments(
+    transport: &dyn HttpTransport,
+    token: &str,
+    api_base: &str,
+    stream: &IssueStream,
+    cursor: Option<&IssueCursor>,
+    comment_rows: &[IssueCommentRow],
+    cancel: &dyn Fn() -> bool,
+) -> Result<IssuePollOutcome, PollError> {
+    poll_github_with_state(
+        transport,
+        token,
+        api_base,
+        stream,
+        cursor,
+        comment_rows,
+        true,
+        cancel,
+    )
+}
+
+/// `allow_page_etags` is the precedence boundary with delta polling: a delta
+/// pass must pass `false`, while comment rows are still replayed in both modes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn poll_github_with_state(
+    transport: &dyn HttpTransport,
+    token: &str,
+    api_base: &str,
+    stream: &IssueStream,
+    cursor: Option<&IssueCursor>,
+    comment_rows: &[IssueCommentRow],
+    allow_page_etags: bool,
+    cancel: &dyn Fn() -> bool,
+) -> Result<IssuePollOutcome, PollError> {
     let repo = stream
         .repo
         .as_deref()
@@ -667,23 +834,79 @@ pub fn poll_github_with_cancel(
     let headers = github_headers(token);
     let is_pr_stream = kind == GitHubKind::Pr;
     let fingerprint = stream_fingerprint(stream);
-    let conditional = cursor
-        .filter(|cursor| {
-            cursor.page_count <= 1 && cursor.fingerprint.as_deref() == Some(fingerprint.as_str())
-        })
-        .and_then(|cursor| cursor.etag.clone());
     let per_page = GITHUB_PAGE_SIZE.min(stream.limit.max(1));
     let endpoint = if is_pr_stream { "pulls" } else { "issues" };
-    let mut url = format!(
+    let initial_url = format!(
         "{}/repos/{repo}/{endpoint}?state=all&per_page={per_page}&sort=created&direction=desc",
         api_base.trim_end_matches('/')
     );
+    let mut stats = IssuePollStats {
+        mode: if allow_page_etags { "full" } else { "delta" },
+        ..IssuePollStats::default()
+    };
+
+    // Full passes only: replay the stored URL set with each page's own ETag.
+    // An empty or unusable map always falls through to an unconditional build.
+    if allow_page_etags {
+        if let Some(pages) = cursor
+            .filter(|cursor| cursor.fingerprint.as_deref() == Some(fingerprint.as_str()))
+            .map(|cursor| &cursor.page_etags)
+            .filter(|pages| !pages.is_empty())
+        {
+            let usable = pages
+                .keys()
+                .all(|url| github_list_page_url(url, api_base, repo, endpoint, per_page));
+            if usable {
+                let mut all_not_modified = true;
+                for (url, etag) in pages {
+                    check_cancel(cancel)?;
+                    stats.pages_requested += 1;
+                    let mut request_headers = headers.clone();
+                    request_headers.push(("If-None-Match", etag.clone()));
+                    let response = transport.get(url, &request_headers)?;
+                    match response.status {
+                        304 => stats.pages_not_modified += 1,
+                        200 | 404 | 410 => {
+                            all_not_modified = false;
+                            break;
+                        }
+                        status => {
+                            return Err(PollError::from_status(
+                                status,
+                                &response.headers,
+                                response.body,
+                            ))
+                        }
+                    }
+                }
+                if all_not_modified {
+                    check_cancel(cancel)?;
+                    record_issue_metric(
+                        "engram_ingest_issue_requests_total",
+                        stream,
+                        "not_modified",
+                        stats.pages_not_modified as u64,
+                    );
+                    record_issue_metric(
+                        "engram_ingest_issue_pages_total",
+                        stream,
+                        "not_modified",
+                        stats.pages_not_modified as u64,
+                    );
+                    return Ok(IssuePollOutcome::NotModified(stats));
+                }
+            }
+        }
+    }
+
+    let mut url = initial_url.clone();
     let mut items: Vec<Value> = Vec::new();
     let mut page_count = 0usize;
     let mut matched_count = 0usize;
     let mut first_etag: Option<String> = None;
     let mut last_updated: Option<String> = None;
-    let initial_url = url.clone();
+    let mut page_etags: BTreeMap<String, String> = BTreeMap::new();
+    let mut every_page_had_etag = true;
 
     loop {
         check_cancel(cancel)?;
@@ -691,17 +914,8 @@ pub fn poll_github_with_cancel(
         if page_count > MAX_PAGES {
             return Err(PollError::Truncated(stream.limit));
         }
-        let mut request_headers = headers.clone();
-        if page_count == 1 {
-            if let Some(etag) = &conditional {
-                request_headers.push(("If-None-Match", etag.clone()));
-            }
-        }
-        let response = transport.get(&url, &request_headers)?;
-        if page_count == 1 && response.status == 304 {
-            check_cancel(cancel)?;
-            return Ok(IssuePollOutcome::NotModified);
-        }
+        stats.pages_requested += 1;
+        let response = transport.get(&url, &headers)?;
         if response.status != 200 {
             return Err(PollError::from_status(
                 response.status,
@@ -709,8 +923,14 @@ pub fn poll_github_with_cancel(
                 response.body,
             ));
         }
-        if page_count == 1 {
-            first_etag = response.header("etag").map(str::to_string);
+        match response.header("etag").map(str::to_string) {
+            Some(etag) => {
+                page_etags.insert(url.clone(), etag.clone());
+                if page_count == 1 {
+                    first_etag = Some(etag);
+                }
+            }
+            None => every_page_had_etag = false,
         }
         let page: Vec<Value> = serde_json::from_slice(&response.body)
             .map_err(|error| PollError::Invalid(error.to_string()))?;
@@ -741,10 +961,15 @@ pub fn poll_github_with_cancel(
         url = next;
     }
 
+    // Never cache a partial page inventory.
+    if !every_page_had_etag || page_etags.len() != page_count {
+        page_etags.clear();
+    }
+
     // Offset-based pages have no snapshot token. Run a second full pass and
     // require the ordered issue identities to match before deleting absent
     // issues; a shift between pages makes the two passes disagree.
-    let deletions_allowed = if page_count <= 1 {
+    let mut deletions_allowed = if page_count <= 1 {
         true
     } else {
         let first_identities = github_identities(&items, is_pr_stream);
@@ -762,8 +987,17 @@ pub fn poll_github_with_cancel(
             Err(error) => return Err(error),
         }
     };
+    // A shifted or truncated identity pass proves the list was not stable. A
+    // cached 304 replay for that list could suppress the repair pass forever,
+    // so never persist an inventory unless this snapshot is stable.
+    if !deletions_allowed {
+        page_etags.clear();
+    }
 
+    let comments_url = format!("{}/repos/{repo}/issues", api_base.trim_end_matches('/'));
     let mut plans = Vec::new();
+    let mut comment_rows_out = Vec::new();
+    let mut comment_row_keys = BTreeSet::new();
     for item in items.iter() {
         check_cancel(cancel)?;
         let is_pr = is_pr_stream || item.get("pull_request").is_some();
@@ -774,13 +1008,71 @@ pub fn poll_github_with_cancel(
             .get("number")
             .and_then(Value::as_u64)
             .ok_or_else(|| PollError::Invalid("issue without number".into()))?;
-        // `/pulls` has no comment count; `/issues` exposes it for issues.
-        let comments = if is_pr || item.get("comments").and_then(Value::as_u64).unwrap_or(0) > 0 {
-            github_comments(transport, api_base, &headers, repo, number, cancel)?
+        let item_kind = if is_pr {
+            GitHubKind::Pr
         } else {
-            Vec::new()
+            GitHubKind::Issue
         };
-        let issue = GitHubIssue::from_rest(item, kind, &comments)?;
+        let item_key = format!("{}:{number}", item_kind.as_str());
+        // `/pulls` has no comment count; `/issues` exposes it for issues.
+        let item_comment_count = if is_pr {
+            None
+        } else {
+            item.get("comments")
+                .and_then(Value::as_u64)
+                .map(|count| count as i32)
+        };
+        let should_fetch_comments = is_pr || item_comment_count.unwrap_or(0) > 0;
+        let comments = if !should_fetch_comments {
+            Vec::new()
+        } else {
+            let row = comment_rows
+                .iter()
+                .find(|row| row.item_key == item_key && row.fingerprint == fingerprint);
+            match github_comments_conditional(
+                transport,
+                api_base,
+                &headers,
+                &comments_url,
+                repo,
+                number,
+                row,
+                item_comment_count,
+                &mut stats,
+                cancel,
+            )? {
+                CommentFetch::Reused(payload) => {
+                    comment_row_keys.insert(item_key);
+                    payload
+                }
+                CommentFetch::Fetched {
+                    comments,
+                    page_etags,
+                    comment_count,
+                } => {
+                    comment_row_keys.insert(item_key.clone());
+                    comment_rows_out.push(IssueCommentRow {
+                        item_key,
+                        fingerprint: fingerprint.clone(),
+                        page_etags,
+                        payload: comments.clone(),
+                        comment_count,
+                    });
+                    comments
+                }
+                CommentFetch::Gone => {
+                    // A gone item never fails the stream and never plans
+                    // deletes; leave the full-pass removal decision to a later
+                    // complete list snapshot.
+                    eprintln!(
+                        "engram-ingest: {repo}#{number}: comment state gone; pruning cached row"
+                    );
+                    deletions_allowed = false;
+                    continue;
+                }
+            }
+        };
+        let issue = GitHubIssue::from_rest(item, item_kind, &comments)?;
         plans.push(plan_github_issue(
             &issue,
             repo,
@@ -790,6 +1082,43 @@ pub fn poll_github_with_cancel(
         )?);
     }
 
+    stats.items_changed = plans.len();
+    let requests_ok = stats
+        .pages_requested
+        .saturating_sub(stats.pages_not_modified) as u64;
+    record_issue_metric(
+        "engram_ingest_issue_requests_total",
+        stream,
+        "ok",
+        requests_ok,
+    );
+    record_issue_metric(
+        "engram_ingest_issue_requests_total",
+        stream,
+        "not_modified",
+        stats.pages_not_modified as u64,
+    );
+    record_issue_metric("engram_ingest_issue_pages_total", stream, "ok", requests_ok);
+    record_issue_metric(
+        "engram_ingest_issue_pages_total",
+        stream,
+        "not_modified",
+        stats.pages_not_modified as u64,
+    );
+    record_issue_metric(
+        "engram_ingest_issue_comments_total",
+        stream,
+        "fetched",
+        stats
+            .comments_requested
+            .saturating_sub(stats.comments_not_modified) as u64,
+    );
+    record_issue_metric(
+        "engram_ingest_issue_comments_total",
+        stream,
+        "not_modified",
+        stats.comments_not_modified as u64,
+    );
     check_cancel(cancel)?;
     Ok(IssuePollOutcome::Snapshot(IssueSnapshot {
         plans,
@@ -798,6 +1127,10 @@ pub fn poll_github_with_cancel(
         etag: if page_count == 1 { first_etag } else { None },
         last_updated,
         deletions_allowed,
+        page_etags,
+        comment_rows: comment_rows_out,
+        comment_row_keys,
+        stats,
     }))
 }
 
@@ -805,6 +1138,7 @@ pub fn stream_fingerprint(stream: &IssueStream) -> String {
     let value = json!({
         "provider": stream.provider.as_str(),
         "prefix": stream.effective_prefix(),
+        "limit": stream.limit,
         "chunk_size": stream.chunk_size,
         "chunk_overlap": stream.chunk_overlap,
         "issue_layout_version": ISSUE_LAYOUT_VERSION,
@@ -868,21 +1202,211 @@ fn fetch_github_identities(
     Err(PollError::Truncated(limit))
 }
 
-fn github_comments(
+fn query_pairs_map(url: &reqwest::Url) -> Option<BTreeMap<String, String>> {
+    let mut pairs = BTreeMap::new();
+    for (name, value) in url.query_pairs() {
+        if pairs
+            .insert(name.into_owned(), value.into_owned())
+            .is_some()
+        {
+            return None;
+        }
+    }
+    Some(pairs)
+}
+
+fn valid_page_query(pairs: &BTreeMap<String, String>, per_page: usize) -> bool {
+    pairs
+        .get("per_page")
+        .and_then(|value| value.parse::<usize>().ok())
+        == Some(per_page)
+        && pairs
+            .get("page")
+            .map(|page| page.parse::<u32>().is_ok_and(|page| page > 0))
+            .unwrap_or(true)
+}
+
+fn github_list_page_url(
+    url: &str,
+    api_base: &str,
+    repo: &str,
+    endpoint: &str,
+    per_page: usize,
+) -> bool {
+    let (Ok(url), Ok(base)) = (reqwest::Url::parse(url), reqwest::Url::parse(api_base)) else {
+        return false;
+    };
+    let Some(pairs) = query_pairs_map(&url) else {
+        return false;
+    };
+    let prefix = base.path().trim_end_matches('/');
+    urls_same_origin(&url, &base)
+        && url.path() == format!("{prefix}/repos/{repo}/{endpoint}")
+        && url.fragment().is_none()
+        && pairs.get("state").map(String::as_str) == Some("all")
+        && pairs.get("sort").map(String::as_str) == Some("created")
+        && pairs.get("direction").map(String::as_str) == Some("desc")
+        && pairs.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "state" | "sort" | "direction" | "per_page" | "page"
+            )
+        })
+        && valid_page_query(&pairs, per_page)
+}
+
+fn comment_page_url(url: &str, api_base: &str, repo: &str, number: u64) -> bool {
+    let (Ok(url), Ok(base)) = (reqwest::Url::parse(url), reqwest::Url::parse(api_base)) else {
+        return false;
+    };
+    let Some(pairs) = query_pairs_map(&url) else {
+        return false;
+    };
+    let prefix = base.path().trim_end_matches('/');
+    urls_same_origin(&url, &base)
+        && url.path() == format!("{prefix}/repos/{repo}/issues/{number}/comments")
+        && url.fragment().is_none()
+        && pairs
+            .keys()
+            .all(|key| matches!(key.as_str(), "per_page" | "page"))
+        && valid_page_query(&pairs, GITHUB_PAGE_SIZE)
+}
+
+fn comment_page_number(url: &str) -> Option<u32> {
+    let url = reqwest::Url::parse(url).ok()?;
+    let page = url
+        .query_pairs()
+        .find(|(name, _)| name == "page")
+        .and_then(|(_, value)| value.parse::<u32>().ok())
+        .unwrap_or(1);
+    (page > 0).then_some(page)
+}
+
+enum CommentFetch {
+    Reused(Vec<Value>),
+    Fetched {
+        comments: Vec<Value>,
+        page_etags: BTreeMap<String, String>,
+        comment_count: Option<i32>,
+    },
+    Gone,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn github_comments_conditional(
     transport: &dyn HttpTransport,
     api_base: &str,
     headers: &[(&str, String)],
+    comments_root: &str,
     repo: &str,
     number: u64,
+    row: Option<&IssueCommentRow>,
+    item_comment_count: Option<i32>,
+    stats: &mut IssuePollStats,
     cancel: &dyn Fn() -> bool,
-) -> Result<Vec<Value>, PollError> {
-    let mut url = format!(
-        "{}/repos/{repo}/issues/{number}/comments?per_page={GITHUB_PAGE_SIZE}",
-        api_base.trim_end_matches('/')
-    );
+) -> Result<CommentFetch, PollError> {
+    let base_url = format!("{comments_root}/{number}/comments");
+    let first_url = format!("{base_url}?per_page={GITHUB_PAGE_SIZE}");
+    if let Some(row) = row.filter(|row| !row.page_etags.is_empty()) {
+        let usable = row
+            .page_etags
+            .keys()
+            .all(|url| comment_page_url(url, api_base, repo, number));
+        // `pr` rows carry no provider comment count; only issue rows enforce
+        // rule 1.
+        let count_mismatch = item_comment_count != row.comment_count;
+        if usable && !count_mismatch {
+            let mut all_not_modified = true;
+            for (url, etag) in &row.page_etags {
+                check_cancel(cancel)?;
+                stats.comments_requested += 1;
+                let mut request_headers = headers.to_vec();
+                request_headers.push(("If-None-Match", etag.clone()));
+                let response = transport.get(url, &request_headers)?;
+                match response.status {
+                    304 => stats.comments_not_modified += 1,
+                    200 => {
+                        all_not_modified = false;
+                        break;
+                    }
+                    404 | 410 => return Ok(CommentFetch::Gone),
+                    status => {
+                        return Err(PollError::from_status(
+                            status,
+                            &response.headers,
+                            response.body,
+                        ))
+                    }
+                }
+            }
+            // Rule 2: a full last page can hide a brand-new trailing page, so
+            // probe page=last+1 unconditionally.
+            if all_not_modified
+                && !row.payload.is_empty()
+                && row.payload.len() % GITHUB_PAGE_SIZE == 0
+            {
+                let last_page = row
+                    .page_etags
+                    .keys()
+                    .filter_map(|url| comment_page_number(url))
+                    .max()
+                    .unwrap_or(1);
+                let probe = format!(
+                    "{base_url}?per_page={GITHUB_PAGE_SIZE}&page={}",
+                    last_page + 1
+                );
+                check_cancel(cancel)?;
+                stats.comments_requested += 1;
+                let response = transport.get(&probe, headers)?;
+                match response.status {
+                    200 => {
+                        let page: Vec<Value> = serde_json::from_slice(&response.body)
+                            .map_err(|error| PollError::Invalid(error.to_string()))?;
+                        if !page.is_empty() {
+                            all_not_modified = false;
+                        }
+                    }
+                    304 => {}
+                    404 | 410 => return Ok(CommentFetch::Gone),
+                    status => {
+                        return Err(PollError::from_status(
+                            status,
+                            &response.headers,
+                            response.body,
+                        ))
+                    }
+                }
+            }
+            if all_not_modified {
+                return Ok(CommentFetch::Reused(row.payload.clone()));
+            }
+        }
+    }
+    let (comments, page_etags) =
+        github_comments_snapshot(transport, api_base, headers, &first_url, stats, cancel)?;
+    Ok(CommentFetch::Fetched {
+        comments,
+        page_etags,
+        comment_count: item_comment_count,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn github_comments_snapshot(
+    transport: &dyn HttpTransport,
+    api_base: &str,
+    headers: &[(&str, String)],
+    first_url: &str,
+    stats: &mut IssuePollStats,
+    cancel: &dyn Fn() -> bool,
+) -> Result<(Vec<Value>, BTreeMap<String, String>), PollError> {
+    let mut url = first_url.to_string();
     let mut comments = Vec::new();
+    let mut page_etags = BTreeMap::new();
+    let mut every_page_had_etag = true;
     for _ in 0..MAX_PAGES {
         check_cancel(cancel)?;
+        stats.comments_requested += 1;
         let response = transport.get(&url, headers)?;
         if response.status != 200 {
             return Err(PollError::from_status(
@@ -890,6 +1414,12 @@ fn github_comments(
                 &response.headers,
                 response.body,
             ));
+        }
+        match response.header("etag").map(str::to_string) {
+            Some(etag) => {
+                page_etags.insert(url.clone(), etag);
+            }
+            None => every_page_had_etag = false,
         }
         let page: Vec<Value> = serde_json::from_slice(&response.body)
             .map_err(|error| PollError::Invalid(error.to_string()))?;
@@ -903,10 +1433,32 @@ fn github_comments(
                 }
                 url = next;
             }
-            None => return Ok(comments),
+            None => {
+                if !every_page_had_etag {
+                    page_etags.clear();
+                }
+                return Ok((comments, page_etags));
+            }
         }
     }
     Err(PollError::Truncated(GITHUB_PAGE_SIZE))
+}
+
+#[cfg(test)]
+fn github_comments(
+    transport: &dyn HttpTransport,
+    api_base: &str,
+    headers: &[(&str, String)],
+    repo: &str,
+    number: u64,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Vec<Value>, PollError> {
+    let first_url = format!(
+        "{}/repos/{repo}/issues/{number}/comments?per_page={GITHUB_PAGE_SIZE}",
+        api_base.trim_end_matches('/')
+    );
+    let mut stats = IssuePollStats::default();
+    Ok(github_comments_snapshot(transport, api_base, headers, &first_url, &mut stats, cancel)?.0)
 }
 
 fn github_headers(token: &str) -> Vec<(&'static str, String)> {
@@ -1141,6 +1693,12 @@ pub fn poll_jira_with_cancel(
         etag: None,
         last_updated,
         deletions_allowed: true,
+        stats: IssuePollStats {
+            mode: "full",
+            items_changed: items.len(),
+            ..IssuePollStats::default()
+        },
+        ..IssueSnapshot::default()
     }))
 }
 
@@ -1416,6 +1974,12 @@ pub fn poll_discussions_with_cancel(
         etag: None,
         last_updated,
         deletions_allowed,
+        stats: IssuePollStats {
+            mode: "full",
+            items_changed: discussions.len(),
+            ..IssuePollStats::default()
+        },
+        ..IssueSnapshot::default()
     }))
 }
 
@@ -1642,15 +2206,25 @@ pub fn poll_board_with_cancel(
         etag: None,
         last_updated: None,
         deletions_allowed: true,
+        stats: IssuePollStats {
+            mode: "full",
+            items_changed: 1,
+            ..IssuePollStats::default()
+        },
+        ..IssueSnapshot::default()
     }))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IssueIngestOutcome {
-    NotModified(IssueCursor),
+    NotModified {
+        cursor: IssueCursor,
+        stats: IssuePollStats,
+    },
     Applied {
         summary: ApplySummary,
         cursor: IssueCursor,
+        stats: IssuePollStats,
     },
 }
 
@@ -1693,37 +2267,57 @@ pub fn ingest_issue_stream_with_cancel(
     let previous = load_issue_cursor(client, source_id)?;
     let base_revision = load_source_revision(client, source_id)?;
     let fingerprint = stream_fingerprint(stream);
-    let outcome =
-        match poll_issue_stream_with_cancel(transport, token, stream, previous.as_ref(), cancel) {
-            Ok(outcome) => outcome,
-            Err(PollError::Cancelled) => return Err(IssueIngestError::Cancelled),
-            Err(error) => {
-                let mut cursor = previous.unwrap_or_default();
-                cursor.last_polled_at = Some(now);
-                cursor.status = "error".to_string();
-                cursor.last_error = Some(error.to_string());
-                save_issue_cursor(client, source_id, &cursor, now)?;
-                return Err(IssueIngestError::Poll(error));
-            }
-        };
+    let comment_rows = if stream.provider == IssueProvider::GitHub {
+        load_issue_comment_rows(client, source_id)?
+    } else {
+        Vec::new()
+    };
+    let outcome = match poll_issue_stream_with_state(
+        transport,
+        token,
+        DEFAULT_GITHUB_API,
+        stream,
+        previous.as_ref(),
+        &comment_rows,
+        true,
+        cancel,
+    ) {
+        Ok(outcome) => outcome,
+        Err(PollError::Cancelled) => return Err(IssueIngestError::Cancelled),
+        Err(error) => {
+            let mut cursor = previous.unwrap_or_default();
+            cursor.last_polled_at = Some(now);
+            cursor.status = "error".to_string();
+            cursor.last_error = Some(error.to_string());
+            // A failed or truncated pass must never leave a cache that can
+            // suppress the next required refetch.
+            cursor.etag = None;
+            cursor.page_etags.clear();
+            save_issue_cursor(client, source_id, &cursor, now)?;
+            record_issue_metric("engram_ingest_issue_requests_total", stream, "error", 1);
+            return Err(IssueIngestError::Poll(error));
+        }
+    };
     match outcome {
-        IssuePollOutcome::NotModified => {
+        IssuePollOutcome::NotModified(stats) => {
             let mut cursor = previous.unwrap_or_default();
             cursor.last_polled_at = Some(now);
             cursor.fingerprint = Some(fingerprint);
             cursor.status = "not_modified".to_string();
             cursor.last_error = None;
             save_issue_cursor(client, source_id, &cursor, now)?;
-            Ok(IssueIngestOutcome::NotModified(cursor))
+            Ok(IssueIngestOutcome::NotModified { cursor, stats })
         }
         IssuePollOutcome::Snapshot(snapshot) => {
             if cancel() {
                 return Err(IssueIngestError::Cancelled);
             }
-            // Drop the old ETag before applying so a crash between the ledger
-            // commit and the new cursor cannot replay a 304 for the old list.
+            // Drop the old inventory before applying so a crash between the
+            // ledger commit and the new cursor cannot replay a 304 for the old
+            // list or old comment state.
             let mut invalidated = previous.clone().unwrap_or_default();
             invalidated.etag = None;
+            invalidated.page_etags.clear();
             invalidated.status = "applying".to_string();
             invalidated.last_polled_at = Some(now);
             save_issue_cursor(client, source_id, &invalidated, now)?;
@@ -1737,6 +2331,15 @@ pub fn ingest_issue_stream_with_cancel(
                     return Err(IssueIngestError::Store(error));
                 }
             };
+            if stream.provider == IssueProvider::GitHub {
+                sync_issue_comment_rows(
+                    client,
+                    source_id,
+                    &snapshot.comment_rows,
+                    &snapshot.comment_row_keys,
+                    now,
+                )?;
+            }
             let cursor = IssueCursor {
                 etag: snapshot.etag,
                 fingerprint: Some(fingerprint),
@@ -1746,9 +2349,17 @@ pub fn ingest_issue_stream_with_cancel(
                 page_count: snapshot.page_count as i32,
                 last_error: None,
                 status: "ok".to_string(),
+                page_etags: snapshot.page_etags,
+                // A complete full pass is a superset of the comment sweep.
+                last_comment_sweep_at: Some(now),
             };
+            let stats = snapshot.stats;
             save_issue_cursor(client, source_id, &cursor, now)?;
-            Ok(IssueIngestOutcome::Applied { summary, cursor })
+            Ok(IssueIngestOutcome::Applied {
+                summary,
+                cursor,
+                stats,
+            })
         }
     }
 }
@@ -1770,6 +2381,330 @@ pub fn apply_snapshot(
         Err(StoreError::StaleReconciliation) => Err(StoreError::StaleSnapshot),
         Err(error) => Err(error),
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CommentSweepStats {
+    pub items_checked: usize,
+    pub items_rebuilt: usize,
+    pub items_gone: usize,
+    pub rows_pruned: usize,
+    pub requests: IssuePollStats,
+}
+
+#[derive(Debug, Default)]
+struct CommentSweepPlan {
+    snapshot: Option<IssueSnapshot>,
+    upserts: Vec<IssueCommentRow>,
+    gone: Vec<String>,
+    pruned: Vec<String>,
+    stats: CommentSweepStats,
+}
+
+/// Decide whether the bounded comment revalidation sweep is due. A missing
+/// clock is due immediately; the clock is only advanced by a completed full
+/// pass or a completed sweep.
+pub fn comment_sweep_due(
+    cursor: Option<&IssueCursor>,
+    interval: Duration,
+    now: DateTime<Utc>,
+) -> bool {
+    let Some(last) = cursor.and_then(|cursor| cursor.last_comment_sweep_at) else {
+        return true;
+    };
+    let Ok(interval) = chrono::Duration::from_std(interval) else {
+        return true;
+    };
+    now.signed_duration_since(last) >= interval
+}
+
+/// Revalidate stored comment pages for one stream. Comment edits do not move a
+/// list page ETag or `updated_at`, so this sweep is the bounded-staleness
+/// control in every poll mode. It rebuilds only items whose stored comment
+/// pages changed or whose last page is full and has a new trailing page.
+#[allow(clippy::too_many_arguments)]
+pub fn revalidate_issue_comments(
+    client: &mut Client,
+    source_id: i64,
+    stream: &IssueStream,
+    transport: &dyn HttpTransport,
+    token: &str,
+    api_base: &str,
+    now: DateTime<Utc>,
+    cancel: &dyn Fn() -> bool,
+) -> Result<CommentSweepStats, IssueIngestError> {
+    let cursor = load_issue_cursor(client, source_id)?;
+    let rows = if stream.provider == IssueProvider::GitHub {
+        load_issue_comment_rows(client, source_id)?
+    } else {
+        Vec::new()
+    };
+    let plan = plan_comment_revalidation(transport, token, api_base, stream, &rows, cancel)?;
+    record_issue_metric(
+        "engram_ingest_issue_comments_total",
+        stream,
+        "revalidated",
+        plan.stats.items_rebuilt as u64,
+    );
+    record_issue_metric(
+        "engram_ingest_issue_comments_total",
+        stream,
+        "gone",
+        plan.stats.items_gone as u64,
+    );
+    record_issue_metric(
+        "engram_ingest_issue_comments_total",
+        stream,
+        "not_modified",
+        plan.stats.requests.comments_not_modified as u64,
+    );
+    record_issue_metric(
+        "engram_ingest_issue_comments_total",
+        stream,
+        "fetched",
+        plan.stats
+            .requests
+            .comments_requested
+            .saturating_sub(plan.stats.requests.comments_not_modified) as u64,
+    );
+    if let Some(snapshot) = &plan.snapshot {
+        let base_revision = load_source_revision(client, source_id)?;
+        apply_snapshot(client, source_id, snapshot, base_revision, now)?;
+    }
+    let mut stale = plan.gone.clone();
+    stale.extend(plan.pruned.iter().cloned());
+    delete_issue_comment_rows(client, source_id, &stale)?;
+    save_issue_comment_rows(client, source_id, &plan.upserts, now)?;
+    let mut cursor = cursor.unwrap_or_default();
+    cursor.last_comment_sweep_at = Some(now);
+    save_issue_cursor(client, source_id, &cursor, now)?;
+    Ok(plan.stats)
+}
+
+fn plan_comment_revalidation(
+    transport: &dyn HttpTransport,
+    token: &str,
+    api_base: &str,
+    stream: &IssueStream,
+    rows: &[IssueCommentRow],
+    cancel: &dyn Fn() -> bool,
+) -> Result<CommentSweepPlan, PollError> {
+    let mut plan = CommentSweepPlan::default();
+    plan.stats.requests.mode = "sweep";
+    if stream.provider != IssueProvider::GitHub {
+        return Ok(plan);
+    }
+    let repo = stream
+        .repo
+        .as_deref()
+        .ok_or_else(|| PollError::Invalid("GitHub stream needs a repo".into()))?;
+    let kind = stream
+        .github_kind
+        .ok_or_else(|| PollError::Invalid("GitHub stream needs a kind".into()))?;
+    let headers = github_headers(token);
+    let fingerprint = stream_fingerprint(stream);
+    let comments_root = format!("{}/repos/{repo}/issues", api_base.trim_end_matches('/'));
+    let mut plans = Vec::new();
+
+    for row in rows {
+        check_cancel(cancel)?;
+        plan.stats.items_checked += 1;
+        if row.fingerprint != fingerprint {
+            plan.pruned.push(row.item_key.clone());
+            continue;
+        }
+        let Some((kind_text, number_text)) = row.item_key.split_once(':') else {
+            plan.pruned.push(row.item_key.clone());
+            continue;
+        };
+        let Ok(number) = number_text.parse::<u64>() else {
+            plan.pruned.push(row.item_key.clone());
+            continue;
+        };
+        let item_kind = match kind_text {
+            "issue" => GitHubKind::Issue,
+            "pr" => GitHubKind::Pr,
+            _ => {
+                plan.pruned.push(row.item_key.clone());
+                continue;
+            }
+        };
+        if item_kind != kind {
+            plan.pruned.push(row.item_key.clone());
+            continue;
+        }
+
+        let mut rebuild = row.page_etags.is_empty();
+        if !rebuild {
+            let usable = row
+                .page_etags
+                .keys()
+                .all(|url| comment_page_url(url, api_base, repo, number));
+            if !usable {
+                rebuild = true;
+            } else {
+                let mut all_not_modified = true;
+                for (url, etag) in &row.page_etags {
+                    check_cancel(cancel)?;
+                    plan.stats.requests.comments_requested += 1;
+                    let mut request_headers = headers.clone();
+                    request_headers.push(("If-None-Match", etag.clone()));
+                    let response = transport.get(url, &request_headers)?;
+                    match response.status {
+                        304 => plan.stats.requests.comments_not_modified += 1,
+                        200 => {
+                            all_not_modified = false;
+                            break;
+                        }
+                        404 | 410 => {
+                            plan.gone.push(row.item_key.clone());
+                            plan.stats.items_gone += 1;
+                            break;
+                        }
+                        status => {
+                            return Err(PollError::from_status(
+                                status,
+                                &response.headers,
+                                response.body,
+                            ))
+                        }
+                    }
+                }
+                if plan.gone.last() == Some(&row.item_key) {
+                    continue;
+                }
+                rebuild = !all_not_modified;
+                if all_not_modified
+                    && !row.payload.is_empty()
+                    && row.payload.len() % GITHUB_PAGE_SIZE == 0
+                {
+                    let last_page = row
+                        .page_etags
+                        .keys()
+                        .filter_map(|url| comment_page_number(url))
+                        .max()
+                        .unwrap_or(1);
+                    let probe = format!(
+                        "{comments_root}/{number}/comments?per_page={GITHUB_PAGE_SIZE}&page={}",
+                        last_page + 1
+                    );
+                    check_cancel(cancel)?;
+                    plan.stats.requests.comments_requested += 1;
+                    let response = transport.get(&probe, &headers)?;
+                    match response.status {
+                        200 => {
+                            let page: Vec<Value> = serde_json::from_slice(&response.body)
+                                .map_err(|error| PollError::Invalid(error.to_string()))?;
+                            if !page.is_empty() {
+                                rebuild = true;
+                            }
+                        }
+                        304 => {}
+                        404 | 410 => {
+                            plan.gone.push(row.item_key.clone());
+                            plan.stats.items_gone += 1;
+                            continue;
+                        }
+                        status => {
+                            return Err(PollError::from_status(
+                                status,
+                                &response.headers,
+                                response.body,
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+        if !rebuild {
+            continue;
+        }
+
+        let item_url = format!(
+            "{}/repos/{repo}/{}/{number}",
+            api_base.trim_end_matches('/'),
+            if item_kind == GitHubKind::Pr {
+                "pulls"
+            } else {
+                "issues"
+            }
+        );
+        check_cancel(cancel)?;
+        let item_response = transport.get(&item_url, &headers)?;
+        match item_response.status {
+            404 | 410 => {
+                plan.gone.push(row.item_key.clone());
+                plan.stats.items_gone += 1;
+                continue;
+            }
+            200 => {}
+            status => {
+                return Err(PollError::from_status(
+                    status,
+                    &item_response.headers,
+                    item_response.body,
+                ))
+            }
+        }
+        let item: Value = serde_json::from_slice(&item_response.body)
+            .map_err(|error| PollError::Invalid(error.to_string()))?;
+        let comment_count = if item_kind == GitHubKind::Issue {
+            item.get("comments")
+                .and_then(Value::as_u64)
+                .map(|count| count as i32)
+        } else {
+            None
+        };
+        let first_url = format!("{comments_root}/{number}/comments?per_page={GITHUB_PAGE_SIZE}");
+        let (comments, page_etags) = github_comments_snapshot(
+            transport,
+            api_base,
+            &headers,
+            &first_url,
+            &mut plan.stats.requests,
+            cancel,
+        )?;
+        let issue = GitHubIssue::from_rest(&item, item_kind, &comments)?;
+        plans.push(plan_github_issue(
+            &issue,
+            repo,
+            stream.document_prefix.as_deref(),
+            stream.chunk_size,
+            stream.chunk_overlap,
+        )?);
+        plan.upserts.push(IssueCommentRow {
+            item_key: row.item_key.clone(),
+            fingerprint: fingerprint.clone(),
+            page_etags,
+            payload: comments,
+            comment_count,
+        });
+        plan.stats.items_rebuilt += 1;
+    }
+
+    plan.stats.requests.items_changed = plans.len();
+    plan.stats.rows_pruned = plan.pruned.len();
+    if !plans.is_empty() {
+        plan.snapshot = Some(IssueSnapshot {
+            plans,
+            page_count: 0,
+            item_count: 0,
+            etag: None,
+            last_updated: None,
+            // The sweep is additive only: issue removal stays a full-pass
+            // concern, and a gone row is pruned without planning deletes.
+            deletions_allowed: false,
+            page_etags: BTreeMap::new(),
+            comment_row_keys: plan
+                .upserts
+                .iter()
+                .map(|row| row.item_key.clone())
+                .collect(),
+            comment_rows: plan.upserts.clone(),
+            stats: plan.stats.requests.clone(),
+        });
+    }
+    Ok(plan)
 }
 
 #[cfg(test)]
@@ -1935,6 +2870,7 @@ mod tests {
             etag: Some("\"abc\"".to_string()),
             fingerprint: Some(stream_fingerprint(&stream())),
             page_count: 1,
+            page_etags: BTreeMap::from([(list_url(), "\"abc\"".to_string())]),
             ..IssueCursor::default()
         };
         let outcome = poll_github(
@@ -1945,7 +2881,7 @@ mod tests {
             Some(&cursor),
         )
         .unwrap();
-        assert_eq!(outcome, IssuePollOutcome::NotModified);
+        assert!(matches!(outcome, IssuePollOutcome::NotModified(_)));
         let requests = transport.requests();
         assert_eq!(
             requests[0].1.get("if-none-match").map(String::as_str),
@@ -2140,6 +3076,7 @@ mod tests {
             etag: Some("\"v1\"".to_string()),
             fingerprint: Some(stream_fingerprint(&stream())),
             page_count: 1,
+            page_etags: BTreeMap::from([(list_url(), "\"v1\"".to_string())]),
             ..Default::default()
         };
         let cancel = || !transport.requests().is_empty();
@@ -2806,6 +3743,9 @@ mod tests {
     #[test]
     fn unstable_multi_page_snapshot_disables_deletions() {
         let mut first = response(200, json!([github_item(1, "2026-01-02T00:00:00Z")]));
+        first
+            .headers
+            .insert("etag".to_string(), "\"p1\"".to_string());
         first.headers.insert(
             "link".to_string(),
             "<https://api.github.com/next>; rel=\"next\"".to_string(),
@@ -2815,9 +3755,13 @@ mod tests {
             "link".to_string(),
             "<https://api.github.com/next>; rel=\"next\"".to_string(),
         );
+        let mut second = response(200, json!([github_item(2, "2026-01-03T00:00:00Z")]));
+        second
+            .headers
+            .insert("etag".to_string(), "\"p2\"".to_string());
         let transport = ScriptedTransport::new(vec![
             first,
-            response(200, json!([github_item(2, "2026-01-03T00:00:00Z")])),
+            second,
             first_again,
             response(200, json!([github_item(99, "2026-01-04T00:00:00Z")])),
         ]);
@@ -2832,6 +3776,10 @@ mod tests {
             panic!("expected snapshot");
         };
         assert!(!snapshot.deletions_allowed);
+        assert!(
+            snapshot.page_etags.is_empty(),
+            "an unstable snapshot must not cache page ETags"
+        );
     }
 
     #[test]
@@ -3252,6 +4200,7 @@ mod tests {
             etag: None,
             last_updated: None,
             deletions_allowed: true,
+            ..IssueSnapshot::default()
         };
         let scan = snapshot.scan();
         assert_eq!(scan.len(), 1);
@@ -3259,6 +4208,633 @@ mod tests {
         assert!(snapshot
             .reconciliation(&crate::ledger::Manifest::default())
             .is_empty());
+    }
+
+    fn not_modified() -> HttpResponse {
+        HttpResponse {
+            status: 304,
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+        }
+    }
+
+    fn with_etag(mut response: HttpResponse, etag: &str) -> HttpResponse {
+        response
+            .headers
+            .insert("etag".to_string(), etag.to_string());
+        response
+    }
+
+    fn with_next(mut response: HttpResponse, next: &str) -> HttpResponse {
+        response
+            .headers
+            .insert("link".to_string(), format!("<{next}>; rel=\"next\""));
+        response
+    }
+
+    fn list_url() -> String {
+        "https://api.github.com/repos/org/repo/issues?state=all&per_page=100&sort=created&direction=desc"
+            .to_string()
+    }
+
+    fn list_page_url(page: u32) -> String {
+        format!("{}&page={page}", list_url())
+    }
+
+    fn comment_url(number: u64, page: u32) -> String {
+        format!(
+            "https://api.github.com/repos/org/repo/issues/{number}/comments?per_page=100&page={page}"
+        )
+    }
+
+    fn comment(id: u64, body: &str) -> Value {
+        json!({
+            "id": id,
+            "body": body,
+            "author_association": "MEMBER",
+            "user": {"login": "alice"}
+        })
+    }
+
+    #[test]
+    fn full_pass_replays_stored_page_urls_and_all_304_is_not_modified() {
+        let first = list_url();
+        let second = list_page_url(2);
+        let transport = ScriptedTransport::new(vec![not_modified(), not_modified()]);
+        let cursor = IssueCursor {
+            fingerprint: Some(stream_fingerprint(&stream())),
+            page_count: 2,
+            page_etags: BTreeMap::from([
+                (first.clone(), "\"p1\"".to_string()),
+                (second.clone(), "\"p2\"".to_string()),
+            ]),
+            ..IssueCursor::default()
+        };
+        let outcome = poll_github(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            Some(&cursor),
+        )
+        .unwrap();
+        let IssuePollOutcome::NotModified(stats) = outcome else {
+            panic!("all stored pages were 304");
+        };
+        assert_eq!(stats.pages_requested, 2);
+        assert_eq!(stats.pages_not_modified, 2);
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].1.get("if-none-match").map(String::as_str),
+            Some("\"p1\"")
+        );
+        assert_eq!(
+            requests[1].1.get("if-none-match").map(String::as_str),
+            Some("\"p2\"")
+        );
+    }
+
+    #[test]
+    fn empty_page_etags_always_fetches_unconditionally() {
+        let transport = ScriptedTransport::new(vec![with_etag(response(200, json!([])), "\"v1\"")]);
+        let cursor = IssueCursor {
+            fingerprint: Some(stream_fingerprint(&stream())),
+            page_count: 1,
+            page_etags: BTreeMap::new(),
+            etag: Some("\"v1\"".to_string()),
+            ..IssueCursor::default()
+        };
+        let outcome = poll_github(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            Some(&cursor),
+        )
+        .unwrap();
+        assert!(matches!(outcome, IssuePollOutcome::Snapshot(_)));
+        assert_eq!(transport.requests()[0].1.get("if-none-match"), None);
+    }
+
+    #[test]
+    fn one_changed_page_refetches_every_page() {
+        let first = list_url();
+        let second = list_page_url(2);
+        let transport = ScriptedTransport::new(vec![
+            not_modified(),
+            response(200, json!([github_item(2, "2026-01-03T00:00:00Z")])),
+            with_next(
+                with_etag(
+                    response(200, json!([github_item(1, "2026-01-02T00:00:00Z")])),
+                    "\"p1\"",
+                ),
+                &second,
+            ),
+            with_etag(
+                response(200, json!([github_item(2, "2026-01-03T00:00:00Z")])),
+                "\"p2\"",
+            ),
+            with_next(
+                response(200, json!([github_item(1, "2026-01-02T00:00:00Z")])),
+                &second,
+            ),
+            response(200, json!([github_item(2, "2026-01-03T00:00:00Z")])),
+        ]);
+        let cursor = IssueCursor {
+            fingerprint: Some(stream_fingerprint(&stream())),
+            page_count: 2,
+            page_etags: BTreeMap::from([
+                (first, "\"p1\"".to_string()),
+                (second, "\"p2\"".to_string()),
+            ]),
+            ..IssueCursor::default()
+        };
+        let outcome = poll_github(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            Some(&cursor),
+        )
+        .unwrap();
+        let IssuePollOutcome::Snapshot(snapshot) = outcome else {
+            panic!("one changed page rebuilds the snapshot");
+        };
+        assert_eq!(snapshot.page_count, 2);
+        assert_eq!(snapshot.item_count, 2);
+        assert_eq!(snapshot.page_etags.len(), 2);
+        let requests = transport.requests();
+        assert_eq!(
+            requests[2].1.get("if-none-match"),
+            None,
+            "rebuild pages are unconditional"
+        );
+    }
+
+    #[test]
+    fn changed_page_url_set_invalidates_page_etags() {
+        let first = list_url();
+        let next = list_page_url(2);
+        let transport = ScriptedTransport::new(vec![
+            response(200, json!([github_item(1, "2026-01-02T00:00:00Z")])),
+            with_next(
+                with_etag(
+                    response(200, json!([github_item(1, "2026-01-02T00:00:00Z")])),
+                    "\"p1\"",
+                ),
+                &next,
+            ),
+            with_etag(
+                response(200, json!([github_item(2, "2026-01-03T00:00:00Z")])),
+                "\"p2\"",
+            ),
+            with_next(
+                response(200, json!([github_item(1, "2026-01-02T00:00:00Z")])),
+                &next,
+            ),
+            response(200, json!([github_item(2, "2026-01-03T00:00:00Z")])),
+        ]);
+        let cursor = IssueCursor {
+            fingerprint: Some(stream_fingerprint(&stream())),
+            page_count: 1,
+            page_etags: BTreeMap::from([(first.clone(), "\"p1\"".to_string())]),
+            ..IssueCursor::default()
+        };
+        let outcome = poll_github(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            Some(&cursor),
+        )
+        .unwrap();
+        let IssuePollOutcome::Snapshot(snapshot) = outcome else {
+            panic!("a 200 on a stored page rebuilds");
+        };
+        assert_eq!(snapshot.page_count, 2);
+        assert!(snapshot.page_etags.contains_key(&first));
+        assert!(snapshot.page_etags.contains_key(&next));
+    }
+
+    #[test]
+    fn invalid_stored_page_url_is_never_replayed() {
+        let transport = ScriptedTransport::new(vec![with_etag(
+            response(200, json!([github_item(1, "2026-01-02T00:00:00Z")])),
+            "\"v1\"",
+        )]);
+        let cursor = IssueCursor {
+            fingerprint: Some(stream_fingerprint(&stream())),
+            page_etags: BTreeMap::from([(
+                "https://evil.example/steal".to_string(),
+                "\"bad\"".to_string(),
+            )]),
+            ..IssueCursor::default()
+        };
+        poll_github(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            Some(&cursor),
+        )
+        .unwrap();
+        assert_eq!(transport.requests()[0].0, list_url());
+    }
+
+    #[test]
+    fn comment_page_etags_all_304_reuses_payload_for_identical_plan() {
+        let stream = stream();
+        let fingerprint = stream_fingerprint(&stream);
+        let payload = vec![comment(1, "A long enough human comment.")];
+        let cursor = IssueCursor::default();
+        let row = IssueCommentRow {
+            item_key: "issue:1".to_string(),
+            fingerprint: fingerprint.clone(),
+            page_etags: BTreeMap::from([(comment_url(1, 1), "\"c1\"".to_string())]),
+            payload: payload.clone(),
+            comment_count: Some(1),
+        };
+        let expected = plan_github_issue(
+            &GitHubIssue::from_rest(
+                &github_item_with_comments(1, "2026-01-02T00:00:00Z", 1),
+                GitHubKind::Issue,
+                &payload,
+            )
+            .unwrap(),
+            "org/repo",
+            None,
+            stream.chunk_size,
+            stream.chunk_overlap,
+        )
+        .unwrap();
+        let transport = ScriptedTransport::new(vec![
+            response(
+                200,
+                json!([github_item_with_comments(1, "2026-01-02T00:00:00Z", 1)]),
+            ),
+            not_modified(),
+        ]);
+        let outcome = poll_github_with_comments(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream,
+            Some(&cursor),
+            &[row],
+            &|| false,
+        )
+        .unwrap();
+        let IssuePollOutcome::Snapshot(snapshot) = outcome else {
+            panic!("snapshot");
+        };
+        assert_eq!(snapshot.plans[0].snapshot_sha256, expected.snapshot_sha256);
+        assert!(snapshot.comment_row_keys.contains("issue:1"));
+        assert!(
+            snapshot.comment_rows.is_empty(),
+            "a reused row is not rewritten"
+        );
+        assert_eq!(
+            transport.requests()[1]
+                .1
+                .get("if-none-match")
+                .map(String::as_str),
+            Some("\"c1\"")
+        );
+    }
+
+    #[test]
+    fn comment_on_later_page_changes_only_that_page_and_refetches_all_comment_pages() {
+        let stream = stream();
+        let first = comment_url(1, 1);
+        let second = comment_url(1, 2);
+        let row = IssueCommentRow {
+            item_key: "issue:1".to_string(),
+            fingerprint: stream_fingerprint(&stream),
+            page_etags: BTreeMap::from([
+                (first.clone(), "\"c1\"".to_string()),
+                (second.clone(), "\"c2\"".to_string()),
+            ]),
+            payload: vec![comment(1, "A long enough human comment.")],
+            comment_count: Some(2),
+        };
+        let transport = ScriptedTransport::new(vec![
+            response(
+                200,
+                json!([github_item_with_comments(1, "2026-01-02T00:00:00Z", 2)]),
+            ),
+            not_modified(),
+            response(200, json!([comment(2, "A changed later-page comment.")])),
+            with_next(
+                with_etag(
+                    response(200, json!([comment(1, "A long enough human comment.")])),
+                    "\"c1\"",
+                ),
+                &second,
+            ),
+            with_etag(
+                response(200, json!([comment(2, "A changed later-page comment.")])),
+                "\"c2\"",
+            ),
+        ]);
+        let outcome = poll_github_with_comments(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream,
+            None,
+            &[row],
+            &|| false,
+        )
+        .unwrap();
+        let IssuePollOutcome::Snapshot(snapshot) = outcome else {
+            panic!("snapshot");
+        };
+        assert_eq!(snapshot.comment_rows[0].payload.len(), 2);
+        assert_eq!(snapshot.comment_rows[0].page_etags.len(), 2);
+        assert!(snapshot.plans[0]
+            .calls
+            .iter()
+            .any(|call| call.document_id.ends_with("-comment1")));
+    }
+
+    #[test]
+    fn appended_comment_on_a_new_trailing_page_triggers_a_refetch() {
+        let stream = stream();
+        let first = comment_url(1, 1);
+        let payload = (1..=GITHUB_PAGE_SIZE as u64)
+            .map(|id| comment(id, "A full-page comment body."))
+            .collect::<Vec<_>>();
+        let row = IssueCommentRow {
+            item_key: "issue:1".to_string(),
+            fingerprint: stream_fingerprint(&stream),
+            page_etags: BTreeMap::from([(first.clone(), "\"c1\"".to_string())]),
+            payload,
+            comment_count: Some(GITHUB_PAGE_SIZE as i32),
+        };
+        let mut page_one = vec![];
+        for id in 1..=GITHUB_PAGE_SIZE as u64 {
+            page_one.push(comment(id, "A full-page comment body."));
+        }
+        let transport = ScriptedTransport::new(vec![
+            response(
+                200,
+                json!([github_item_with_comments(
+                    1,
+                    "2026-01-02T00:00:00Z",
+                    GITHUB_PAGE_SIZE as u64
+                )]),
+            ),
+            not_modified(),
+            response(200, json!([comment(101, "A brand-new trailing comment.")])),
+            with_next(
+                with_etag(response(200, json!(page_one)), "\"c1\""),
+                &second_comment_url(1),
+            ),
+            with_etag(
+                response(200, json!([comment(101, "A brand-new trailing comment.")])),
+                "\"c2\"",
+            ),
+        ]);
+        let outcome = poll_github_with_comments(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream,
+            None,
+            &[row],
+            &|| false,
+        )
+        .unwrap();
+        let IssuePollOutcome::Snapshot(snapshot) = outcome else {
+            panic!("snapshot");
+        };
+        assert_eq!(snapshot.comment_rows[0].payload.len(), GITHUB_PAGE_SIZE + 1);
+        assert!(transport
+            .requests()
+            .iter()
+            .any(|(url, _)| url.contains("page=2")));
+    }
+
+    fn second_comment_url(number: u64) -> String {
+        format!(
+            "https://api.github.com/repos/org/repo/issues/{number}/comments?per_page=100&page=2"
+        )
+    }
+
+    #[test]
+    fn comment_revalidation_sweep_rebuilds_one_item_additively() {
+        let stream = stream();
+        let row = IssueCommentRow {
+            item_key: "issue:1".to_string(),
+            fingerprint: stream_fingerprint(&stream),
+            page_etags: BTreeMap::from([(comment_url(1, 1), "\"c1\"".to_string())]),
+            payload: vec![comment(1, "A long enough human comment.")],
+            comment_count: Some(1),
+        };
+        let transport = ScriptedTransport::new(vec![
+            response(200, json!([comment(1, "An edited comment body.")])),
+            response(
+                200,
+                json!(github_item_with_comments(1, "2026-01-02T00:00:00Z", 1)),
+            ),
+            with_etag(
+                response(200, json!([comment(1, "An edited comment body.")])),
+                "\"c2\"",
+            ),
+        ]);
+        let plan = plan_comment_revalidation(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream,
+            &[row],
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(plan.stats.items_rebuilt, 1);
+        let snapshot = plan.snapshot.expect("rebuild snapshot");
+        assert!(!snapshot.deletions_allowed);
+        assert_eq!(snapshot.plans.len(), 1);
+        assert_eq!(plan.upserts.len(), 1);
+    }
+
+    #[test]
+    fn sweep_fetches_pulls_endpoint_for_pr_items_and_keeps_merged_state() {
+        let mut stream = stream();
+        stream.github_kind = Some(GitHubKind::Pr);
+        stream.source_kind = "github_pr".to_string();
+        let row = IssueCommentRow {
+            item_key: "pr:9".to_string(),
+            fingerprint: stream_fingerprint(&stream),
+            page_etags: BTreeMap::from([(comment_url(9, 1), "\"c1\"".to_string())]),
+            payload: Vec::new(),
+            comment_count: None,
+        };
+        let mut pr = github_item(9, "2026-01-02T00:00:00Z");
+        pr["state"] = json!("closed");
+        pr["merged_at"] = json!("2026-01-03T00:00:00Z");
+        let transport = ScriptedTransport::new(vec![
+            response(200, json!([])),
+            response(200, json!(pr)),
+            with_etag(response(200, json!([])), "\"empty\""),
+        ]);
+        let plan = plan_comment_revalidation(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream,
+            &[row],
+            &|| false,
+        )
+        .unwrap();
+        let snapshot = plan.snapshot.expect("pr rebuild snapshot");
+        assert_eq!(snapshot.plans[0].calls[0].metadata["state"], "merged");
+        assert!(transport
+            .requests()
+            .iter()
+            .any(|(url, _)| url.ends_with("/pulls/9")));
+        assert!(!transport
+            .requests()
+            .iter()
+            .any(|(url, _)| url.ends_with("/issues/9")));
+    }
+
+    #[test]
+    fn gone_item_prunes_its_row_without_failing_the_stream() {
+        let stream = stream();
+        let row = IssueCommentRow {
+            item_key: "issue:1".to_string(),
+            fingerprint: stream_fingerprint(&stream),
+            page_etags: BTreeMap::from([(comment_url(1, 1), "\"c1\"".to_string())]),
+            payload: vec![comment(1, "A long enough human comment.")],
+            comment_count: Some(1),
+        };
+        let transport = ScriptedTransport::new(vec![HttpResponse {
+            status: 404,
+            headers: BTreeMap::new(),
+            body: b"gone".to_vec(),
+        }]);
+        let plan = plan_comment_revalidation(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream,
+            &[row],
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(plan.gone, vec!["issue:1".to_string()]);
+        assert_eq!(plan.stats.items_gone, 1);
+        assert!(plan.snapshot.is_none());
+    }
+
+    #[test]
+    fn first_comment_on_a_zero_comment_pr_is_caught_by_the_sweep() {
+        let mut stream = stream();
+        stream.github_kind = Some(GitHubKind::Pr);
+        stream.source_kind = "github_pr".to_string();
+        let row = IssueCommentRow {
+            item_key: "pr:9".to_string(),
+            fingerprint: stream_fingerprint(&stream),
+            page_etags: BTreeMap::from([(comment_url(9, 1), "\"empty\"".to_string())]),
+            payload: Vec::new(),
+            comment_count: None,
+        };
+        let mut pr = github_item(9, "2026-01-02T00:00:00Z");
+        pr["state"] = json!("open");
+        let transport = ScriptedTransport::new(vec![
+            response(200, json!([comment(1, "The first PR comment.")])),
+            response(200, json!(pr)),
+            with_etag(
+                response(200, json!([comment(1, "The first PR comment.")])),
+                "\"c1\"",
+            ),
+        ]);
+        let plan = plan_comment_revalidation(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream,
+            &[row],
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(plan.stats.items_rebuilt, 1);
+        assert_eq!(plan.upserts[0].payload.len(), 1);
+    }
+
+    #[test]
+    fn page_etags_are_cleared_on_truncation_and_fingerprint_change() {
+        let mut limited = stream();
+        limited.limit = 1;
+        let mut first = response(200, json!([github_item(1, "2026-01-02T00:00:00Z")]));
+        first.headers.insert(
+            "link".to_string(),
+            "<https://api.github.com/next>; rel=\"next\"".to_string(),
+        );
+        let transport = ScriptedTransport::new(vec![
+            response(200, json!([])),
+            first,
+            response(200, json!([github_item(2, "2026-01-03T00:00:00Z")])),
+        ]);
+        let cursor = IssueCursor {
+            fingerprint: Some(stream_fingerprint(&limited)),
+            page_etags: BTreeMap::from([(
+                "https://api.github.com/repos/org/repo/issues?state=all&per_page=1&sort=created&direction=desc".to_string(),
+                "\"v1\"".to_string(),
+            )]),
+            ..IssueCursor::default()
+        };
+        let error = poll_github(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &limited,
+            Some(&cursor),
+        )
+        .unwrap_err();
+        assert!(matches!(error, PollError::Truncated(1)));
+
+        let mut changed = stream();
+        changed.limit = 2;
+        assert_ne!(stream_fingerprint(&limited), stream_fingerprint(&changed));
+        let transport = ScriptedTransport::new(vec![with_etag(
+            response(200, json!([github_item(1, "2026-01-02T00:00:00Z")])),
+            "\"v2\"",
+        )]);
+        poll_github(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &changed,
+            Some(&cursor),
+        )
+        .unwrap();
+        assert_eq!(transport.requests()[0].1.get("if-none-match"), None);
+    }
+
+    #[test]
+    fn issue_metrics_render_prometheus_counters() {
+        reset_issue_metrics();
+        record_issue_metric("engram_ingest_issue_requests_total", &stream(), "ok", 2);
+        let text = issue_prometheus_metrics();
+        assert!(text.contains("engram_ingest_issue_requests_total"));
+        assert!(text.contains("provider=\"github\""));
+        assert!(text.contains("outcome=\"ok\""));
+        assert!(text.lines().any(
+            |line| line.starts_with("engram_ingest_issue_requests_total{")
+                && line.contains("outcome=\"ok\"")
+                && line.contains("} ")
+        ));
+        reset_issue_metrics();
+    }
+
+    #[test]
+    fn limit_change_changes_the_stream_fingerprint() {
+        let mut raised = stream();
+        raised.limit = 500;
+        assert_ne!(stream_fingerprint(&stream()), stream_fingerprint(&raised));
     }
 
     #[test]

@@ -1859,6 +1859,15 @@ impl IssueRoutes {
     fn request_count(&self) -> usize {
         self.requests.lock().unwrap().len()
     }
+
+    fn comment_request_count(&self) -> usize {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|url| url.contains("/comments"))
+            .count()
+    }
 }
 
 impl HttpTransport for IssueRoutes {
@@ -1875,21 +1884,70 @@ impl HttpTransport for IssueRoutes {
                 body: b"provider failure".to_vec(),
             });
         }
-        if headers
-            .iter()
-            .any(|(name, value)| name.eq_ignore_ascii_case("if-none-match") && value == &self.etag)
-        {
+        let comment_url = url.contains("/comments");
+        let path = url.split('?').next().unwrap_or(url);
+        let number = if comment_url {
+            path.rsplit('/').nth(1)
+        } else {
+            path.rsplit('/').next()
+        }
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+        let expected_etag = if comment_url {
+            format!("\"comments-{number}\"")
+        } else {
+            self.etag.clone()
+        };
+        if headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("if-none-match") && value == &expected_etag
+        }) {
             return Ok(HttpResponse {
                 status: 304,
                 headers: BTreeMap::new(),
                 body: Vec::new(),
             });
         }
-        if url.contains("/comments") {
+        if comment_url {
+            let body = if self
+                .issue_items
+                .iter()
+                .chain(self.pull_items.iter())
+                .any(|item| item.get("number").and_then(Value::as_u64) == Some(number))
+            {
+                vec![serde_json::json!({
+                    "id": number * 10,
+                    "body": "A long enough human comment.",
+                    "author_association": "MEMBER",
+                    "user": {"login": "alice"}
+                })]
+            } else {
+                Vec::new()
+            };
+            let mut response_headers = BTreeMap::new();
+            response_headers.insert("etag".to_string(), format!("\"comments-{number}\""));
+            return Ok(HttpResponse {
+                status: 200,
+                headers: response_headers,
+                body: serde_json::to_vec(&body).unwrap(),
+            });
+        }
+        if !url.contains("/issues?") && !url.contains("/pulls?") {
+            let items = if url.contains("/pulls/") {
+                &self.pull_items
+            } else if url.contains("/issues/") {
+                &self.issue_items
+            } else {
+                return Err(PollError::Invalid(format!("unexpected URL {url}")));
+            };
+            let item = items
+                .iter()
+                .find(|item| item.get("number").and_then(Value::as_u64) == Some(number))
+                .cloned()
+                .ok_or_else(|| PollError::Invalid(format!("no item for {url}")))?;
             return Ok(HttpResponse {
                 status: 200,
                 headers: BTreeMap::new(),
-                body: serde_json::to_vec(&Vec::<Value>::new()).unwrap(),
+                body: serde_json::to_vec(&item).unwrap(),
             });
         }
         let (items, etag) = if url.contains("/pulls?") {
@@ -1932,6 +1990,12 @@ fn github_issue(number: u64) -> Value {
         "updated_at": "2026-01-02T00:00:00Z",
         "comments": 0
     })
+}
+
+fn github_issue_with_comments(number: u64) -> Value {
+    let mut item = github_issue(number);
+    item["comments"] = serde_json::json!(1);
+    item
 }
 
 fn write_issue_config(disorder: &Path, database_url: &str, hindsight_url: &str) -> PathBuf {
@@ -2371,4 +2435,125 @@ item_kinds = ["issue"]
         .expect("cursors")
         .get(0);
     assert_eq!(cursors, 0);
+}
+
+#[test]
+fn two_consecutive_passes_leave_documents_unchanged_under_all_304() {
+    let Some((url, mut client)) = setup() else {
+        eprintln!("ENGRAM_INGEST_TEST_DATABASE_URL is not set; skipping Postgres harness");
+        return;
+    };
+    let disorder = temp_dir("all-304");
+    let (sink_url, _sink_log) = support::one_shot(200, "{}");
+    let path = write_issue_config(disorder.path(), &url, &sink_url);
+    let mut config = load_config(&path);
+    config.issue_credentials.github_token = Some("token".to_string());
+    let routes = Arc::new(IssueRoutes::with_items(vec![github_issue(1)], Vec::new()));
+
+    Runtime::new(config.clone())
+        .expect("runtime")
+        .with_issue_transport(routes.clone())
+        .prepare()
+        .expect("first prepare");
+    let jobs = count_jobs(&mut client, "pending");
+    let documents: i64 = client
+        .query_one("SELECT count(*) FROM engram_ingest.documents", &[])
+        .expect("documents")
+        .get(0);
+    assert!(jobs > 0);
+
+    let report = Runtime::new(config)
+        .expect("runtime")
+        .with_issue_transport(routes.clone())
+        .prepare()
+        .expect("second prepare");
+    assert!(
+        report.issue_failures.is_empty(),
+        "{:?}",
+        report.issue_failures
+    );
+    assert_eq!(count_jobs(&mut client, "pending"), jobs);
+    let documents_after: i64 = client
+        .query_one("SELECT count(*) FROM engram_ingest.documents", &[])
+        .expect("documents")
+        .get(0);
+    assert_eq!(documents_after, documents);
+    let status: String = client
+        .query_one("SELECT status FROM engram_ingest.issue_cursors", &[])
+        .expect("cursor")
+        .get(0);
+    assert_eq!(status, "not_modified");
+    let tombstones: i64 = client
+        .query_one("SELECT count(*) FROM engram_ingest.tombstones", &[])
+        .expect("tombstones")
+        .get(0);
+    assert_eq!(tombstones, 0);
+}
+
+#[test]
+fn revalidation_sweep_runs_during_full_passes() {
+    let Some((url, mut client)) = setup() else {
+        eprintln!("ENGRAM_INGEST_TEST_DATABASE_URL is not set; skipping Postgres harness");
+        return;
+    };
+    let disorder = temp_dir("comment-sweep");
+    let (sink_url, _sink_log) = support::one_shot(200, "{}");
+    let path = write_issue_config(disorder.path(), &url, &sink_url);
+    let mut config = load_config(&path);
+    config.issue_credentials.github_token = Some("token".to_string());
+    config.comment_revalidate_interval = Duration::from_secs(900);
+    let routes = Arc::new(IssueRoutes::with_items(
+        vec![github_issue_with_comments(1)],
+        Vec::new(),
+    ));
+
+    Runtime::new(config.clone())
+        .expect("runtime")
+        .with_issue_transport(routes.clone())
+        .prepare()
+        .expect("seed prepare");
+    assert!(routes.comment_request_count() >= 1);
+    let jobs = count_jobs(&mut client, "pending");
+
+    // Age the sweep clock so the next otherwise-idle pass is due.
+    client
+        .execute(
+            "UPDATE engram_ingest.issue_cursors
+                SET last_comment_sweep_at = now() - interval '1 hour'",
+            &[],
+        )
+        .expect("age sweep clock");
+    let routes = Arc::new(IssueRoutes::with_items(
+        vec![github_issue_with_comments(1)],
+        Vec::new(),
+    ));
+    let report = Runtime::new(config)
+        .expect("runtime")
+        .with_issue_transport(routes.clone())
+        .prepare()
+        .expect("sweep prepare");
+    assert!(
+        report.issue_failures.is_empty(),
+        "{:?}",
+        report.issue_failures
+    );
+    assert!(
+        routes.comment_request_count() >= 1,
+        "sweep must replay stored comment pages"
+    );
+    assert_eq!(count_jobs(&mut client, "pending"), jobs);
+    let swept: bool = client
+        .query_one(
+            "SELECT last_comment_sweep_at > now() - interval '5 minutes'
+               FROM engram_ingest.issue_cursors",
+            &[],
+        )
+        .expect("sweep clock")
+        .get(0);
+    assert!(swept, "sweep clock must advance after a completed sweep");
+    let status: String = client
+        .query_one("SELECT status FROM engram_ingest.issue_cursors", &[])
+        .expect("cursor")
+        .get(0);
+    assert_eq!(status, "not_modified");
 }

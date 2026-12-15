@@ -22,7 +22,8 @@ discussions/project boards).
   error backoff, periodic expired-lease recovery, startup recovery, per-bank
   counters, and graceful cancellation.
 - GitHub/Jira issue ingestion: direct REST/ADF serialization, full-snapshot
-  polling with pagination, ETag single-page fast paths, rate-limit handling,
+  polling with pagination, per-page ETag replay, per-comment-page ETags with a
+  bounded revalidation sweep, rate-limit handling,
   per-stream cursors, and out-of-scope deletion through the same ledger.
 - GitHub discussions and project boards: GraphQL pagination, stable discussion
   IDs and comment keys, and one-document board grouping with the Python status
@@ -163,10 +164,32 @@ transcripts, service switch, and Python/CocoIndex removal (#232).
   `issues_main`. A delta fed to `reconcile` would delete every unchanged issue.
   Hitting the configured `limit` with more pages left aborts the poll instead of
   reconciling a truncated snapshot.
-- **ETags are single-page only.** A stored ETag is replayed only when the prior
-  snapshot fit in one page; a 304 on page 1 cannot prove later pages unchanged.
-  The ETag is cleared before a snapshot is applied, so a crash mid-apply cannot
-  replay a 304 for the old list.
+- **Full passes replay every list page by URL and ETag.** `issue_cursors.page_etags`
+  stores the absolute page URL from the `Link` chain and that page's ETag. All
+  stored URLs are replayed with their own `If-None-Match`; only an all-304 replay
+  is `not_modified`. Any 200, a malformed/cross-origin URL, or a missing/empty
+  map rebuilds the snapshot from page 1. An empty map never yields
+  `not_modified`, so a cleared cache cannot make a stream vacuous.
+- **Comment pages have their own inventory and stored payload.** A comment edit
+  does not reliably move a list ETag or `updated_at`, so each item's comment-page
+  URLs are replayed separately (`issue_comment_etags`). An all-304 replay rebuilds
+  the plan from the stored raw comment array, which keeps reconciliation
+  byte-identical. Any 200, an issue count mismatch, or a new trailing page (when
+  the last stored page is full) refetches all comment pages. Rows are written only
+  after a complete comment snapshot; zero-comment PRs keep an empty row so the
+  sweep can catch their first comment.
+- **Comment revalidation runs in every mode.** `comment_revalidate_interval_seconds`
+  (default 21600, minimum 900) bounds comment-edit staleness. The sweep replays
+  stored comment pages, fetches only changed items kind-aware (`/pulls/{n}` for
+  PRs, `/issues/{n}` for issues), applies with `deletions_allowed = false`, and
+  never plans `issue_removed`, changes `item_count`, or advances full-pass state.
+  A 404/410 prunes that item's row and logs `gone` without failing the stream.
+- **Conditional state is invalidated safely.** `page_etags` is cleared before a
+  snapshot is applied and on a failed/truncated pass. `limit` is part of
+  `stream_fingerprint`, so changing it invalidates list ETags, comment rows, and
+  the single-page fast path. The sweep clock lives on
+  `issue_cursors.last_comment_sweep_at`; unchanged rows are not rewritten, so a
+  derived clock would freeze.
 - **Multi-page GitHub snapshots prove stability before deleting.** Pages are
   offset-based, so a second full pass must return the same ordered issue
   identities. Only then are `issue_removed` tombstones allowed; otherwise the
@@ -377,6 +400,7 @@ The crate now builds the `engram-ingest` binary. It reads the deployment
 hindsight_url = "http://localhost:8888"          # HINDSIGHT_URL wins
 pg_dsn = "postgresql://hindsight@localhost/hindsight"  # COCOINDEX_PG_URL wins
 scan_interval_seconds = 300                      # 1..=86400
+comment_revalidate_interval_seconds = 21600      # >=900; GitHub comment sweep
 concurrency = 1                                  # worker slots per bank, 1..=8
 allow_empty_root = false                         # true opts into deleting on an empty root
 
@@ -629,7 +653,14 @@ path is reused unchanged.
 - Failures are isolated per stream: a provider error is logged, its cursor is
   marked `error` with `last_polled_at`, and the remaining streams continue.
   A rate-limited stream retries on a later scan and never plans deletes from a
-  failed poll.
+  failed poll; its page-ETag inventory is cleared.
+- Every GitHub stream checks `comment_sweep_due` after a successful pass. A full
+  applied pass resets `last_comment_sweep_at`; an otherwise-idle 304 pass still
+  runs the sweep when the interval has elapsed. The per-pass log line reports
+  `mode`, pages requested/304, comments requested/304, and items changed; the
+  sweep logs checked/rebuilt/gone/pruned counts. The metrics endpoint includes
+  `engram_ingest_issue_requests_total`, `engram_ingest_issue_pages_total`, and
+  `engram_ingest_issue_comments_total` with provider/stream/outcome labels.
 - A cold ledger fetches a full snapshot per stream. This is the intended
   backfill but can exhaust the provider quota; stagger projects or use a token
   with a larger quota, and treat `rate limited` cursors as soak progress, not

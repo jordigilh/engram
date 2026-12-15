@@ -165,11 +165,15 @@ Sink: Hindsight retain API.
 
 Native owner (issue #273): `engram-ingest run` polls every configured
 `issue_sources` entry (GitHub issues/PRs, Jira, discussions, boards) on the
-startup and periodic scan. It reuses `issue_cursors` for ETags, fingerprints,
-and status, isolates a provider failure to that stream, and reads
-`GITHUB_TOKEN`/`GH_TOKEN`/`JIRA_API_TOKEN` from the environment. A cold ledger
-fetches a full snapshot per stream; a rate-limited stream records the error and
-retries on a later pass without planning deletes.
+startup and periodic scan. It reuses `issue_cursors` for fingerprints, status,
+per-page list ETags, and the comment-sweep clock, isolates a provider failure to
+that stream, and reads `GITHUB_TOKEN`/`GH_TOKEN`/`JIRA_API_TOKEN` from the
+environment. A cold ledger fetches a full snapshot per stream; later full passes
+replay each stored list page URL with its own ETag. GitHub comment pages have a
+separate inventory and stored payload, revalidated on
+`comment_revalidate_interval_seconds` in every mode (issue #323). A rate-limited
+stream records the error, clears its conditional page cache, and retries on a
+later pass without planning deletes.
 
 ### Transcripts
 

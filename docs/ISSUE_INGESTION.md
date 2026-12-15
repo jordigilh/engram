@@ -12,8 +12,21 @@ Supported providers:
 - **GitHub Projects / boards** (`github_projects`).
 
 The default scan interval is 300 seconds. A cold ledger fetches a full snapshot
-per stream; later polls reuse cursors and ETags. A provider failure or rate
+per stream; later full passes replay every stored list page URL with its own
+`If-None-Match` and report `not_modified` only when all of them return 304. An
+empty or malformed page-ETag inventory always fetches unconditionally, so a
+cleared cache cannot suppress a required refetch. A provider failure or rate
 limit is isolated to its stream and retried on a later pass.
+
+GitHub comments have a separate per-page ETag inventory because a comment edit
+does not reliably move a list ETag or `updated_at`. `comment_revalidate_interval_seconds`
+(default 21600, minimum 900) bounds comment staleness: stored comment pages are
+replayed, a full trailing page is probed with `page=last+1`, and only changed
+items are refetched kind-aware (`/pulls/{n}` for PRs, `/issues/{n}` for issues).
+The sweep applies additively with `deletions_allowed = false`; a 404/410 prunes
+that item's comment row and logs `gone` without failing the stream or planning
+document deletes. It runs in both full and delta modes, and a completed full
+pass resets `issue_cursors.last_comment_sweep_at`.
 
 ## Configure the streams
 

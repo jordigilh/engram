@@ -2231,13 +2231,13 @@ fn canonical_page_link(
                 && pairs.keys().all(|key| {
                     matches!(
                         key.as_str(),
-                        "state" | "sort" | "direction" | "per_page" | "page"
+                        "state" | "sort" | "direction" | "per_page" | "page" | "after" | "before"
                     )
                 })
         }
         PageLink::Comments => pairs
             .keys()
-            .all(|key| matches!(key.as_str(), "per_page" | "page")),
+            .all(|key| matches!(key.as_str(), "per_page" | "page" | "after" | "before")),
         PageLink::DeltaList => {
             pairs.get("state").map(String::as_str) == Some("all")
                 && pairs.get("sort").map(String::as_str) == Some("updated")
@@ -2245,7 +2245,14 @@ fn canonical_page_link(
                 && pairs.keys().all(|key| {
                     matches!(
                         key.as_str(),
-                        "state" | "sort" | "direction" | "per_page" | "page" | "since"
+                        "state"
+                            | "sort"
+                            | "direction"
+                            | "per_page"
+                            | "page"
+                            | "since"
+                            | "after"
+                            | "before"
                     )
                 })
         }
@@ -2291,7 +2298,7 @@ fn github_list_page_url(
         && pairs.keys().all(|key| {
             matches!(
                 key.as_str(),
-                "state" | "sort" | "direction" | "per_page" | "page"
+                "state" | "sort" | "direction" | "per_page" | "page" | "after" | "before"
             )
         })
         && valid_page_query(&pairs, per_page)
@@ -2310,7 +2317,7 @@ fn comment_page_url(url: &str, api_base: &str, repo: &str, number: u64) -> bool 
         && url.fragment().is_none()
         && pairs
             .keys()
-            .all(|key| matches!(key.as_str(), "per_page" | "page"))
+            .all(|key| matches!(key.as_str(), "per_page" | "page" | "after" | "before"))
         && valid_page_query(&pairs, GITHUB_PAGE_SIZE)
 }
 
@@ -5673,6 +5680,35 @@ mod tests {
         .unwrap();
         assert!(matches!(outcome, IssuePollOutcome::NotModified(_)));
         assert_eq!(replay.requests().len(), 2);
+    }
+
+    #[test]
+    fn cursor_pagination_links_are_followed() {
+        let next = "https://api.github.com/repos/org/repo/issues?state=all&per_page=100&sort=created&direction=desc&after=Y3Vyc29yOnYyOpLPAAAB&page=2";
+        let transport = ScriptedTransport::new(vec![
+            with_next(
+                response(200, json!([github_item(1, "2026-01-02T00:00:00Z")])),
+                next,
+            ),
+            response(200, json!([github_item(2, "2026-01-03T00:00:00Z")])),
+            with_next(
+                response(200, json!([github_item(1, "2026-01-02T00:00:00Z")])),
+                next,
+            ),
+            response(200, json!([github_item(2, "2026-01-03T00:00:00Z")])),
+        ]);
+        let IssuePollOutcome::Snapshot(snapshot) = poll_github(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            None,
+        )
+        .unwrap() else {
+            panic!("expected a snapshot");
+        };
+        assert_eq!(snapshot.page_count, 2);
+        assert_eq!(snapshot.item_count, 2);
     }
 
     #[test]

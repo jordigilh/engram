@@ -49,7 +49,8 @@ pub use boards::{
 pub use chunking::{split_fixed_window, split_markdown_sections};
 pub use config::{
     DocsSource, DocumentFormat, IssueCredentials, RuntimeConfig, DEFAULT_AUDIT_RETENTION_DAYS,
-    DEFAULT_SCAN_INTERVAL_SECS,
+    DEFAULT_COMMENT_REVALIDATE_INTERVAL_SECS, DEFAULT_SCAN_INTERVAL_SECS,
+    MIN_COMMENT_REVALIDATE_INTERVAL_SECS,
 };
 pub use discussions::{discussion_header, plan_discussion, Discussion, DiscussionComment};
 pub use document::{
@@ -64,12 +65,13 @@ pub use hashing::{sha256_hex, ContentHash, HashError};
 pub use http::{HttpResponse, HttpTransport, ReqwestTransport};
 pub use ids::{chunk_document_id, document_base_id, pathlib_suffix, stable_section_key};
 pub use issue_poll::{
-    apply_snapshot, ingest_issue_stream, ingest_issue_stream_with_cancel, poll_board,
-    poll_board_with_cancel, poll_discussions, poll_discussions_with_cancel, poll_github,
-    poll_github_with_cancel, poll_issue_stream, poll_issue_stream_with_cancel, poll_jira,
-    poll_jira_with_cancel, stream_fingerprint, validate_bank_streams, IssueIngestError,
-    IssueIngestOutcome, IssuePollOutcome, IssueProvider, IssueSnapshot, IssueStream, PollError,
-    DEFAULT_GITHUB_API,
+    apply_snapshot, comment_sweep_due, ingest_issue_stream, ingest_issue_stream_with_cancel,
+    poll_board, poll_board_with_cancel, poll_discussions, poll_discussions_with_cancel,
+    poll_github, poll_github_with_cancel, poll_github_with_comments, poll_issue_stream,
+    poll_issue_stream_with_cancel, poll_jira, poll_jira_with_cancel, revalidate_issue_comments,
+    stream_fingerprint, validate_bank_streams, CommentSweepStats, IssueIngestError,
+    IssueIngestOutcome, IssuePollOutcome, IssuePollStats, IssueProvider, IssueSnapshot,
+    IssueStream, PollError, DEFAULT_GITHUB_API,
 };
 pub use issues::{
     adf_to_text, issue_document_id, normalize_github_login, plan_github_issue, plan_jira_issue,
@@ -100,15 +102,16 @@ pub use sink::{
 };
 pub use store::{
     apply_reconciliation, claim_job, complete_job, connect, count_drain_jobs,
-    count_stranded_expired_leases, delete_transcript_watermark, delete_transcript_windows,
-    fail_job, heartbeat_job, lease_is_active, load_issue_cursor, load_manifest,
-    load_source_revision, load_transcript_watermark, load_transcript_watermark_paths,
-    load_transcript_window_owners, mark_transcript_invalidation_done, migrate, prune_ingest_events,
-    prune_ingest_events_bounded, record_ingest_event, recover_expired_leases,
-    recover_expired_leases_for_banks, recover_expired_leases_in_bank,
-    recover_expired_leases_outside_banks, redrive_dead_transcript_jobs,
-    refresh_transcript_watermark, save_issue_cursor, upsert_issue_source, upsert_source,
-    ApplySummary, ClaimedJob, DrainCounts, FailDisposition, IssueCursor, PendingInvalidation,
+    count_stranded_expired_leases, delete_issue_comment_rows, delete_transcript_watermark,
+    delete_transcript_windows, fail_job, heartbeat_job, lease_is_active, load_issue_comment_rows,
+    load_issue_cursor, load_manifest, load_source_revision, load_transcript_watermark,
+    load_transcript_watermark_paths, load_transcript_window_owners,
+    mark_transcript_invalidation_done, migrate, prune_ingest_events, prune_ingest_events_bounded,
+    record_ingest_event, recover_expired_leases, recover_expired_leases_for_banks,
+    recover_expired_leases_in_bank, recover_expired_leases_outside_banks,
+    redrive_dead_transcript_jobs, refresh_transcript_watermark, save_issue_comment_rows,
+    save_issue_cursor, sync_issue_comment_rows, upsert_issue_source, upsert_source, ApplySummary,
+    ClaimedJob, DrainCounts, FailDisposition, IssueCommentRow, IssueCursor, PendingInvalidation,
     RecoveryReport, StoreError, TranscriptWatermark, TranscriptWatermarkUpdate,
     AUDIT_PRUNE_BATCH_SIZE, AUDIT_PRUNE_RUNTIME_MAX_BATCHES, RECOVERY_BATCH,
 };

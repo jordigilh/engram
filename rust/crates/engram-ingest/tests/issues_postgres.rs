@@ -5,9 +5,11 @@ use std::sync::Mutex;
 
 use chrono::Utc;
 use engram_ingest::{
-    apply_snapshot, connect, ingest_issue_stream, load_source_revision, migrate, save_issue_cursor,
+    apply_snapshot, connect, ingest_issue_stream, load_issue_comment_rows, load_issue_cursor,
+    load_source_revision, migrate, revalidate_issue_comments, save_issue_cursor,
     stream_fingerprint, upsert_source, GitHubKind, HttpResponse, HttpTransport, IssueCursor,
     IssueIngestError, IssueIngestOutcome, IssueSnapshot, IssueStream, PollError, StoreError,
+    DEFAULT_GITHUB_API,
 };
 use postgres::Client;
 use serde_json::{json, Value};
@@ -148,6 +150,10 @@ fn github_comments_url(number: u64) -> String {
     format!("https://api.github.com/repos/org/repo/issues/{number}/comments?per_page=100")
 }
 
+fn github_item_url(number: u64) -> String {
+    format!("https://api.github.com/repos/org/repo/issues/{number}")
+}
+
 fn github_item(number: u64, state: &str, labels: &[&str], comments: u64) -> Value {
     json!({
         "number": number,
@@ -233,7 +239,10 @@ fn github_snapshot_replay_edit_delete_and_etag() {
         Utc::now(),
     )
     .expect("first ingest");
-    let IssueIngestOutcome::Applied { summary, cursor } = first else {
+    let IssueIngestOutcome::Applied {
+        summary, cursor, ..
+    } = first
+    else {
         panic!("expected an applied snapshot");
     };
     assert!(summary.jobs_created >= 3);
@@ -268,7 +277,7 @@ fn github_snapshot_replay_edit_delete_and_etag() {
         Utc::now(),
     )
     .expect("replay");
-    let IssueIngestOutcome::NotModified(cursor) = replay else {
+    let IssueIngestOutcome::NotModified { cursor, .. } = replay else {
         panic!("expected not modified");
     };
     assert_eq!(cursor.status, "not_modified");
@@ -626,7 +635,10 @@ fn pr_stream_uses_pulls_and_deletes_on_removal() {
         Utc::now(),
     )
     .expect("pr ingest");
-    let IssueIngestOutcome::Applied { summary, cursor } = outcome else {
+    let IssueIngestOutcome::Applied {
+        summary, cursor, ..
+    } = outcome
+    else {
         panic!("expected applied");
     };
     assert!(summary.jobs_created >= 2);
@@ -777,6 +789,7 @@ fn an_older_snapshot_cannot_delete_a_newer_issue() {
         etag: None,
         last_updated: None,
         deletions_allowed: true,
+        ..IssueSnapshot::default()
     };
     let error = apply_snapshot(&mut client, source_id, &empty, base_revision, Utc::now())
         .expect_err("old snapshot must be rejected");
@@ -790,4 +803,551 @@ fn an_older_snapshot_cannot_delete_a_newer_issue() {
         .expect("newer issue")
         .get(0);
     assert_eq!(state, "active");
+}
+
+#[test]
+fn idle_pass_records_not_modified_and_applies_nothing() {
+    let Some(url) = test_url() else {
+        return;
+    };
+    let mut client = connect(&url).expect("connect");
+    let database: String = client
+        .query_one("SELECT current_database()", &[])
+        .expect("database name")
+        .get(0);
+    assert_eq!(database, "engram_ingest_test");
+    client
+        .execute("SELECT pg_advisory_lock($1)", &[&918_273_i64])
+        .expect("harness lock");
+    migrate(&mut client).expect("migrate");
+    truncate(&mut client);
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    let routes = Routes::default()
+        .get(
+            &github_list_url(),
+            response_with_headers(
+                200,
+                json!([github_item(1, "open", &[], 1)]),
+                &[("etag", "\"list-v1\"")],
+            ),
+        )
+        .get(
+            &github_comments_url(1),
+            response_with_headers(
+                200,
+                json!([{
+                    "id": 9,
+                    "body": "A long enough human comment.",
+                    "author_association": "MEMBER",
+                    "user": {"login": "alice"}
+                }]),
+                &[("etag", "\"comments-v1\"")],
+            ),
+        );
+    let IssueIngestOutcome::Applied { .. } = ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("seed") else {
+        panic!("expected applied seed");
+    };
+    let before = job_rows(&mut client).len();
+    let rows_before = load_issue_comment_rows(&mut client, source_id).expect("rows");
+
+    let routes = routes.etag_304("\"list-v1\"");
+    let outcome = ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("idle pass");
+    let IssueIngestOutcome::NotModified { cursor, .. } = outcome else {
+        panic!("expected not modified");
+    };
+    assert_eq!(cursor.status, "not_modified");
+    assert_eq!(job_rows(&mut client).len(), before);
+    assert_eq!(
+        load_issue_comment_rows(&mut client, source_id).expect("rows"),
+        rows_before
+    );
+    let status: String = client
+        .query_one(
+            "SELECT status FROM engram_ingest.issue_cursors WHERE source_id = $1",
+            &[&source_id],
+        )
+        .expect("cursor")
+        .get(0);
+    assert_eq!(status, "not_modified");
+}
+
+#[test]
+fn comment_304_replay_keeps_the_last_plan_fingerprint() {
+    let Some(url) = test_url() else {
+        return;
+    };
+    let mut client = connect(&url).expect("connect");
+    let database: String = client
+        .query_one("SELECT current_database()", &[])
+        .expect("database name")
+        .get(0);
+    assert_eq!(database, "engram_ingest_test");
+    client
+        .execute("SELECT pg_advisory_lock($1)", &[&918_273_i64])
+        .expect("harness lock");
+    migrate(&mut client).expect("migrate");
+    truncate(&mut client);
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    let routes = Routes::default()
+        .get(
+            &github_list_url(),
+            response(200, json!([github_item(1, "open", &[], 1)])),
+        )
+        .get(
+            &github_comments_url(1),
+            response_with_headers(
+                200,
+                json!([{
+                    "id": 9,
+                    "body": "A long enough human comment.",
+                    "author_association": "MEMBER",
+                    "user": {"login": "alice"}
+                }]),
+                &[("etag", "\"comments-v1\"")],
+            ),
+        );
+    ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("seed");
+    let jobs = job_rows(&mut client).len();
+    let fingerprint: Option<Vec<u8>> = client
+        .query_one(
+            "SELECT last_plan_fingerprint FROM engram_ingest.sources WHERE id = $1",
+            &[&source_id],
+        )
+        .expect("fingerprint")
+        .get(0);
+
+    // The list page is a 200 (no list ETag was stored), but the comment page
+    // replays the stored payload with a 304.
+    let routes = Routes::default()
+        .get(
+            &github_list_url(),
+            response(200, json!([github_item(1, "open", &[], 1)])),
+        )
+        .etag_304("\"comments-v1\"");
+    ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("comment replay");
+    assert_eq!(job_rows(&mut client).len(), jobs);
+    let after: Option<Vec<u8>> = client
+        .query_one(
+            "SELECT last_plan_fingerprint FROM engram_ingest.sources WHERE id = $1",
+            &[&source_id],
+        )
+        .expect("fingerprint")
+        .get(0);
+    assert_eq!(after, fingerprint);
+}
+
+#[test]
+fn sweep_prunes_a_gone_row_without_planning_deletes() {
+    let Some(url) = test_url() else {
+        return;
+    };
+    let mut client = connect(&url).expect("connect");
+    let database: String = client
+        .query_one("SELECT current_database()", &[])
+        .expect("database name")
+        .get(0);
+    assert_eq!(database, "engram_ingest_test");
+    client
+        .execute("SELECT pg_advisory_lock($1)", &[&918_273_i64])
+        .expect("harness lock");
+    migrate(&mut client).expect("migrate");
+    truncate(&mut client);
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    let routes = Routes::default()
+        .get(
+            &github_list_url(),
+            response(200, json!([github_item(1, "open", &[], 1)])),
+        )
+        .get(
+            &github_comments_url(1),
+            response_with_headers(
+                200,
+                json!([{
+                    "id": 9,
+                    "body": "A long enough human comment.",
+                    "author_association": "MEMBER",
+                    "user": {"login": "alice"}
+                }]),
+                &[("etag", "\"comments-v1\"")],
+            ),
+        );
+    ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("seed");
+    let jobs = job_rows(&mut client).len();
+    let gone = Routes::default().get(
+        &github_comments_url(1),
+        response(404, json!({"message": "gone"})),
+    );
+    let stats = revalidate_issue_comments(
+        &mut client,
+        source_id,
+        &stream,
+        &gone,
+        "token",
+        DEFAULT_GITHUB_API,
+        Utc::now(),
+        &|| false,
+    )
+    .expect("gone item must not fail the sweep");
+    assert_eq!(stats.items_gone, 1);
+    assert_eq!(
+        load_issue_comment_rows(&mut client, source_id)
+            .expect("rows")
+            .len(),
+        0
+    );
+    assert_eq!(job_rows(&mut client).len(), jobs);
+    let tombstones: i64 = client
+        .query_one("SELECT count(*) FROM engram_ingest.tombstones", &[])
+        .expect("tombstones")
+        .get(0);
+    assert_eq!(tombstones, 0);
+}
+
+#[test]
+fn sweep_rebuilds_one_item_additively() {
+    let Some(url) = test_url() else {
+        return;
+    };
+    let mut client = connect(&url).expect("connect");
+    let database: String = client
+        .query_one("SELECT current_database()", &[])
+        .expect("database name")
+        .get(0);
+    assert_eq!(database, "engram_ingest_test");
+    client
+        .execute("SELECT pg_advisory_lock($1)", &[&918_273_i64])
+        .expect("harness lock");
+    migrate(&mut client).expect("migrate");
+    truncate(&mut client);
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    let routes = Routes::default()
+        .get(
+            &github_list_url(),
+            response(200, json!([github_item(1, "open", &[], 1)])),
+        )
+        .get(
+            &github_comments_url(1),
+            response_with_headers(
+                200,
+                json!([{
+                    "id": 9,
+                    "body": "A long enough human comment.",
+                    "author_association": "MEMBER",
+                    "user": {"login": "alice"}
+                }]),
+                &[("etag", "\"comments-v1\"")],
+            ),
+        );
+    ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("seed");
+    let jobs = job_rows(&mut client).len();
+    let cursor_before = load_issue_cursor(&mut client, source_id)
+        .expect("cursor")
+        .expect("seeded cursor");
+
+    let edited = json!([{
+        "id": 9,
+        "body": "An edited comment body that is long enough.",
+        "author_association": "MEMBER",
+        "user": {"login": "alice"}
+    }]);
+    let routes = Routes::default()
+        .get(&github_comments_url(1), response(200, edited))
+        .get(
+            &github_item_url(1),
+            response(200, github_item(1, "open", &[], 1)),
+        );
+    let stats = revalidate_issue_comments(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        DEFAULT_GITHUB_API,
+        Utc::now(),
+        &|| false,
+    )
+    .expect("sweep rebuild");
+    assert_eq!(stats.items_rebuilt, 1);
+    assert!(job_rows(&mut client).len() > jobs);
+    let cursor_after = load_issue_cursor(&mut client, source_id)
+        .expect("cursor")
+        .expect("cursor after sweep");
+    assert_eq!(cursor_after.item_count, cursor_before.item_count);
+    assert_eq!(cursor_after.page_count, cursor_before.page_count);
+    let tombstones: i64 = client
+        .query_one("SELECT count(*) FROM engram_ingest.tombstones", &[])
+        .expect("tombstones")
+        .get(0);
+    assert_eq!(tombstones, 0);
+    let rows = load_issue_comment_rows(&mut client, source_id).expect("rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].payload[0]["body"],
+        json!("An edited comment body that is long enough.")
+    );
+}
+
+#[test]
+fn migration_v10_is_rerunnable_against_populated_rows() {
+    let Some(url) = test_url() else {
+        return;
+    };
+    let mut client = connect(&url).expect("connect");
+    let database: String = client
+        .query_one("SELECT current_database()", &[])
+        .expect("database name")
+        .get(0);
+    assert_eq!(database, "engram_ingest_test");
+    client
+        .execute("SELECT pg_advisory_lock($1)", &[&918_273_i64])
+        .expect("harness lock");
+    migrate(&mut client).expect("migrate");
+    truncate(&mut client);
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    save_issue_cursor(
+        &mut client,
+        source_id,
+        &IssueCursor {
+            fingerprint: Some(stream_fingerprint(&stream)),
+            page_etags: BTreeMap::from([(github_list_url(), "\"list-v1\"".to_string())]),
+            status: "ok".to_string(),
+            ..IssueCursor::default()
+        },
+        Utc::now(),
+    )
+    .expect("cursor");
+    client
+        .execute(
+            "INSERT INTO engram_ingest.issue_comment_etags
+                 (source_id, item_key, fingerprint, page_etags, payload, comment_count)
+             VALUES ($1, 'issue:1', $2, '{}'::jsonb, '[]'::jsonb, 0)",
+            &[&source_id, &stream_fingerprint(&stream)],
+        )
+        .expect("comment row");
+    client
+        .execute(
+            "DELETE FROM engram_ingest.schema_migrations WHERE version >= 10",
+            &[],
+        )
+        .expect("drop migration marker");
+    migrate(&mut client).expect("reapply v10");
+    let cursor = load_issue_cursor(&mut client, source_id)
+        .expect("cursor")
+        .expect("cursor survived");
+    assert_eq!(
+        cursor
+            .page_etags
+            .get(&github_list_url())
+            .map(String::as_str),
+        Some("\"list-v1\"")
+    );
+    assert_eq!(
+        load_issue_comment_rows(&mut client, source_id)
+            .expect("rows")
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn comment_rows_are_pruned_after_a_complete_snapshot() {
+    let Some(url) = test_url() else {
+        return;
+    };
+    let mut client = connect(&url).expect("connect");
+    let database: String = client
+        .query_one("SELECT current_database()", &[])
+        .expect("database name")
+        .get(0);
+    assert_eq!(database, "engram_ingest_test");
+    client
+        .execute("SELECT pg_advisory_lock($1)", &[&918_273_i64])
+        .expect("harness lock");
+    migrate(&mut client).expect("migrate");
+    truncate(&mut client);
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    let comment = json!([{
+        "id": 9,
+        "body": "A long enough human comment.",
+        "author_association": "MEMBER",
+        "user": {"login": "alice"}
+    }]);
+    let routes = Routes::default()
+        .get(
+            &github_list_url(),
+            response(
+                200,
+                json!([
+                    github_item(1, "open", &[], 1),
+                    github_item(2, "open", &[], 1)
+                ]),
+            ),
+        )
+        .get(&github_comments_url(1), response(200, comment.clone()))
+        .get(&github_comments_url(2), response(200, comment));
+    ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("seed both rows");
+    assert_eq!(
+        load_issue_comment_rows(&mut client, source_id)
+            .expect("rows")
+            .len(),
+        2
+    );
+
+    let routes = Routes::default()
+        .get(
+            &github_list_url(),
+            response(200, json!([github_item(1, "open", &[], 1)])),
+        )
+        .get(
+            &github_comments_url(1),
+            response(
+                200,
+                json!([{
+                    "id": 9,
+                    "body": "A long enough human comment.",
+                    "author_association": "MEMBER",
+                    "user": {"login": "alice"}
+                }]),
+            ),
+        );
+    ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("complete snapshot");
+    let rows = load_issue_comment_rows(&mut client, source_id).expect("rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].item_key, "issue:1");
+}
+
+#[test]
+fn comment_rows_cascade_when_a_source_is_deleted() {
+    let Some(url) = test_url() else {
+        return;
+    };
+    let mut client = connect(&url).expect("connect");
+    let database: String = client
+        .query_one("SELECT current_database()", &[])
+        .expect("database name")
+        .get(0);
+    assert_eq!(database, "engram_ingest_test");
+    client
+        .execute("SELECT pg_advisory_lock($1)", &[&918_273_i64])
+        .expect("harness lock");
+    migrate(&mut client).expect("migrate");
+    truncate(&mut client);
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    let routes = Routes::default()
+        .get(
+            &github_list_url(),
+            response(200, json!([github_item(1, "open", &[], 1)])),
+        )
+        .get(
+            &github_comments_url(1),
+            response(
+                200,
+                json!([{
+                    "id": 9,
+                    "body": "A long enough human comment.",
+                    "author_association": "MEMBER",
+                    "user": {"login": "alice"}
+                }]),
+            ),
+        );
+    ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("seed");
+    assert_eq!(
+        load_issue_comment_rows(&mut client, source_id)
+            .expect("rows")
+            .len(),
+        1
+    );
+    client
+        .execute(
+            "DELETE FROM engram_ingest.sources WHERE id = $1",
+            &[&source_id],
+        )
+        .expect("delete source");
+    let count: i64 = client
+        .query_one(
+            "SELECT count(*) FROM engram_ingest.issue_comment_etags WHERE source_id = $1",
+            &[&source_id],
+        )
+        .expect("count")
+        .get(0);
+    assert_eq!(count, 0);
 }

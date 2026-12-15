@@ -262,7 +262,10 @@ fn board_snapshot_paginates_and_rejects_missing_projects() {
         Utc::now(),
     )
     .expect("ingest board");
-    let IssueIngestOutcome::Applied { summary, cursor } = outcome else {
+    let IssueIngestOutcome::Applied {
+        summary, cursor, ..
+    } = outcome
+    else {
         panic!("expected applied");
     };
     assert_eq!(summary.jobs_created, 1);

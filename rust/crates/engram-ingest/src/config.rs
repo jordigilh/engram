@@ -33,6 +33,8 @@ pub const DEFAULT_CONFIG_PATH: &str = "~/.engram/projects.toml";
 pub const DEFAULT_SCAN_INTERVAL_SECS: u64 = 300;
 pub const MIN_SCAN_INTERVAL_SECS: u64 = 1;
 pub const MAX_SCAN_INTERVAL_SECS: u64 = 86_400;
+pub const DEFAULT_COMMENT_REVALIDATE_INTERVAL_SECS: u64 = 21_600;
+pub const MIN_COMMENT_REVALIDATE_INTERVAL_SECS: u64 = 900;
 pub const DEFAULT_CONCURRENCY: usize = 1;
 pub const MAX_CONCURRENCY: usize = 8;
 /// Default retention for append-only ingest audit events (issue #263 / C5).
@@ -149,6 +151,9 @@ pub struct RuntimeConfig {
     pub hindsight_url: String,
     pub database_url: String,
     pub scan_interval: Duration,
+    /// Bounded comment staleness for GitHub issue/PR streams. The sweep runs in
+    /// every poll mode because comment edits do not move a list ETag.
+    pub comment_revalidate_interval: Duration,
     pub concurrency: usize,
     pub allow_empty_root: bool,
     /// Days to retain `engram_ingest.ingest_events` rows (NIST AU-11).
@@ -412,6 +417,16 @@ impl RuntimeConfig {
                  {MAX_SCAN_INTERVAL_SECS}"
             )));
         }
+        let comment_revalidate_secs = document
+            .defaults
+            .comment_revalidate_interval_seconds
+            .unwrap_or(DEFAULT_COMMENT_REVALIDATE_INTERVAL_SECS);
+        if comment_revalidate_secs < MIN_COMMENT_REVALIDATE_INTERVAL_SECS {
+            return Err(ConfigError::Invalid(format!(
+                "comment_revalidate_interval_seconds must be at least \
+                 {MIN_COMMENT_REVALIDATE_INTERVAL_SECS}"
+            )));
+        }
         let concurrency = document.defaults.concurrency.unwrap_or(DEFAULT_CONCURRENCY);
         if concurrency == 0 || concurrency > MAX_CONCURRENCY {
             return Err(ConfigError::Invalid(format!(
@@ -428,6 +443,7 @@ impl RuntimeConfig {
             database_url: env_database
                 .unwrap_or_else(|| database_url.unwrap_or_else(|| DEFAULT_PG_DSN.into())),
             scan_interval: Duration::from_secs(scan_interval_secs),
+            comment_revalidate_interval: Duration::from_secs(comment_revalidate_secs),
             concurrency,
             allow_empty_root: document.defaults.allow_empty_root.unwrap_or(false),
             audit_retention_days: DEFAULT_AUDIT_RETENTION_DAYS,
@@ -1571,6 +1587,7 @@ struct DefaultsTable {
     hindsight_url: Option<String>,
     pg_dsn: Option<String>,
     scan_interval_seconds: Option<u64>,
+    comment_revalidate_interval_seconds: Option<u64>,
     concurrency: Option<usize>,
     allow_empty_root: Option<bool>,
     git_sync: Option<bool>,
@@ -2753,6 +2770,29 @@ docs_include = ["**/*.md"]
         assert!(config.clone().with_concurrency(0).is_err());
         assert!(config.clone().with_audit_retention_days(0).is_err());
         assert!(config.with_audit_retention_days(u32::MAX).is_err());
+    }
+
+    #[test]
+    fn comment_revalidate_interval_defaults_and_enforces_the_floor() {
+        let (_dir, path) = write_config(valid_config());
+        let config = load(&path, &["example"], &HashMap::new()).expect("default");
+        assert_eq!(
+            config.comment_revalidate_interval,
+            Duration::from_secs(DEFAULT_COMMENT_REVALIDATE_INTERVAL_SECS)
+        );
+
+        let body = format!(
+            "{}\n",
+            valid_config().replace(
+                "scan_interval_seconds = 60",
+                "scan_interval_seconds = 60\ncomment_revalidate_interval_seconds = 899"
+            )
+        );
+        let (_dir, path) = write_config(&body);
+        let error = load(&path, &["example"], &HashMap::new()).expect_err("too short");
+        assert!(error
+            .to_string()
+            .contains("comment_revalidate_interval_seconds"));
     }
 
     #[test]

@@ -17,13 +17,14 @@ use crate::config::{ConfigError, DocsSource, RuntimeConfig};
 use crate::git_sync::{GitSync, GitSyncHandle, GitSyncOutcome};
 use crate::http::{HttpTransport, ReqwestTransport};
 use crate::issue_poll::{
-    ingest_issue_stream_with_cancel, IssueIngestError, IssueIngestOutcome, PollError,
+    comment_sweep_due, ingest_issue_stream_with_cancel, revalidate_issue_comments,
+    IssueIngestError, IssueIngestOutcome, IssuePollStats, PollError,
 };
 use crate::reconcile::{reconcile, Reconciliation};
 use crate::scan::{scan_source_with_shutdown, ScanError};
 use crate::sink::{HindsightSink, SinkError};
 use crate::store::{
-    apply_reconciliation, connect, count_drain_jobs, load_manifest, migrate,
+    apply_reconciliation, connect, count_drain_jobs, load_issue_cursor, load_manifest, migrate,
     prune_ingest_events_bounded, record_ingest_event, upsert_issue_source, upsert_source,
     ApplySummary, DrainCounts, RecoveryReport, StoreError, AUDIT_PRUNE_RUNTIME_MAX_BATCHES,
 };
@@ -411,6 +412,8 @@ impl Runtime {
                 failures.push(reason);
                 continue;
             };
+            let cancel = || shutdown.is_some_and(Shutdown::is_cancelled);
+            let mut ingest_succeeded = false;
             match ingest_issue_stream_with_cancel(
                 client,
                 source_id,
@@ -418,32 +421,40 @@ impl Runtime {
                 self.issue_transport.as_ref(),
                 token,
                 Utc::now(),
-                &|| shutdown.is_some_and(Shutdown::is_cancelled),
+                &cancel,
             ) {
-                Ok(IssueIngestOutcome::Applied { summary, cursor }) => {
+                Ok(IssueIngestOutcome::Applied {
+                    summary,
+                    cursor,
+                    stats,
+                }) => {
                     self.issue_retry_after
                         .lock()
                         .expect("issue retry deadlines")
                         .remove(&source_id);
                     eprintln!(
                         "engram-ingest: {label}: {} item(s), {} page(s), {} job(s) created, \
-                     {} retained chunk(s), {} deleted",
+                     {} retained chunk(s), {} deleted; {}",
                         cursor.item_count,
                         cursor.page_count,
                         summary.jobs_created,
                         summary.retained_chunks,
-                        summary.deleted_chunks
+                        summary.deleted_chunks,
+                        issue_stats_suffix(&stats)
                     );
+                    ingest_succeeded = true;
                 }
-                Ok(IssueIngestOutcome::NotModified(cursor)) => {
+                Ok(IssueIngestOutcome::NotModified { cursor, stats }) => {
                     self.issue_retry_after
                         .lock()
                         .expect("issue retry deadlines")
                         .remove(&source_id);
                     eprintln!(
-                        "engram-ingest: {label}: not modified ({} item(s))",
-                        cursor.item_count
+                        "engram-ingest: {label}: not modified ({} item(s)); {}",
+                        cursor.item_count,
+                        issue_stats_suffix(&stats)
                     );
+                    ingest_succeeded = true;
                 }
                 Err(IssueIngestError::Cancelled) => {
                     eprintln!("engram-ingest: {label}: poll cancelled by shutdown");
@@ -462,6 +473,47 @@ impl Runtime {
                     let reason = format!("{label}: {error}");
                     eprintln!("engram-ingest: issue stream failed: {reason}");
                     failures.push(reason);
+                }
+            }
+            if ingest_succeeded && stream.provider == crate::issue_poll::IssueProvider::GitHub {
+                let now = Utc::now();
+                let cursor = load_issue_cursor(client, source_id).unwrap_or(None);
+                if comment_sweep_due(
+                    cursor.as_ref(),
+                    self.config.comment_revalidate_interval,
+                    now,
+                ) {
+                    match revalidate_issue_comments(
+                        client,
+                        source_id,
+                        stream,
+                        self.issue_transport.as_ref(),
+                        token,
+                        crate::issue_poll::DEFAULT_GITHUB_API,
+                        now,
+                        &cancel,
+                    ) {
+                        Ok(sweep) => eprintln!(
+                            "engram-ingest: {label}: comment sweep checked={} rebuilt={} \
+                             gone={} pruned={}; {}",
+                            sweep.items_checked,
+                            sweep.items_rebuilt,
+                            sweep.items_gone,
+                            sweep.rows_pruned,
+                            issue_stats_suffix(&sweep.requests)
+                        ),
+                        Err(IssueIngestError::Cancelled) => {
+                            eprintln!(
+                                "engram-ingest: {label}: comment sweep cancelled by shutdown"
+                            );
+                            break;
+                        }
+                        Err(error) => {
+                            let reason = format!("{label}: comment sweep failed: {error}");
+                            eprintln!("engram-ingest: {reason}");
+                            failures.push(reason);
+                        }
+                    }
                 }
             }
         }
@@ -901,7 +953,8 @@ impl RuntimeHandle {
         let worker = self.worker.prometheus();
         let audit = self.runtime.audit_metrics();
         let git_sync = self.runtime.git_sync.metrics();
-        format!("{worker}{audit}{git_sync}")
+        let issues = crate::issue_poll::issue_prometheus_metrics();
+        format!("{worker}{audit}{git_sync}{issues}")
     }
 
     pub fn audit_metrics(&self) -> String {
@@ -1046,6 +1099,19 @@ fn log_outcomes(outcomes: &[SourceOutcome]) {
     }
 }
 
+fn issue_stats_suffix(stats: &IssuePollStats) -> String {
+    format!(
+        "mode={} pages_requested={} pages_304={} comments_requested={} comments_304={} \
+         items_changed={}",
+        stats.mode,
+        stats.pages_requested,
+        stats.pages_not_modified,
+        stats.comments_requested,
+        stats.comments_not_modified,
+        stats.items_changed
+    )
+}
+
 fn log_git_outcomes(outcomes: &[GitSyncOutcome]) {
     for outcome in outcomes {
         eprintln!("{}", outcome.log_json());
@@ -1064,6 +1130,7 @@ mod tests {
                 hindsight_url: "http://localhost:8888".to_string(),
                 database_url: "postgresql://localhost/hindsight".to_string(),
                 scan_interval: Duration::from_secs(1),
+                comment_revalidate_interval: Duration::from_secs(21_600),
                 concurrency: 1,
                 allow_empty_root: false,
                 audit_retention_days: days,
@@ -1091,6 +1158,7 @@ mod tests {
             hindsight_url: "http://localhost:8888".to_string(),
             database_url: "postgresql://localhost/hindsight".to_string(),
             scan_interval: Duration::from_secs(1),
+            comment_revalidate_interval: Duration::from_secs(21_600),
             concurrency: 1,
             allow_empty_root: false,
             audit_retention_days: 90,

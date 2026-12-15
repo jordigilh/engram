@@ -1,15 +1,15 @@
 //! Postgres + HTTP fixture harness for native issue ingestion (issue #243).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use chrono::Utc;
 use engram_ingest::{
     apply_snapshot, connect, ingest_issue_stream, load_issue_comment_rows, load_issue_cursor,
     load_source_revision, migrate, revalidate_issue_comments, save_issue_cursor,
-    stream_fingerprint, upsert_source, GitHubKind, HttpResponse, HttpTransport, IssueCursor,
-    IssueIngestError, IssueIngestOutcome, IssueSnapshot, IssueStream, PollError, StoreError,
-    DEFAULT_GITHUB_API,
+    stream_fingerprint, sync_issue_comment_rows, upsert_source, GitHubKind, HttpResponse,
+    HttpTransport, IssueCursor, IssueIngestError, IssueIngestOutcome, IssueSnapshot, IssueStream,
+    PollError, StoreError, DEFAULT_GITHUB_API,
 };
 use postgres::Client;
 use serde_json::{json, Value};
@@ -1071,6 +1071,64 @@ fn comment_304_replay_keeps_the_last_plan_fingerprint() {
 }
 
 #[test]
+fn unchanged_items_report_zero_items_changed() {
+    let Some(url) = test_url() else {
+        return;
+    };
+    let mut client = connect(&url).expect("connect");
+    let database: String = client
+        .query_one("SELECT current_database()", &[])
+        .expect("database name")
+        .get(0);
+    assert_eq!(database, "engram_ingest_test");
+    client
+        .execute("SELECT pg_advisory_lock($1)", &[&918_273_i64])
+        .expect("harness lock");
+    migrate(&mut client).expect("migrate");
+    truncate(&mut client);
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    let routes = Routes::default().get(
+        &github_list_url(),
+        response_with_headers(
+            200,
+            json!([github_item(1, "open", &[], 0)]),
+            &[("etag", "\"v1\"")],
+        ),
+    );
+    ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("seed");
+    let routes = Routes::default().get(
+        &github_list_url(),
+        response_with_headers(
+            200,
+            json!([github_item(1, "open", &[], 0)]),
+            &[("etag", "\"v2\"")],
+        ),
+    );
+    let outcome = ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("unchanged pass");
+    let IssueIngestOutcome::Applied { stats, .. } = outcome else {
+        panic!("expected applied pass");
+    };
+    assert_eq!(stats.items_changed, 0);
+}
+
+#[test]
 fn sweep_prunes_a_gone_row_without_planning_deletes() {
     let Some(url) = test_url() else {
         return;
@@ -1091,7 +1149,11 @@ fn sweep_prunes_a_gone_row_without_planning_deletes() {
     let routes = Routes::default()
         .get(
             &github_list_url(),
-            response(200, json!([github_item(1, "open", &[], 1)])),
+            response_with_headers(
+                200,
+                json!([github_item(1, "open", &[], 1)]),
+                &[("etag", "\"list-v1\"")],
+            ),
         )
         .get(
             &github_comments_url(1),
@@ -1116,10 +1178,23 @@ fn sweep_prunes_a_gone_row_without_planning_deletes() {
     )
     .expect("seed");
     let jobs = job_rows(&mut client).len();
-    let gone = Routes::default().get(
-        &github_comments_url(1),
-        response(404, json!({"message": "gone"})),
-    );
+    let gone = Routes::default()
+        .get(
+            &github_comments_url(1),
+            response(
+                200,
+                json!([{
+                    "id": 9,
+                    "body": "A changed comment body that is long enough.",
+                    "author_association": "MEMBER",
+                    "user": {"login": "alice"}
+                }]),
+            ),
+        )
+        .get(
+            &github_item_url(1),
+            response(404, json!({"message": "gone"})),
+        );
     let stats = revalidate_issue_comments(
         &mut client,
         source_id,
@@ -1139,6 +1214,14 @@ fn sweep_prunes_a_gone_row_without_planning_deletes() {
         0
     );
     assert_eq!(job_rows(&mut client).len(), jobs);
+    assert!(
+        load_issue_cursor(&mut client, source_id)
+            .expect("cursor")
+            .expect("row")
+            .page_etags
+            .is_empty(),
+        "a gone sweep must force the next full list rebuild"
+    );
     let tombstones: i64 = client
         .query_one("SELECT count(*) FROM engram_ingest.tombstones", &[])
         .expect("tombstones")
@@ -1443,6 +1526,77 @@ fn comment_rows_are_pruned_after_a_complete_snapshot() {
     let rows = load_issue_comment_rows(&mut client, source_id).expect("rows");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].item_key, "issue:1");
+}
+
+#[test]
+fn comment_rows_survive_an_incomplete_snapshot() {
+    let Some(url) = test_url() else {
+        return;
+    };
+    let mut client = connect(&url).expect("connect");
+    let database: String = client
+        .query_one("SELECT current_database()", &[])
+        .expect("database name")
+        .get(0);
+    assert_eq!(database, "engram_ingest_test");
+    client
+        .execute("SELECT pg_advisory_lock($1)", &[&918_273_i64])
+        .expect("harness lock");
+    migrate(&mut client).expect("migrate");
+    truncate(&mut client);
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    let comment = json!([{
+        "id": 9,
+        "body": "A long enough human comment.",
+        "author_association": "MEMBER",
+        "user": {"login": "alice"}
+    }]);
+    let routes = Routes::default()
+        .get(
+            &github_list_url(),
+            response(
+                200,
+                json!([
+                    github_item(1, "open", &[], 1),
+                    github_item(2, "open", &[], 1)
+                ]),
+            ),
+        )
+        .get(&github_comments_url(1), response(200, comment.clone()))
+        .get(&github_comments_url(2), response(200, comment));
+    ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("seed both rows");
+    assert_eq!(
+        load_issue_comment_rows(&mut client, source_id)
+            .expect("rows")
+            .len(),
+        2
+    );
+
+    sync_issue_comment_rows(
+        &mut client,
+        source_id,
+        &[],
+        &BTreeSet::new(),
+        false,
+        Utc::now(),
+    )
+    .expect("incomplete snapshot");
+    assert_eq!(
+        load_issue_comment_rows(&mut client, source_id)
+            .expect("rows")
+            .len(),
+        2,
+        "an unstable snapshot must not prune comment rows"
+    );
 }
 
 #[test]

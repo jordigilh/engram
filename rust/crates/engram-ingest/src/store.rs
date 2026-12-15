@@ -1640,7 +1640,10 @@ pub fn load_issue_cursor(
             page_count: row.get(5),
             last_error: row.get(6),
             status: row.get(7),
-            page_etags: json_string_map(row.get::<_, Value>(8), "issue_cursors.page_etags")?,
+            // A malformed cache is a cache miss, never a stream failure: the
+            // next unconditional poll replaces it. Only the map is discarded.
+            page_etags: json_string_map(row.get::<_, Value>(8), "issue_cursors.page_etags")
+                .unwrap_or_default(),
             last_comment_sweep_at: row.get(9),
         })
     })
@@ -1684,6 +1687,48 @@ pub fn save_issue_cursor(
             &cursor.last_comment_sweep_at,
             &now,
         ],
+    )?;
+    Ok(())
+}
+
+/// Invalidate only the list-page cache. The sweep calls this before deleting a
+/// gone comment row so a crash cannot leave a cached all-304 list with no row to
+/// revalidate.
+pub fn clear_issue_page_etags(
+    client: &mut Client,
+    source_id: i64,
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    client.execute(
+        "UPDATE engram_ingest.issue_cursors
+            SET page_etags = '{}'::jsonb, updated_at = $2
+          WHERE source_id = $1",
+        &[&source_id, &now],
+    )?;
+    Ok(())
+}
+
+/// Advance only the comment-sweep clock, optionally invalidating the list-page
+/// cache. This targeted update must not write back the rest of a cursor read
+/// before the sweep's provider requests: a full poll may commit in that window.
+pub fn save_comment_sweep_state(
+    client: &mut Client,
+    source_id: i64,
+    now: DateTime<Utc>,
+    clear_page_etags: bool,
+) -> Result<(), StoreError> {
+    client.execute(
+        "INSERT INTO engram_ingest.issue_cursors AS c
+             (source_id, status, last_comment_sweep_at, updated_at)
+         VALUES ($1, 'idle', $2, $2)
+         ON CONFLICT (source_id) DO UPDATE SET
+             last_comment_sweep_at = EXCLUDED.last_comment_sweep_at,
+             page_etags = CASE
+                 WHEN $3 THEN '{}'::jsonb
+                 ELSE c.page_etags
+             END,
+             updated_at = EXCLUDED.updated_at",
+        &[&source_id, &now, &clear_page_etags],
     )?;
     Ok(())
 }

@@ -80,8 +80,7 @@ if [ "${ENGRAM_CODEX_ALLOW_UNREACHABLE:-0}" != "1" ] && command -v curl >/dev/nu
   case "$status" in
     000*|"")
       printf '%s\n' "engram-codex: no Engram gateway answered at $gateway/mcp/$route" >&2
-      printf '%s\n' "engram-codex: the client-facing gateway is 127.0.0.1:8898 (native engram-mcp);" >&2
-      printf '%s\n' "engram-codex: 127.0.0.1:8896 only exists while the legacy runtime container runs." >&2
+      printf '%s\n' "engram-codex: the client-facing gateway is 127.0.0.1:8898 (native engram-mcp)." >&2
       printf '%s\n' "engram-codex: set ENGRAM_GATEWAY_URL, or ENGRAM_CODEX_ALLOW_UNREACHABLE=1 to launch anyway." >&2
       exit 75
       ;;

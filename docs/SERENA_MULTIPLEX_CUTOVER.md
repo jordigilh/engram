@@ -100,8 +100,8 @@ sed "s#__HOME__#$HOME#g" launchd/io.vectorize.engram-mcp.plist \
 plutil -lint "$HOME/Library/LaunchAgents/io.vectorize.engram-mcp.plist"
 ```
 
-Linux equivalent: `scripts/run-engram-runtime.sh` or the deployment's
-systemd unit for `engram-mcp`; do not create a multiplex unit.
+Linux equivalent: the deployment's systemd unit for `engram-mcp`
+(`systemd/engram-mcp.service`); do not create a multiplex unit.
 
 ## 4. Create the rollback artifact (before removing anything)
 

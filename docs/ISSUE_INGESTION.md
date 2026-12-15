@@ -12,11 +12,26 @@ Supported providers:
 - **GitHub Projects / boards** (`github_projects`).
 
 The default scan interval is 300 seconds. A cold ledger fetches a full snapshot
-per stream; later full passes replay every stored list page URL with its own
-`If-None-Match` and report `not_modified` only when all of them return 304. An
-empty or malformed page-ETag inventory always fetches unconditionally, so a
-cleared cache cannot suppress a required refetch. A provider failure or rate
-limit is isolated to its stream and retried on a later pass.
+per stream. Later **GitHub issue/PR** polls fetch a delta bounded by the stored
+`updated_at` watermark; Jira, discussions and boards remain full snapshots.
+GitHub issues use the provider's `since` filter; GitHub PRs stop client-side
+because `/pulls` has no `since`. A delta applies changed items additively and
+never deletes absent ones. A delta does not use the page-ETag inventory; a full
+pass does, replaying every stored list page URL with its own `If-None-Match` and
+reporting `not_modified` only when all return 304. An empty or malformed
+inventory always fetches unconditionally, so a cleared cache cannot suppress a
+required refetch.
+
+A stream runs a full snapshot when it has no cursor, no watermark,
+`last_full_scan_at IS NULL` (including every row after the upgrade), the stream
+fingerprint or configured `limit` changed, a malformed watermark or one more
+than 60 seconds in the future was stored, or
+`full_reconcile_interval_seconds` elapsed. The interval is a reconciliation
+eligibility interval, not a hard deletion bound: scan scheduling, execution time
+and failed passes add delay. Delta requests overlap the watermark by 60 seconds
+so a boundary item or provider indexing lag is never skipped; re-application is
+idempotent. A provider failure or rate limit is isolated to its stream and
+retried in the same mode on a later pass.
 
 GitHub comments have a separate per-page ETag inventory because a comment edit
 does not reliably move a list ETag or `updated_at`. `comment_revalidate_interval_seconds`
@@ -38,6 +53,8 @@ in `-issues`.
 ```toml
 [projects.<project>]
 issues_bank = "<project>-issues"
+# Optional; default 86400, min 900, max 604800.
+full_reconcile_interval_seconds = 86400
 
 [[projects.<project>.issue_sources]]
 provider = "github"

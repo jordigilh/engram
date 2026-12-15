@@ -165,15 +165,20 @@ Sink: Hindsight retain API.
 
 Native owner (issue #273): `engram-ingest run` polls every configured
 `issue_sources` entry (GitHub issues/PRs, Jira, discussions, boards) on the
-startup and periodic scan. It reuses `issue_cursors` for fingerprints, status,
-per-page list ETags, and the comment-sweep clock, isolates a provider failure to
-that stream, and reads `GITHUB_TOKEN`/`GH_TOKEN`/`JIRA_API_TOKEN` from the
-environment. A cold ledger fetches a full snapshot per stream; later full passes
-replay each stored list page URL with its own ETag. GitHub comment pages have a
-separate inventory and stored payload, revalidated on
+startup and periodic scan. It reuses `issue_cursors` for fingerprints,
+watermarks, status, per-page list ETags, and the comment-sweep clock, isolates a
+provider failure to that stream, and reads
+`GITHUB_TOKEN`/`GH_TOKEN`/`JIRA_API_TOKEN` from the environment. A cold ledger
+fetches a full snapshot per stream. GitHub issue/PR streams then poll an
+`updated_at` watermark delta with a 60-second overlap; a delta applies changed
+items but never tombstones absent ones. A changed fingerprint/limit, an
+unreadable watermark, or `full_reconcile_interval_seconds` forces a full pass,
+which is the only path that removes out-of-scope items. Full passes replay each
+stored list page URL with its own ETag. GitHub comment pages have a separate
+inventory and stored payload, revalidated on
 `comment_revalidate_interval_seconds` in every mode (issue #323). A rate-limited
-stream records the error, clears its conditional page cache, and retries on a
-later pass without planning deletes.
+stream records the error, clears its conditional page cache, and retries in the
+same mode on a later pass without planning deletes.
 
 ### Transcripts
 

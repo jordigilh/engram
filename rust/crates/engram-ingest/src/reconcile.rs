@@ -132,6 +132,20 @@ pub fn reconcile_with_removed_reason(
     layout_version: i32,
     removed_reason: DeleteReason,
 ) -> Reconciliation {
+    reconcile_with_removed_policy(manifest, scan, layout_version, removed_reason, true)
+}
+
+/// Like [`reconcile_with_removed_reason`], but `allow_removed = false` skips
+/// the absent-document loop entirely. Delta issue snapshots never plan absence
+/// deletes, so this avoids an O(documents × chunks) scan on every delta while
+/// still reconciling chunks inside changed items.
+pub fn reconcile_with_removed_policy(
+    manifest: &Manifest,
+    scan: &[ScannedFile],
+    layout_version: i32,
+    removed_reason: DeleteReason,
+    allow_removed: bool,
+) -> Reconciliation {
     let scanned: BTreeMap<&str, &ScannedFile> = scan
         .iter()
         .map(|file| (file.relative_path.as_str(), file))
@@ -181,18 +195,20 @@ pub fn reconcile_with_removed_reason(
         });
     }
 
-    for (path, document) in &manifest.documents {
-        if scanned.contains_key(path.as_str()) || document.state != RecordState::Active {
-            continue;
+    if allow_removed {
+        for (path, document) in &manifest.documents {
+            if scanned.contains_key(path.as_str()) || document.state != RecordState::Active {
+                continue;
+            }
+            for chunk in manifest
+                .chunks_for(path)
+                .filter(|chunk| chunk.state == RecordState::Active)
+            {
+                push_delete(&mut result, chunk, removed_reason);
+            }
+            result.removed_files.push(path.clone());
+            result.stats.tombstoned_files += 1;
         }
-        for chunk in manifest
-            .chunks_for(path)
-            .filter(|chunk| chunk.state == RecordState::Active)
-        {
-            push_delete(&mut result, chunk, removed_reason);
-        }
-        result.removed_files.push(path.clone());
-        result.stats.tombstoned_files += 1;
     }
 
     // A rename can keep the same base id (e.g. `a/b.md` -> `a--b.md`). The

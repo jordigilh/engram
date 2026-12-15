@@ -1860,6 +1860,10 @@ impl IssueRoutes {
         self.requests.lock().unwrap().len()
     }
 
+    fn request_urls(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+
     fn comment_request_count(&self) -> usize {
         self.requests
             .lock()
@@ -2058,6 +2062,12 @@ fn runtime_polls_issue_streams_with_dedup_and_replay() {
     assert_eq!(cursor.get::<_, i32>(1), 1);
 
     // A matching ETag is a 304: no new jobs and the source is not re-applied.
+    client
+        .execute(
+            "UPDATE engram_ingest.issue_cursors SET last_full_scan_at = NULL",
+            &[],
+        )
+        .expect("force full");
     let report = Runtime::new(config)
         .expect("runtime")
         .with_issue_transport(routes.clone())
@@ -2301,6 +2311,12 @@ fn cancelled_poll_does_not_apply_or_advance_the_cursor() {
         Utc::now(),
     )
     .expect("seed ingest");
+    client
+        .execute(
+            "UPDATE engram_ingest.issue_cursors SET last_full_scan_at = NULL",
+            &[],
+        )
+        .expect("force full");
     let cursor_before: String = client
         .query_one(
             "SELECT row_to_json(c)::text FROM engram_ingest.issue_cursors c WHERE source_id = $1",
@@ -2462,6 +2478,12 @@ fn two_consecutive_passes_leave_documents_unchanged_under_all_304() {
         .get(0);
     assert!(jobs > 0);
 
+    client
+        .execute(
+            "UPDATE engram_ingest.issue_cursors SET last_full_scan_at = NULL",
+            &[],
+        )
+        .expect("force full");
     let report = Runtime::new(config)
         .expect("runtime")
         .with_issue_transport(routes.clone())
@@ -2527,6 +2549,12 @@ fn revalidation_sweep_runs_during_full_passes() {
         vec![github_issue_with_comments(1)],
         Vec::new(),
     ));
+    client
+        .execute(
+            "UPDATE engram_ingest.issue_cursors SET last_full_scan_at = NULL",
+            &[],
+        )
+        .expect("force full");
     let report = Runtime::new(config)
         .expect("runtime")
         .with_issue_transport(routes.clone())
@@ -2556,4 +2584,166 @@ fn revalidation_sweep_runs_during_full_passes() {
         .expect("cursor")
         .get(0);
     assert_eq!(status, "not_modified");
+}
+
+#[test]
+fn idle_delta_pass_applies_nothing_and_preserves_item_count() {
+    let Some((url, mut client)) = setup() else {
+        eprintln!("ENGRAM_INGEST_TEST_DATABASE_URL is not set; skipping Postgres harness");
+        return;
+    };
+    let disorder = temp_dir("issues-idle-delta");
+    let (sink_url, _sink_log) = support::one_shot(200, "{}");
+    let path = write_issue_config(disorder.path(), &url, &sink_url);
+    let mut config = load_config(&path);
+    config.issue_credentials.github_token = Some("token".to_string());
+    let seeded = Arc::new(IssueRoutes::with_items(vec![github_issue(1)], Vec::new()));
+    Runtime::new(config.clone())
+        .expect("runtime")
+        .with_issue_transport(seeded)
+        .prepare()
+        .expect("seed prepare");
+    let jobs = count_jobs(&mut client, "pending");
+
+    let idle = Arc::new(IssueRoutes::with_items(Vec::new(), Vec::new()));
+    let report = Runtime::new(config)
+        .expect("runtime")
+        .with_issue_transport(idle.clone())
+        .prepare()
+        .expect("idle prepare");
+    assert!(
+        report.issue_failures.is_empty(),
+        "{:?}",
+        report.issue_failures
+    );
+    assert_eq!(count_jobs(&mut client, "pending"), jobs);
+    let cursor = client
+        .query_one(
+            "SELECT poll_mode, item_count, last_delta_item_count
+               FROM engram_ingest.issue_cursors",
+            &[],
+        )
+        .expect("cursor");
+    assert_eq!(cursor.get::<_, String>(0), "delta");
+    assert_eq!(cursor.get::<_, i32>(1), 1);
+    assert_eq!(cursor.get::<_, i32>(2), 0);
+    assert!(idle
+        .request_urls()
+        .iter()
+        .any(|url| url.contains("sort=updated") && url.contains("since=")));
+}
+
+#[test]
+fn periodic_full_pass_tombstones_a_removed_issue() {
+    let Some((url, mut client)) = setup() else {
+        eprintln!("ENGRAM_INGEST_TEST_DATABASE_URL is not set; skipping Postgres harness");
+        return;
+    };
+    let disorder = temp_dir("issues-periodic-full");
+    let (sink_url, _sink_log) = support::one_shot(200, "{}");
+    let path = write_issue_config(disorder.path(), &url, &sink_url);
+    let mut config = load_config(&path);
+    config.issue_credentials.github_token = Some("token".to_string());
+    let seeded = Arc::new(IssueRoutes::with_items(vec![github_issue(1)], Vec::new()));
+    Runtime::new(config.clone())
+        .expect("runtime")
+        .with_issue_transport(seeded)
+        .prepare()
+        .expect("seed prepare");
+    client
+        .execute(
+            "UPDATE engram_ingest.issue_cursors SET last_full_scan_at = NULL",
+            &[],
+        )
+        .expect("force full");
+    let empty = Arc::new(IssueRoutes::with_items(Vec::new(), Vec::new()).with_etag("\"issue-v2\""));
+    let report = Runtime::new(config)
+        .expect("runtime")
+        .with_issue_transport(empty)
+        .prepare()
+        .expect("full prepare");
+    assert!(
+        report.issue_failures.is_empty(),
+        "{:?}",
+        report.issue_failures
+    );
+    let deletes: i64 = client
+        .query_one(
+            "SELECT count(*) FROM engram_ingest.jobs
+              WHERE kind = 'delete' AND hindsight_document_id = 'repo-issue-1'",
+            &[],
+        )
+        .expect("delete job")
+        .get(0);
+    assert_eq!(deletes, 1);
+    let reason: String = client
+        .query_one(
+            "SELECT reason FROM engram_ingest.tombstones
+              WHERE hindsight_document_id = 'repo-issue-1'",
+            &[],
+        )
+        .expect("tombstone")
+        .get(0);
+    assert_eq!(reason, "issue_removed");
+}
+
+#[test]
+fn revalidation_sweep_runs_in_delta_mode() {
+    let Some((url, mut client)) = setup() else {
+        eprintln!("ENGRAM_INGEST_TEST_DATABASE_URL is not set; skipping Postgres harness");
+        return;
+    };
+    let disorder = temp_dir("issues-delta-sweep");
+    let (sink_url, _sink_log) = support::one_shot(200, "{}");
+    let path = write_issue_config(disorder.path(), &url, &sink_url);
+    let mut config = load_config(&path);
+    config.issue_credentials.github_token = Some("token".to_string());
+    config.comment_revalidate_interval = Duration::from_secs(900);
+    let seeded = Arc::new(IssueRoutes::with_items(
+        vec![github_issue_with_comments(1)],
+        Vec::new(),
+    ));
+    Runtime::new(config.clone())
+        .expect("runtime")
+        .with_issue_transport(seeded)
+        .prepare()
+        .expect("seed prepare");
+    client
+        .execute(
+            "UPDATE engram_ingest.issue_cursors
+                SET last_comment_sweep_at = now() - interval '1 hour'",
+            &[],
+        )
+        .expect("age sweep clock");
+
+    // No forced full: the next pass is a delta. The sweep must still run.
+    let delta = Arc::new(IssueRoutes::with_items(Vec::new(), Vec::new()));
+    let report = Runtime::new(config)
+        .expect("runtime")
+        .with_issue_transport(delta.clone())
+        .prepare()
+        .expect("delta prepare");
+    assert!(
+        report.issue_failures.is_empty(),
+        "{:?}",
+        report.issue_failures
+    );
+    let mode: String = client
+        .query_one("SELECT poll_mode FROM engram_ingest.issue_cursors", &[])
+        .expect("cursor")
+        .get(0);
+    assert_eq!(mode, "delta");
+    assert!(
+        delta.comment_request_count() >= 1,
+        "the sweep must replay stored comment pages in delta mode"
+    );
+    let swept: bool = client
+        .query_one(
+            "SELECT last_comment_sweep_at > now() - interval '5 minutes'
+               FROM engram_ingest.issue_cursors",
+            &[],
+        )
+        .expect("sweep clock")
+        .get(0);
+    assert!(swept);
 }

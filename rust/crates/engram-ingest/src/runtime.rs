@@ -434,12 +434,14 @@ impl Runtime {
                         .remove(&source_id);
                     eprintln!(
                         "engram-ingest: {label}: {} item(s), {} page(s), {} job(s) created, \
-                     {} retained chunk(s), {} deleted; {}",
+                     {} retained chunk(s), {} deleted; watermark={} delta_items={}; {}",
                         cursor.item_count,
                         cursor.page_count,
                         summary.jobs_created,
                         summary.retained_chunks,
                         summary.deleted_chunks,
+                        cursor.last_updated.as_deref().unwrap_or("-"),
+                        cursor.last_delta_item_count,
                         issue_stats_suffix(&stats)
                     );
                     ingest_succeeded = true;
@@ -450,8 +452,9 @@ impl Runtime {
                         .expect("issue retry deadlines")
                         .remove(&source_id);
                     eprintln!(
-                        "engram-ingest: {label}: not modified ({} item(s)); {}",
+                        "engram-ingest: {label}: not modified ({} item(s), watermark={}); {}",
                         cursor.item_count,
+                        cursor.last_updated.as_deref().unwrap_or("-"),
                         issue_stats_suffix(&stats)
                     );
                     ingest_succeeded = true;
@@ -1209,6 +1212,9 @@ mod tests {
                 deleted_chunks: 1,
                 tombstoned_files: 1,
                 jobs_created: 7,
+                created_files: 1,
+                updated_files: 1,
+                unchanged_files: 0,
             },
         };
         assert!(applied.label().contains("example/repo"));

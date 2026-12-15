@@ -23,7 +23,10 @@ use serde::Deserialize;
 use chrono::Utc;
 
 use crate::git_sync::{GitSyncGroup, DEFAULT_GIT_SYNC_SECONDS};
-use crate::issue_poll::{validate_bank_streams, IssueProvider, IssueStream};
+use crate::issue_poll::{
+    validate_bank_streams, IssueProvider, IssueStream, DEFAULT_FULL_RECONCILE_INTERVAL_SECS,
+    MAX_FULL_RECONCILE_INTERVAL_SECS, MIN_FULL_RECONCILE_INTERVAL_SECS,
+};
 use crate::issues::GitHubKind;
 use crate::transcript_ingest::TranscriptSource;
 
@@ -827,6 +830,28 @@ fn issue_streams_for(
     config_dir: &Path,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Vec<IssueStream>, ConfigError> {
+    // CM-6: one validated interval per project, applied to every stream so the
+    // legacy, issue_sources, discussions, board and Jira forms behave alike.
+    let interval = full_reconcile_interval(
+        project,
+        table
+            .full_reconcile_interval_seconds
+            .or(defaults.full_reconcile_interval_seconds),
+    )?;
+    let mut streams = issue_streams_for_impl(project, table, defaults, config_dir, env)?;
+    for stream in &mut streams {
+        stream.full_reconcile_interval_seconds = interval;
+    }
+    Ok(streams)
+}
+
+fn issue_streams_for_impl(
+    project: &str,
+    table: &ProjectTable,
+    defaults: &DefaultsTable,
+    config_dir: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Vec<IssueStream>, ConfigError> {
     if let Some(provider) = table
         .issue_provider
         .as_deref()
@@ -1099,6 +1124,17 @@ fn positive_limit(
             "project {project:?} issue source {field} must be positive, got {value}"
         ))),
     }
+}
+
+fn full_reconcile_interval(project: &str, raw: Option<i64>) -> Result<i64, ConfigError> {
+    let value = raw.unwrap_or(DEFAULT_FULL_RECONCILE_INTERVAL_SECS);
+    if !(MIN_FULL_RECONCILE_INTERVAL_SECS..=MAX_FULL_RECONCILE_INTERVAL_SECS).contains(&value) {
+        return Err(ConfigError::Invalid(format!(
+            "project {project:?} full_reconcile_interval_seconds must be between \
+             {MIN_FULL_RECONCILE_INTERVAL_SECS} and {MAX_FULL_RECONCILE_INTERVAL_SECS}, got {value}"
+        )));
+    }
+    Ok(value)
 }
 
 fn apply_chunking(
@@ -1588,6 +1624,8 @@ struct DefaultsTable {
     pg_dsn: Option<String>,
     scan_interval_seconds: Option<u64>,
     comment_revalidate_interval_seconds: Option<u64>,
+    /// Periodic full reconcile for GitHub issue/PR streams (issue #324).
+    full_reconcile_interval_seconds: Option<i64>,
     concurrency: Option<usize>,
     allow_empty_root: Option<bool>,
     git_sync: Option<bool>,
@@ -1657,6 +1695,7 @@ struct ProjectTable {
     jira_project: Option<String>,
     jira_limit: Option<i64>,
     pr_limit: Option<i64>,
+    full_reconcile_interval_seconds: Option<i64>,
     #[serde(default)]
     transcripts: Option<bool>,
     #[serde(default)]
@@ -3495,6 +3534,84 @@ project_numbers = [0]
         ));
         let error = load(&path, &["example"], &HashMap::new()).expect_err("invalid number");
         assert!(error.to_string().contains("project_numbers"));
+    }
+
+    #[test]
+    fn full_reconcile_interval_defaults_and_project_override_apply_to_every_stream() {
+        let (_dir, path) = write_config(
+            r#"
+[defaults]
+hindsight_url = "http://sink:8888"
+pg_dsn = "postgresql://db/engram"
+full_reconcile_interval_seconds = 1200
+
+[projects.example]
+issues_bank = "example-issues"
+
+[[projects.example.issue_sources]]
+provider = "github"
+repos = ["org/repo"]
+item_kinds = ["issue", "pr"]
+"#,
+        );
+        let config = load(&path, &["example"], &HashMap::new()).expect("load");
+        assert_eq!(config.issue_streams.len(), 2);
+        assert!(config
+            .issue_streams
+            .iter()
+            .all(|stream| stream.full_reconcile_interval_seconds == 1200));
+
+        let (_dir, path) = write_config(
+            r#"
+[defaults]
+hindsight_url = "http://sink:8888"
+pg_dsn = "postgresql://db/engram"
+full_reconcile_interval_seconds = 1200
+
+[projects.example]
+issues_bank = "example-issues"
+full_reconcile_interval_seconds = 900
+
+[[projects.example.issue_sources]]
+provider = "github"
+repos = ["org/repo"]
+item_kinds = ["issue", "pr"]
+"#,
+        );
+        let config = load(&path, &["example"], &HashMap::new()).expect("load");
+        assert!(config
+            .issue_streams
+            .iter()
+            .all(|stream| stream.full_reconcile_interval_seconds == 900));
+    }
+
+    #[test]
+    fn full_reconcile_interval_rejects_values_outside_the_supported_range() {
+        for value in ["899", "604801"] {
+            let (_dir, path) = write_config(&format!(
+                r#"
+[defaults]
+hindsight_url = "http://sink:8888"
+pg_dsn = "postgresql://db/engram"
+full_reconcile_interval_seconds = {value}
+
+[projects.example]
+issues_bank = "example-issues"
+
+[[projects.example.issue_sources]]
+provider = "github"
+repos = ["org/repo"]
+item_kinds = ["issue"]
+"#
+            ));
+            let error = load(&path, &["example"], &HashMap::new()).expect_err("range");
+            assert!(
+                error
+                    .to_string()
+                    .contains("full_reconcile_interval_seconds"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

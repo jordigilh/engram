@@ -36,17 +36,46 @@ use crate::issues::{
     JiraIssue, ISSUE_CHUNK_OVERLAP, ISSUE_CHUNK_SIZE,
 };
 use crate::ledger::{RecordState, SourceRecord, ISSUE_LAYOUT_VERSION};
-use crate::reconcile::{reconcile_with_removed_reason, DeleteReason, Reconciliation, ScannedFile};
+use crate::reconcile::{reconcile_with_removed_policy, DeleteReason, Reconciliation, ScannedFile};
 use crate::store::{
     apply_comment_sweep_state, apply_reconciliation, load_issue_comment_rows, load_issue_cursor,
-    load_issue_state_revision, load_manifest, load_source_revision, save_issue_cursor,
-    sync_issue_comment_rows, ApplySummary, IssueCommentRow, IssueCursor, StoreError,
+    load_issue_state_revision, load_manifest, load_source_revision, record_issue_cursor_error,
+    save_issue_cursor, sync_issue_comment_rows, ApplySummary, IssueCommentRow, IssueCursor,
+    StoreError,
 };
 
 pub const DEFAULT_GITHUB_API: &str = "https://api.github.com";
 pub const GITHUB_PAGE_SIZE: usize = 100;
 pub const JIRA_PAGE_SIZE: usize = 100;
 const MAX_PAGES: usize = 1_000;
+
+/// GitHub deltas overlap the stored watermark by this much so an item whose
+/// `updated_at` lands on the boundary, or whose provider indexing lags, is
+/// never skipped. Re-applying the overlap is idempotent because content
+/// hashing drives the ledger (SI-10).
+pub const WATERMARK_SKEW_SECS: i64 = 60;
+pub const DEFAULT_FULL_RECONCILE_INTERVAL_SECS: i64 = 86_400;
+pub const MIN_FULL_RECONCILE_INTERVAL_SECS: i64 = 900;
+pub const MAX_FULL_RECONCILE_INTERVAL_SECS: i64 = 604_800;
+
+/// How a stream was polled. `Full` fetches the complete snapshot and may plan
+/// `IssueRemoved` deletes; `Delta` only fetches items newer than the stored
+/// watermark and never plans absence deletes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PollMode {
+    Delta,
+    #[default]
+    Full,
+}
+
+impl PollMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Delta => "delta",
+            Self::Full => "full",
+        }
+    }
+}
 
 type IssueMetricKey = (String, String, String, String);
 static ISSUE_METRICS: OnceLock<Mutex<BTreeMap<IssueMetricKey, u64>>> = OnceLock::new();
@@ -79,6 +108,52 @@ fn prometheus_label(value: &str) -> String {
         .replace('\n', "\\n")
 }
 
+type IssuePassKey = (String, String, String, String);
+static ISSUE_PASS_METRICS: OnceLock<Mutex<BTreeMap<IssuePassKey, u64>>> = OnceLock::new();
+
+fn issue_pass_metrics() -> &'static Mutex<BTreeMap<IssuePassKey, u64>> {
+    ISSUE_PASS_METRICS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// AU-12 evidence: record the selected mode and the item change classes for a
+/// completed pass. `stream` is the stable stream identity.
+pub fn record_issue_pass(
+    stream: &IssueStream,
+    mode: &str,
+    created: u64,
+    updated: u64,
+    unchanged: u64,
+) {
+    let identity = stream.identity();
+    {
+        let mut metrics = issue_pass_metrics().lock().expect("issue pass metrics");
+        *metrics
+            .entry((
+                "engram_ingest_issue_poll_mode_total".to_string(),
+                identity.clone(),
+                mode.to_string(),
+                String::new(),
+            ))
+            .or_default() += 1;
+        for (change, count) in [
+            ("created", created),
+            ("updated", updated),
+            ("unchanged", unchanged),
+        ] {
+            if count > 0 {
+                *metrics
+                    .entry((
+                        "engram_ingest_issue_items_total".to_string(),
+                        identity.clone(),
+                        mode.to_string(),
+                        change.to_string(),
+                    ))
+                    .or_default() += count;
+            }
+        }
+    }
+}
+
 /// Render the issue provider counters required by the AU-12 audit evidence.
 pub fn issue_prometheus_metrics() -> String {
     let counters = issue_metrics().lock().expect("issue metrics").clone();
@@ -98,12 +173,42 @@ pub fn issue_prometheus_metrics() -> String {
             prometheus_label(&outcome)
         ));
     }
+    let pass_counters = issue_pass_metrics()
+        .lock()
+        .expect("issue pass metrics")
+        .clone();
+    output.push_str(
+        "# HELP engram_ingest_issue_poll_mode_total Issue passes by stream and mode.\n\
+         # TYPE engram_ingest_issue_poll_mode_total counter\n\
+         # HELP engram_ingest_issue_items_total Issue items by stream, mode and change.\n\
+         # TYPE engram_ingest_issue_items_total counter\n",
+    );
+    for ((metric, stream, mode, change), count) in pass_counters {
+        if metric == "engram_ingest_issue_poll_mode_total" {
+            output.push_str(&format!(
+                "{metric}{{stream=\"{}\",mode=\"{}\"}} {count}\n",
+                prometheus_label(&stream),
+                prometheus_label(&mode)
+            ));
+        } else {
+            output.push_str(&format!(
+                "{metric}{{stream=\"{}\",mode=\"{}\",change=\"{}\"}} {count}\n",
+                prometheus_label(&stream),
+                prometheus_label(&mode),
+                prometheus_label(&change)
+            ));
+        }
+    }
     output
 }
 
 #[cfg(test)]
 fn reset_issue_metrics() {
     issue_metrics().lock().expect("issue metrics").clear();
+    issue_pass_metrics()
+        .lock()
+        .expect("issue pass metrics")
+        .clear();
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -222,6 +327,9 @@ pub struct IssueStream {
     pub jira_project: Option<String>,
     pub document_prefix: Option<String>,
     pub limit: usize,
+    /// How stale a full snapshot may get before the next pass must be full
+    /// again. Delta passes never change this interval.
+    pub full_reconcile_interval_seconds: i64,
     pub chunk_size: usize,
     pub chunk_overlap: usize,
 }
@@ -256,6 +364,7 @@ impl IssueStream {
             jira_project: None,
             document_prefix: document_prefix.map(str::to_string),
             limit,
+            full_reconcile_interval_seconds: DEFAULT_FULL_RECONCILE_INTERVAL_SECS,
             chunk_size: ISSUE_CHUNK_SIZE,
             chunk_overlap: ISSUE_CHUNK_OVERLAP,
         }
@@ -287,6 +396,7 @@ impl IssueStream {
             jira_project: Some(jira_project.to_string()),
             document_prefix: None,
             limit,
+            full_reconcile_interval_seconds: DEFAULT_FULL_RECONCILE_INTERVAL_SECS,
             chunk_size: ISSUE_CHUNK_SIZE,
             chunk_overlap: ISSUE_CHUNK_OVERLAP,
         }
@@ -321,6 +431,7 @@ impl IssueStream {
             jira_project: None,
             document_prefix: document_prefix.map(str::to_string),
             limit,
+            full_reconcile_interval_seconds: DEFAULT_FULL_RECONCILE_INTERVAL_SECS,
             chunk_size: ISSUE_CHUNK_SIZE,
             chunk_overlap: ISSUE_CHUNK_OVERLAP,
         }
@@ -350,6 +461,7 @@ impl IssueStream {
             jira_project: None,
             document_prefix: document_prefix.map(str::to_string),
             limit: 0,
+            full_reconcile_interval_seconds: DEFAULT_FULL_RECONCILE_INTERVAL_SECS,
             chunk_size: ISSUE_CHUNK_SIZE,
             chunk_overlap: ISSUE_CHUNK_OVERLAP,
         }
@@ -642,6 +754,11 @@ pub struct IssueSnapshot {
     /// in this set are pruned.
     pub comment_row_keys: BTreeSet<String>,
     pub stats: IssuePollStats,
+    pub mode: PollMode,
+    /// `stream.limit` observed by this pass. A later mismatch forces a full pass.
+    pub effective_limit: i32,
+    /// Matched items fetched by a delta; always 0 for a full pass.
+    pub delta_item_count: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -664,21 +781,13 @@ impl IssueSnapshot {
     }
 
     pub fn reconciliation(&self, manifest: &crate::ledger::Manifest) -> Reconciliation {
-        let mut reconciliation = reconcile_with_removed_reason(
+        reconcile_with_removed_policy(
             manifest,
             &self.scan(),
             ISSUE_LAYOUT_VERSION,
             DeleteReason::IssueRemoved,
-        );
-        if !self.deletions_allowed {
-            reconciliation
-                .deletes
-                .retain(|delete| delete.reason != DeleteReason::IssueRemoved);
-            reconciliation.removed_files.clear();
-            reconciliation.stats.deleted_chunks = reconciliation.deletes.len();
-            reconciliation.stats.tombstoned_files = 0;
-        }
-        reconciliation
+            self.deletions_allowed,
+        )
     }
 }
 
@@ -751,6 +860,62 @@ pub(crate) fn poll_issue_stream_with_state(
     Ok(outcome)
 }
 
+/// Delta-aware stream poll with persisted comment rows and an explicit clock.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn poll_issue_stream_with_state_at(
+    transport: &dyn HttpTransport,
+    token: &str,
+    api_base: &str,
+    stream: &IssueStream,
+    cursor: Option<&IssueCursor>,
+    comment_rows: &[IssueCommentRow],
+    now: DateTime<Utc>,
+    cancel: &dyn Fn() -> bool,
+) -> Result<IssuePollOutcome, PollError> {
+    check_cancel(cancel)?;
+    stream.validate()?;
+    let outcome = match stream.provider {
+        IssueProvider::GitHub => poll_github_with_state_at(
+            transport,
+            token,
+            api_base,
+            stream,
+            cursor,
+            comment_rows,
+            now,
+            cancel,
+        ),
+        IssueProvider::Jira => poll_jira_with_cancel(transport, token, stream, cursor, cancel),
+        IssueProvider::GitHubDiscussions => {
+            poll_discussions_with_cancel(transport, token, stream, cursor, cancel)
+        }
+        IssueProvider::GitHubProjects => poll_board_with_cancel(transport, token, stream, cancel),
+    }?;
+    check_cancel(cancel)?;
+    Ok(outcome)
+}
+
+/// Public delta-aware entrypoint for tests and embedders without ledger rows.
+pub fn poll_issue_stream_with_cancel_at(
+    transport: &dyn HttpTransport,
+    token: &str,
+    stream: &IssueStream,
+    cursor: Option<&IssueCursor>,
+    cancel: &dyn Fn() -> bool,
+    now: DateTime<Utc>,
+) -> Result<IssuePollOutcome, PollError> {
+    poll_issue_stream_with_state_at(
+        transport,
+        token,
+        DEFAULT_GITHUB_API,
+        stream,
+        cursor,
+        &[],
+        now,
+        cancel,
+    )
+}
+
 fn check_cancel(cancel: &dyn Fn() -> bool) -> Result<(), PollError> {
     if cancel() {
         Err(PollError::Cancelled)
@@ -812,8 +977,78 @@ pub fn poll_github_with_comments(
     )
 }
 
-/// `allow_page_etags` is the precedence boundary with delta polling: a delta
-/// pass must pass `false`, while comment rows are still replayed in both modes.
+/// Delta-aware GitHub poll with an explicit clock. Tests use this to make the
+/// full-reconcile interval and the future-watermark guard deterministic.
+pub fn poll_github_with_cancel_at(
+    transport: &dyn HttpTransport,
+    token: &str,
+    api_base: &str,
+    stream: &IssueStream,
+    cursor: Option<&IssueCursor>,
+    cancel: &dyn Fn() -> bool,
+    now: DateTime<Utc>,
+) -> Result<IssuePollOutcome, PollError> {
+    poll_github_with_state_at(transport, token, api_base, stream, cursor, &[], now, cancel)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn poll_github_with_state_at(
+    transport: &dyn HttpTransport,
+    token: &str,
+    api_base: &str,
+    stream: &IssueStream,
+    cursor: Option<&IssueCursor>,
+    comment_rows: &[IssueCommentRow],
+    now: DateTime<Utc>,
+    cancel: &dyn Fn() -> bool,
+) -> Result<IssuePollOutcome, PollError> {
+    let decision = github_poll_decision(stream, cursor, now);
+    match decision.mode {
+        PollMode::Delta => {
+            let cursor = cursor.expect("delta mode requires a cursor with a watermark");
+            poll_github_delta(
+                transport,
+                token,
+                api_base,
+                stream,
+                cursor,
+                comment_rows,
+                now,
+                decision,
+                cancel,
+            )
+        }
+        PollMode::Full => {
+            let mut outcome = poll_github_with_state(
+                transport,
+                token,
+                api_base,
+                stream,
+                cursor,
+                comment_rows,
+                decision.allow_page_etags,
+                cancel,
+            )?;
+            if let IssuePollOutcome::Snapshot(snapshot) = &mut outcome {
+                snapshot.mode = PollMode::Full;
+                snapshot.last_updated = merge_watermark(
+                    cursor,
+                    // An unstable multi-page walk cannot prove it saw every
+                    // changed item, so never advance the watermark over it.
+                    snapshot
+                        .deletions_allowed
+                        .then_some(snapshot.last_updated.as_deref())
+                        .flatten()
+                        .and_then(parse_timestamp),
+                    decision.invalidate_watermark,
+                    now,
+                );
+            }
+            Ok(outcome)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn poll_github_with_state(
     transport: &dyn HttpTransport,
@@ -842,7 +1077,8 @@ pub(crate) fn poll_github_with_state(
         api_base.trim_end_matches('/')
     );
     let mut stats = IssuePollStats {
-        mode: if allow_page_etags { "full" } else { "delta" },
+        // Full passes stay full even when a forced pass disables page ETags.
+        mode: "full",
         ..IssuePollStats::default()
     };
 
@@ -1002,124 +1238,21 @@ pub(crate) fn poll_github_with_state(
         page_etags.clear();
     }
 
-    let comments_url = format!("{}/repos/{repo}/issues", api_base.trim_end_matches('/'));
-    let mut plans = Vec::new();
-    let mut comment_rows_out = Vec::new();
-    let mut comment_row_keys = BTreeSet::new();
-    let comment_rows_by_key: BTreeMap<(&str, &str), &IssueCommentRow> = comment_rows
-        .iter()
-        .map(|row| ((row.item_key.as_str(), row.fingerprint.as_str()), row))
-        .collect();
-    let comment_rows_by_item: BTreeMap<&str, &IssueCommentRow> = comment_rows
-        .iter()
-        .map(|row| (row.item_key.as_str(), row))
-        .collect();
-    for item in items.iter() {
-        check_cancel(cancel)?;
-        let is_pr = is_pr_stream || item.get("pull_request").is_some();
-        if (kind == GitHubKind::Pr) != is_pr {
-            continue;
-        }
-        let number = item
-            .get("number")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| PollError::Invalid("issue without number".into()))?;
-        let item_kind = if is_pr {
-            GitHubKind::Pr
-        } else {
-            GitHubKind::Issue
-        };
-        let item_key = format!("{}:{number}", item_kind.as_str());
-        // `/pulls` has no comment count; `/issues` exposes it for issues.
-        let item_comment_count = if is_pr {
-            None
-        } else {
-            item.get("comments")
-                .and_then(Value::as_u64)
-                .map(|count| count as i32)
-        };
-        let should_fetch_comments = is_pr || item_comment_count.unwrap_or(0) > 0;
-        let comments = if !should_fetch_comments {
-            Vec::new()
-        } else {
-            let row = comment_rows_by_key
-                .get(&(item_key.as_str(), fingerprint.as_str()))
-                .copied();
-            match github_comments_conditional(
-                transport,
-                api_base,
-                &headers,
-                &comments_url,
-                repo,
-                number,
-                row,
-                item_comment_count,
-                &mut stats,
-                cancel,
-            )? {
-                CommentFetch::Reused(payload) => {
-                    comment_row_keys.insert(item_key);
-                    payload
-                }
-                CommentFetch::Fetched {
-                    comments,
-                    page_etags,
-                    comment_count,
-                } => {
-                    comment_row_keys.insert(item_key.clone());
-                    comment_rows_out.push(IssueCommentRow {
-                        item_key,
-                        fingerprint: fingerprint.clone(),
-                        page_etags,
-                        payload: comments.clone(),
-                        comment_count,
-                    });
-                    comments
-                }
-                CommentFetch::Gone => {
-                    // A gone comment page must not fail the stream or delete the
-                    // item. Keep the previous payload when available, prune the
-                    // invalid row, and force the next pass to rebuild instead of
-                    // 304-ing the list cache and never repairing the item.
-                    eprintln!(
-                        "engram-ingest: {repo}#{number}: comment state gone; keeping cached \
-                         comments, forcing a sweep retry"
-                    );
-                    stats.comments_gone += 1;
-                    // Keep the last known comments indexed. Rewriting the row
-                    // with no page ETags makes the sweep retry this item
-                    // unconditionally without disabling list replay.
-                    let previous =
-                        row.or_else(|| comment_rows_by_item.get(item_key.as_str()).copied());
-                    if let Some(previous) = previous {
-                        comment_row_keys.insert(item_key.clone());
-                        comment_rows_out.push(IssueCommentRow {
-                            item_key: item_key.clone(),
-                            fingerprint: fingerprint.clone(),
-                            page_etags: BTreeMap::new(),
-                            payload: previous.payload.clone(),
-                            comment_count: if is_pr {
-                                None
-                            } else {
-                                item_comment_count.or(previous.comment_count)
-                            },
-                        });
-                        previous.payload.clone()
-                    } else {
-                        Vec::new()
-                    }
-                }
-            }
-        };
-        let issue = GitHubIssue::from_rest(item, item_kind, &comments)?;
-        plans.push(plan_github_issue(
-            &issue,
-            repo,
-            stream.document_prefix.as_deref(),
-            stream.chunk_size,
-            stream.chunk_overlap,
-        )?);
-    }
+    let (plans, comment_rows_out, comment_row_keys) = plan_github_items(
+        transport,
+        api_base,
+        &headers,
+        repo,
+        stream,
+        kind,
+        is_pr_stream,
+        &fingerprint,
+        &items,
+        comment_rows,
+        false,
+        &mut stats,
+        cancel,
+    )?;
 
     // A delta-mode pass must not seed a cache that a later full pass could
     // replay as an all-304 no-op. Comment-page 404s are handled by rewriting
@@ -1182,7 +1315,618 @@ pub(crate) fn poll_github_with_state(
         comment_rows: comment_rows_out,
         comment_row_keys,
         stats,
+        mode: PollMode::Full,
+        effective_limit: i32::try_from(stream.limit).unwrap_or(i32::MAX),
+        delta_item_count: 0,
     }))
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn plan_github_items(
+    transport: &dyn HttpTransport,
+    api_base: &str,
+    headers: &[(&str, String)],
+    repo: &str,
+    stream: &IssueStream,
+    kind: GitHubKind,
+    is_pr_stream: bool,
+    fingerprint: &str,
+    items: &[Value],
+    comment_rows: &[IssueCommentRow],
+    force_comments: bool,
+    stats: &mut IssuePollStats,
+    cancel: &dyn Fn() -> bool,
+) -> Result<(Vec<IssuePlan>, Vec<IssueCommentRow>, BTreeSet<String>), PollError> {
+    let comments_url = format!("{}/repos/{repo}/issues", api_base.trim_end_matches('/'));
+    let mut plans = Vec::new();
+    let mut comment_rows_out = Vec::new();
+    let mut comment_row_keys = BTreeSet::new();
+    let comment_rows_by_key: BTreeMap<(&str, &str), &IssueCommentRow> = comment_rows
+        .iter()
+        .map(|row| ((row.item_key.as_str(), row.fingerprint.as_str()), row))
+        .collect();
+    let comment_rows_by_item: BTreeMap<&str, &IssueCommentRow> = comment_rows
+        .iter()
+        .map(|row| (row.item_key.as_str(), row))
+        .collect();
+    for item in items.iter() {
+        check_cancel(cancel)?;
+        let is_pr = is_pr_stream || item.get("pull_request").is_some();
+        if (kind == GitHubKind::Pr) != is_pr {
+            continue;
+        }
+        let number = item
+            .get("number")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| PollError::Invalid("issue without number".into()))?;
+        let item_kind = if is_pr {
+            GitHubKind::Pr
+        } else {
+            GitHubKind::Issue
+        };
+        let item_key = format!("{}:{number}", item_kind.as_str());
+        // `/pulls` has no comment count; `/issues` exposes it for issues.
+        let item_comment_count = if is_pr {
+            None
+        } else {
+            item.get("comments")
+                .and_then(Value::as_u64)
+                .map(|count| count as i32)
+        };
+        let should_fetch_comments = force_comments || is_pr || item_comment_count.unwrap_or(0) > 0;
+        let comments = if !should_fetch_comments {
+            Vec::new()
+        } else {
+            let row = comment_rows_by_key
+                .get(&(item_key.as_str(), fingerprint))
+                .copied();
+            match github_comments_conditional(
+                transport,
+                api_base,
+                headers,
+                &comments_url,
+                repo,
+                number,
+                row,
+                item_comment_count,
+                stats,
+                cancel,
+            )? {
+                CommentFetch::Reused(payload) => {
+                    comment_row_keys.insert(item_key);
+                    payload
+                }
+                CommentFetch::Fetched {
+                    comments,
+                    page_etags,
+                    comment_count,
+                } => {
+                    comment_row_keys.insert(item_key.clone());
+                    comment_rows_out.push(IssueCommentRow {
+                        item_key,
+                        fingerprint: fingerprint.to_string(),
+                        page_etags,
+                        payload: comments.clone(),
+                        comment_count,
+                    });
+                    comments
+                }
+                CommentFetch::Gone => {
+                    // A gone comment page must not fail the stream or delete the
+                    // item. Keep the previous payload when available, prune the
+                    // invalid row, and force the next pass to rebuild instead of
+                    // 304-ing the list cache and never repairing the item.
+                    eprintln!(
+                        "engram-ingest: {repo}#{number}: comment state gone; keeping cached \
+                         comments, forcing a sweep retry"
+                    );
+                    stats.comments_gone += 1;
+                    let previous =
+                        row.or_else(|| comment_rows_by_item.get(item_key.as_str()).copied());
+                    if let Some(previous) = previous {
+                        comment_row_keys.insert(item_key.clone());
+                        comment_rows_out.push(IssueCommentRow {
+                            item_key: item_key.clone(),
+                            fingerprint: fingerprint.to_string(),
+                            page_etags: BTreeMap::new(),
+                            payload: previous.payload.clone(),
+                            comment_count: if is_pr {
+                                None
+                            } else {
+                                item_comment_count.or(previous.comment_count)
+                            },
+                        });
+                        previous.payload.clone()
+                    } else {
+                        Vec::new()
+                    }
+                }
+            }
+        };
+        let issue = GitHubIssue::from_rest(item, item_kind, &comments)?;
+        plans.push(plan_github_issue(
+            &issue,
+            repo,
+            stream.document_prefix.as_deref(),
+            stream.chunk_size,
+            stream.chunk_overlap,
+        )?);
+    }
+    Ok((plans, comment_rows_out, comment_row_keys))
+}
+
+// --- delta polling (issue #324) -------------------------------------------
+
+fn watermark_skew() -> chrono::Duration {
+    chrono::Duration::seconds(WATERMARK_SKEW_SECS)
+}
+
+fn stream_limit_i32(stream: &IssueStream) -> i32 {
+    i32::try_from(stream.limit).unwrap_or(i32::MAX)
+}
+
+fn parse_timestamp(raw: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|value| value.with_timezone(&Utc))
+}
+
+fn format_timestamp(value: DateTime<Utc>) -> String {
+    value.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GithubPollDecision {
+    pub mode: PollMode,
+    pub allow_page_etags: bool,
+    pub invalidate_watermark: bool,
+}
+
+/// Decide full vs delta from the stored cursor. Every uncertain cursor state
+/// escalates to `full`. A forced/invalidated full disables page-ETag replay so
+/// the reconcile always sees a body.
+pub(crate) fn github_poll_decision(
+    stream: &IssueStream,
+    cursor: Option<&IssueCursor>,
+    now: DateTime<Utc>,
+) -> GithubPollDecision {
+    let Some(cursor) = cursor else {
+        return GithubPollDecision {
+            mode: PollMode::Full,
+            allow_page_etags: true,
+            invalidate_watermark: false,
+        };
+    };
+    let mut force_full = false;
+    let mut allow_page_etags = true;
+    let mut invalidate_watermark = false;
+    if cursor.last_full_scan_at.is_none() {
+        force_full = true;
+    }
+    let fingerprint = stream_fingerprint(stream);
+    if cursor.fingerprint.as_deref() != Some(fingerprint.as_str()) {
+        force_full = true;
+        allow_page_etags = false;
+        invalidate_watermark = true;
+    }
+    if let Some(previous_limit) = cursor.effective_limit {
+        if previous_limit != stream_limit_i32(stream) {
+            force_full = true;
+            allow_page_etags = false;
+            invalidate_watermark = true;
+        }
+    } else {
+        // Not yet observed (first pass after the 0012 upgrade): a normal full.
+        force_full = true;
+    }
+    if let Some(last_full) = cursor.last_full_scan_at {
+        let elapsed = now.signed_duration_since(last_full).num_seconds();
+        if elapsed < 0 || elapsed >= stream.full_reconcile_interval_seconds {
+            force_full = true;
+        }
+    }
+    match cursor.last_updated.as_deref() {
+        None => force_full = true,
+        Some(raw) => match DateTime::parse_from_rfc3339(raw) {
+            Ok(value) if value.with_timezone(&Utc) <= now + watermark_skew() => {}
+            _ => {
+                // SI-10: a malformed watermark, or one more than the 60s clock
+                // skew in the future, cannot bound a delta.
+                force_full = true;
+                allow_page_etags = false;
+                invalidate_watermark = true;
+            }
+        },
+    }
+    GithubPollDecision {
+        mode: if force_full {
+            PollMode::Full
+        } else {
+            PollMode::Delta
+        },
+        allow_page_etags: allow_page_etags && force_full,
+        invalidate_watermark,
+    }
+}
+
+/// Merge the stored watermark with the max timestamp this pass observed.
+/// A full pass that invalidated the old watermark starts from the observation
+/// instead. A future provider value never advances the watermark (SI-10).
+fn merge_watermark(
+    cursor: Option<&IssueCursor>,
+    observed: Option<DateTime<Utc>>,
+    invalidate_watermark: bool,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let previous = (!invalidate_watermark)
+        .then(|| cursor.and_then(|cursor| cursor.last_updated.as_deref()))
+        .flatten()
+        .and_then(parse_timestamp)
+        .filter(|value| *value <= now + watermark_skew());
+    let observed = observed.filter(|value| *value <= now + watermark_skew());
+    match (previous, observed) {
+        (Some(previous), Some(observed)) => Some(format_timestamp(previous.max(observed))),
+        (Some(previous), None) => Some(format_timestamp(previous)),
+        (None, Some(observed)) => Some(format_timestamp(observed)),
+        (None, None) => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn poll_github_delta(
+    transport: &dyn HttpTransport,
+    token: &str,
+    api_base: &str,
+    stream: &IssueStream,
+    cursor: &IssueCursor,
+    comment_rows: &[IssueCommentRow],
+    now: DateTime<Utc>,
+    _decision: GithubPollDecision,
+    cancel: &dyn Fn() -> bool,
+) -> Result<IssuePollOutcome, PollError> {
+    let repo = stream
+        .repo
+        .as_deref()
+        .ok_or_else(|| PollError::Invalid("GitHub stream needs a repo".into()))?;
+    let kind = stream
+        .github_kind
+        .ok_or_else(|| PollError::Invalid("GitHub stream needs a kind".into()))?;
+    let Some(watermark) = cursor.last_updated.as_deref().and_then(parse_timestamp) else {
+        return escalate_delta_to_full(
+            transport,
+            token,
+            api_base,
+            stream,
+            cursor,
+            comment_rows,
+            now,
+            cancel,
+        );
+    };
+    let cutoff = watermark - watermark_skew();
+    let headers = github_headers(token);
+    let is_pr_stream = kind == GitHubKind::Pr;
+    let per_page = GITHUB_PAGE_SIZE.min(stream.limit.max(1));
+    let endpoint = if is_pr_stream { "pulls" } else { "issues" };
+    let mut url = format!(
+        "{}/repos/{repo}/{endpoint}?state=all&per_page={per_page}&sort=updated&direction=desc",
+        api_base.trim_end_matches('/')
+    );
+    if !is_pr_stream {
+        url.push_str("&since=");
+        url.push_str(&format_timestamp(cutoff));
+    }
+    let initial_url = url.clone();
+    let mut visited = BTreeSet::from([url.clone()]);
+    let mut items: Vec<Value> = Vec::new();
+    let mut page_count = 0usize;
+    let mut matched_count = 0usize;
+    let mut observed: Option<DateTime<Utc>> = None;
+    let mut stats = IssuePollStats {
+        mode: "delta",
+        ..IssuePollStats::default()
+    };
+
+    loop {
+        check_cancel(cancel)?;
+        page_count += 1;
+        if page_count > MAX_PAGES {
+            return escalate_delta_to_full(
+                transport,
+                token,
+                api_base,
+                stream,
+                cursor,
+                comment_rows,
+                now,
+                cancel,
+            );
+        }
+        stats.pages_requested += 1;
+        let response = transport.get(&url, &headers)?;
+        if response.status != 200 {
+            return Err(PollError::from_status(
+                response.status,
+                &response.headers,
+                response.body,
+            ));
+        }
+        let page: Vec<Value> = serde_json::from_slice(&response.body)
+            .map_err(|error| PollError::Invalid(error.to_string()))?;
+        let mut page_oldest: Option<DateTime<Utc>> = None;
+        for item in &page {
+            let Some(updated) = item
+                .get("updated_at")
+                .and_then(Value::as_str)
+                .and_then(parse_timestamp)
+            else {
+                return escalate_delta_to_full(
+                    transport,
+                    token,
+                    api_base,
+                    stream,
+                    cursor,
+                    comment_rows,
+                    now,
+                    cancel,
+                );
+            };
+            if updated > now + watermark_skew() {
+                return escalate_delta_to_full(
+                    transport,
+                    token,
+                    api_base,
+                    stream,
+                    cursor,
+                    comment_rows,
+                    now,
+                    cancel,
+                );
+            }
+            page_oldest = Some(page_oldest.map_or(updated, |current| current.min(updated)));
+            if !is_pr_stream && item.get("pull_request").is_some() {
+                continue;
+            }
+            if updated < cutoff {
+                continue;
+            }
+            matched_count += 1;
+            if matched_count > stream.limit {
+                return escalate_delta_to_full(
+                    transport,
+                    token,
+                    api_base,
+                    stream,
+                    cursor,
+                    comment_rows,
+                    now,
+                    cancel,
+                );
+            }
+            observed = Some(observed.map_or(updated, |current| current.max(updated)));
+            items.push(item.clone());
+        }
+        let stop = page_oldest.is_some_and(|oldest| oldest < cutoff);
+        let Some(next) = response.header("link").and_then(next_link) else {
+            break;
+        };
+        if stop {
+            break;
+        }
+        if !same_origin(&next, api_base) {
+            return Err(PollError::Invalid(format!(
+                "refusing to follow a GitHub page on another origin: {next}"
+            )));
+        }
+        if !visited.insert(next.clone()) {
+            return Err(PollError::Invalid(format!(
+                "GitHub pagination repeated a page: {next}"
+            )));
+        }
+        url = next;
+    }
+
+    if matched_count as i64 > i64::from(cursor.item_count) {
+        return escalate_delta_to_full(
+            transport,
+            token,
+            api_base,
+            stream,
+            cursor,
+            comment_rows,
+            now,
+            cancel,
+        );
+    }
+
+    let stable = if page_count <= 1 {
+        true
+    } else {
+        let first: Vec<u64> = github_identities(&items, is_pr_stream);
+        match fetch_github_delta_identities(
+            transport,
+            &initial_url,
+            &headers,
+            api_base,
+            is_pr_stream,
+            cutoff,
+            stream.limit,
+            &mut stats,
+            cancel,
+        ) {
+            Ok(second) => first == second,
+            Err(PollError::Truncated(_)) => false,
+            Err(error) => return Err(error),
+        }
+    };
+
+    let (plans, comment_rows_out, comment_row_keys) = plan_github_items(
+        transport,
+        api_base,
+        &headers,
+        repo,
+        stream,
+        kind,
+        is_pr_stream,
+        &stream_fingerprint(stream),
+        &items,
+        comment_rows,
+        true,
+        &mut stats,
+        cancel,
+    )?;
+    stats.items_changed = plans.len();
+    record_issue_metric(
+        "engram_ingest_issue_comments_total",
+        stream,
+        "gone",
+        stats.comments_gone as u64,
+    );
+    let requests_ok = stats
+        .pages_requested
+        .saturating_sub(stats.pages_not_modified) as u64;
+    record_issue_metric(
+        "engram_ingest_issue_requests_total",
+        stream,
+        "ok",
+        requests_ok,
+    );
+    check_cancel(cancel)?;
+    Ok(IssuePollOutcome::Snapshot(IssueSnapshot {
+        plans,
+        page_count,
+        item_count: matched_count,
+        etag: None,
+        last_updated: merge_watermark(
+            Some(cursor),
+            stable.then_some(observed).flatten(),
+            false,
+            now,
+        ),
+        deletions_allowed: false,
+        page_etags: BTreeMap::new(),
+        comment_rows: comment_rows_out,
+        comment_row_keys,
+        stats,
+        mode: PollMode::Delta,
+        effective_limit: stream_limit_i32(stream),
+        delta_item_count: matched_count as i32,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_github_delta_identities(
+    transport: &dyn HttpTransport,
+    initial_url: &str,
+    headers: &[(&str, String)],
+    api_base: &str,
+    is_pr_stream: bool,
+    cutoff: DateTime<Utc>,
+    limit: usize,
+    stats: &mut IssuePollStats,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Vec<u64>, PollError> {
+    let mut identities = Vec::new();
+    let mut url = initial_url.to_string();
+    let mut visited = BTreeSet::from([url.clone()]);
+    for _ in 0..MAX_PAGES {
+        check_cancel(cancel)?;
+        stats.pages_requested += 1;
+        let response = transport.get(&url, headers)?;
+        if response.status != 200 {
+            return Err(PollError::from_status(
+                response.status,
+                &response.headers,
+                response.body,
+            ));
+        }
+        let page: Vec<Value> = serde_json::from_slice(&response.body)
+            .map_err(|error| PollError::Invalid(error.to_string()))?;
+        let mut page_oldest: Option<DateTime<Utc>> = None;
+        for item in &page {
+            let Some(updated) = item
+                .get("updated_at")
+                .and_then(Value::as_str)
+                .and_then(parse_timestamp)
+            else {
+                continue;
+            };
+            page_oldest = Some(page_oldest.map_or(updated, |current| current.min(updated)));
+            if !is_pr_stream && item.get("pull_request").is_some() {
+                continue;
+            }
+            if updated < cutoff {
+                continue;
+            }
+            if let Some(number) = item.get("number").and_then(Value::as_u64) {
+                identities.push(number);
+            }
+            if identities.len() > limit {
+                return Err(PollError::Truncated(limit));
+            }
+        }
+        let stop = page_oldest.is_some_and(|oldest| oldest < cutoff);
+        let Some(next) = response.header("link").and_then(next_link) else {
+            return Ok(identities);
+        };
+        if stop {
+            return Ok(identities);
+        }
+        if !same_origin(&next, api_base) {
+            return Err(PollError::Invalid(format!(
+                "refusing to follow a GitHub page on another origin: {next}"
+            )));
+        }
+        if !visited.insert(next.clone()) {
+            return Err(PollError::Invalid(format!(
+                "GitHub pagination repeated a page: {next}"
+            )));
+        }
+        url = next;
+    }
+    Err(PollError::Truncated(limit))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn escalate_delta_to_full(
+    transport: &dyn HttpTransport,
+    token: &str,
+    api_base: &str,
+    stream: &IssueStream,
+    cursor: &IssueCursor,
+    comment_rows: &[IssueCommentRow],
+    now: DateTime<Utc>,
+    cancel: &dyn Fn() -> bool,
+) -> Result<IssuePollOutcome, PollError> {
+    // A truncated or malformed delta is never partially applied: fetch the
+    // complete snapshot instead, with page-ETag replay disabled.
+    let mut outcome = poll_github_with_state(
+        transport,
+        token,
+        api_base,
+        stream,
+        Some(cursor),
+        comment_rows,
+        false,
+        cancel,
+    )?;
+    if let IssuePollOutcome::Snapshot(snapshot) = &mut outcome {
+        snapshot.mode = PollMode::Full;
+        // The escalation path bypasses the normal Full arm's merge; apply the
+        // same max/future/unstable rules so a forced full cannot regress the
+        // watermark or advance over an unproven walk.
+        snapshot.last_updated = merge_watermark(
+            Some(cursor),
+            snapshot
+                .deletions_allowed
+                .then_some(snapshot.last_updated.as_deref())
+                .flatten()
+                .and_then(parse_timestamp),
+            false,
+            now,
+        );
+    }
+    Ok(outcome)
 }
 
 pub fn stream_fingerprint(stream: &IssueStream) -> String {
@@ -1195,6 +1939,14 @@ pub fn stream_fingerprint(stream: &IssueStream) -> String {
         "issue_layout_version": ISSUE_LAYOUT_VERSION,
     });
     ContentHash::of(&serde_json::to_vec(&value).unwrap_or_default()).to_string()
+}
+
+fn same_origin(candidate: &str, base: &str) -> bool {
+    let (Ok(candidate), Ok(base)) = (reqwest::Url::parse(candidate), reqwest::Url::parse(base))
+    else {
+        return false;
+    };
+    urls_same_origin(&candidate, &base)
 }
 
 fn github_identities(items: &[Value], is_pr_stream: bool) -> Vec<u64> {
@@ -2447,28 +3199,28 @@ pub fn ingest_issue_stream_with_cancel(
     } else {
         Vec::new()
     };
-    let outcome = match poll_issue_stream_with_state(
+    let decision = github_poll_decision(stream, previous.as_ref(), now);
+    let outcome = match poll_issue_stream_with_state_at(
         transport,
         token,
         DEFAULT_GITHUB_API,
         stream,
         previous.as_ref(),
         &comment_rows,
-        true,
+        now,
         cancel,
     ) {
         Ok(outcome) => outcome,
         Err(PollError::Cancelled) => return Err(IssueIngestError::Cancelled),
         Err(error) => {
-            let mut cursor = previous.unwrap_or_default();
-            cursor.last_polled_at = Some(now);
-            cursor.status = "error".to_string();
-            cursor.last_error = Some(error.to_string());
-            // A failed or truncated pass must never leave a cache that can
-            // suppress the next required refetch.
-            cursor.etag = None;
-            cursor.page_etags.clear();
-            save_issue_cursor(client, source_id, &cursor, now)?;
+            record_issue_cursor_error(
+                client,
+                source_id,
+                now,
+                &error.to_string(),
+                decision.mode.as_str(),
+                decision.mode == PollMode::Full,
+            )?;
             record_issue_metric("engram_ingest_issue_requests_total", stream, "error", 1);
             return Err(IssueIngestError::Poll(error));
         }
@@ -2480,7 +3232,22 @@ pub fn ingest_issue_stream_with_cancel(
             cursor.fingerprint = Some(fingerprint);
             cursor.status = "not_modified".to_string();
             cursor.last_error = None;
+            if stats.mode == PollMode::Full.as_str() {
+                cursor.last_full_scan_at = Some(now);
+                cursor.poll_mode = PollMode::Full.as_str().to_string();
+                cursor.effective_limit = Some(stream_limit_i32(stream));
+                cursor.last_delta_item_count = 0;
+                if decision.invalidate_watermark {
+                    // A malformed/future watermark or a fingerprint/limit change
+                    // cannot be repaired by a 304: drop the caches so the next
+                    // pass fetches a body and rebuilds the watermark.
+                    cursor.last_updated = None;
+                    cursor.page_etags.clear();
+                    cursor.etag = None;
+                }
+            }
             save_issue_cursor(client, source_id, &cursor, now)?;
+            record_issue_pass(stream, stats.mode, 0, 0, 0);
             Ok(IssueIngestOutcome::NotModified { cursor, stats })
         }
         IssuePollOutcome::Snapshot(mut snapshot) => {
@@ -2500,10 +3267,14 @@ pub fn ingest_issue_stream_with_cancel(
             let summary = match apply_snapshot(client, source_id, &snapshot, base_revision, now) {
                 Ok(summary) => summary,
                 Err(error) => {
-                    let mut cursor = invalidated;
-                    cursor.status = "error".to_string();
-                    cursor.last_error = Some(error.to_string());
-                    let _ = save_issue_cursor(client, source_id, &cursor, now);
+                    let _ = record_issue_cursor_error(
+                        client,
+                        source_id,
+                        now,
+                        &error.to_string(),
+                        snapshot.mode.as_str(),
+                        snapshot.mode == PollMode::Full,
+                    );
                     return Err(IssueIngestError::Store(error));
                 }
             };
@@ -2513,32 +3284,65 @@ pub fn ingest_issue_stream_with_cancel(
                     source_id,
                     &snapshot.comment_rows,
                     &snapshot.comment_row_keys,
-                    snapshot.deletions_allowed,
+                    // A delta only knows its changed items and must not prune the
+                    // rest of the comment inventory.
+                    snapshot.mode == PollMode::Full && snapshot.deletions_allowed,
                     now,
                 )?;
             }
+            let prior = previous.unwrap_or_default();
+            let full = snapshot.mode == PollMode::Full;
             let cursor = IssueCursor {
-                etag: snapshot.etag,
+                etag: if full { snapshot.etag } else { prior.etag },
                 fingerprint: Some(fingerprint),
                 last_updated: snapshot.last_updated,
                 last_polled_at: Some(now),
-                item_count: snapshot.item_count as i32,
-                page_count: snapshot.page_count as i32,
+                // A delta never shrinks the full count it is layered on.
+                item_count: if full {
+                    snapshot.item_count as i32
+                } else {
+                    prior.item_count
+                },
+                page_count: if full {
+                    snapshot.page_count as i32
+                } else {
+                    prior.page_count
+                },
                 last_error: None,
                 status: "ok".to_string(),
-                page_etags: snapshot.page_etags,
-                // Only a stable pass visited every stored comment item. An
-                // unstable pass must not postpone the bounded sweep.
+                // Only a full pass owns the list cache. An idle delta keeps it
+                // so #323 can still replay; a delta that changed items clears it
+                // because a later 304 could hide removals.
+                page_etags: if full {
+                    snapshot.page_etags
+                } else if snapshot.stats.items_changed == 0 {
+                    prior.page_etags
+                } else {
+                    BTreeMap::new()
+                },
                 last_comment_sweep_at: if snapshot.deletions_allowed {
                     Some(now)
                 } else {
-                    previous
-                        .as_ref()
-                        .and_then(|cursor| cursor.last_comment_sweep_at)
+                    prior.last_comment_sweep_at
                 },
+                poll_mode: snapshot.mode.as_str().to_string(),
+                last_full_scan_at: if full && snapshot.deletions_allowed {
+                    Some(now)
+                } else {
+                    prior.last_full_scan_at
+                },
+                last_delta_item_count: snapshot.delta_item_count,
+                effective_limit: Some(snapshot.effective_limit),
             };
             let stats = snapshot.stats;
             save_issue_cursor(client, source_id, &cursor, now)?;
+            record_issue_pass(
+                stream,
+                snapshot.mode.as_str(),
+                summary.created_files as u64,
+                summary.updated_files as u64,
+                summary.unchanged_files as u64,
+            );
             Ok(IssueIngestOutcome::Applied {
                 summary,
                 cursor,
@@ -2561,7 +3365,20 @@ pub fn apply_snapshot(
     }
     let reconciliation = snapshot.reconciliation(&manifest);
     match apply_reconciliation(client, source_id, &reconciliation, now) {
-        Ok(summary) => Ok(summary),
+        Ok(mut summary) => {
+            summary.unchanged_files = reconciliation.stats.unchanged_files;
+            let mut created = 0;
+            let mut updated = 0;
+            for file in &reconciliation.retain {
+                match manifest.documents.get(&file.relative_path) {
+                    Some(document) if document.state == RecordState::Active => updated += 1,
+                    _ => created += 1,
+                }
+            }
+            summary.created_files = created;
+            summary.updated_files = updated;
+            Ok(summary)
+        }
         Err(StoreError::StaleReconciliation) => Err(StoreError::StaleSnapshot),
         Err(error) => Err(error),
     }
@@ -2957,6 +3774,9 @@ fn plan_comment_revalidation(
                 .collect(),
             comment_rows: plan.upserts.clone(),
             stats: plan.stats.requests.clone(),
+            mode: PollMode::Full,
+            effective_limit: 0,
+            delta_item_count: 0,
         });
     }
     Ok(plan)
@@ -5421,5 +6241,786 @@ mod tests {
         )
         .unwrap();
         assert_eq!(transport.requests()[0].1.get("if-none-match"), None);
+    }
+    fn pr_stream() -> IssueStream {
+        IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Pr, None, 100)
+    }
+
+    fn at(raw: &str) -> DateTime<Utc> {
+        parse_timestamp(raw).expect("timestamp")
+    }
+
+    fn cursor_for(stream: &IssueStream, watermark: &str, item_count: i32) -> IssueCursor {
+        IssueCursor {
+            fingerprint: Some(stream_fingerprint(stream)),
+            last_updated: Some(watermark.to_string()),
+            last_full_scan_at: Some(at("2026-01-02T00:00:00Z")),
+            effective_limit: Some(stream_limit_i32(stream)),
+            item_count,
+            poll_mode: "full".to_string(),
+            ..IssueCursor::default()
+        }
+    }
+
+    fn empty_comments() -> HttpResponse {
+        response(200, json!([]))
+    }
+
+    fn manifest_from_plans(plans: &[IssuePlan]) -> crate::ledger::Manifest {
+        use crate::ledger::{Manifest, ManifestChunk, ManifestDocument, RecordState};
+        let mut manifest = Manifest::default();
+        for plan in plans {
+            manifest.documents.insert(
+                plan.relative_path.clone(),
+                ManifestDocument {
+                    relative_path: plan.relative_path.clone(),
+                    content_sha256: plan.snapshot_sha256,
+                    size_bytes: plan.size_bytes,
+                    layout_version: ISSUE_LAYOUT_VERSION,
+                    state: RecordState::Active,
+                },
+            );
+            for (ordinal, call) in plan.calls.iter().enumerate() {
+                manifest.chunks.insert(
+                    call.document_id.clone(),
+                    ManifestChunk {
+                        document_path: plan.relative_path.clone(),
+                        hindsight_document_id: call.document_id.clone(),
+                        chunk_key: call.chunk_key.clone(),
+                        content_sha256: call.content_sha256,
+                        ordinal: ordinal as i32,
+                        generation: 1,
+                        state: RecordState::Active,
+                    },
+                );
+            }
+        }
+        manifest
+    }
+
+    #[test]
+    fn issues_delta_uses_since_and_stops_at_the_watermark() {
+        let now = at("2026-01-02T01:00:00Z");
+        let watermark = "2026-01-02T00:00:00Z";
+        let cursor = cursor_for(&stream(), watermark, 2);
+        let mut page = response(
+            200,
+            json!([
+                github_item(2, "2026-01-02T00:10:00Z"),
+                github_item(1, "2026-01-01T22:00:00Z")
+            ]),
+        );
+        page.headers.insert(
+            "link".to_string(),
+            "<https://api.github.com/repos/org/repo/issues?page=2>; rel=\"next\"".to_string(),
+        );
+        let transport = ScriptedTransport::new(vec![page, empty_comments()]);
+        let outcome = poll_github_with_cancel_at(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            Some(&cursor),
+            &|| false,
+            now,
+        )
+        .unwrap();
+        let IssuePollOutcome::Snapshot(snapshot) = outcome else {
+            panic!("expected a delta snapshot");
+        };
+        assert_eq!(snapshot.mode, PollMode::Delta);
+        assert_eq!(snapshot.item_count, 1);
+        assert_eq!(snapshot.plans.len(), 1);
+        assert_eq!(snapshot.plans[0].relative_path, "issue/2");
+        assert!(!snapshot.deletions_allowed);
+        assert_eq!(snapshot.etag, None);
+        let url = &transport.requests()[0].0;
+        assert!(url.contains("sort=updated"));
+        assert!(url.contains("since=2026-01-01T23:59:00Z"), "{url}");
+        assert_eq!(
+            transport.requests().len(),
+            2,
+            "a page older than the cutoff must stop before the linked next page"
+        );
+    }
+
+    #[test]
+    fn pr_delta_stops_client_side_at_the_watermark() {
+        let now = at("2026-01-02T01:00:00Z");
+        let cursor = cursor_for(&pr_stream(), "2026-01-02T00:00:00Z", 5);
+        let mut page = response(
+            200,
+            json!([
+                github_item(7, "2026-01-02T00:05:00Z"),
+                github_item(8, "2026-01-01T23:58:00Z")
+            ]),
+        );
+        page.headers.insert(
+            "link".to_string(),
+            "<https://api.github.com/repos/org/repo/pulls?page=2>; rel=\"next\"".to_string(),
+        );
+        let transport = ScriptedTransport::new(vec![page, empty_comments()]);
+        let IssuePollOutcome::Snapshot(snapshot) = poll_github_with_cancel_at(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &pr_stream(),
+            Some(&cursor),
+            &|| false,
+            now,
+        )
+        .unwrap() else {
+            panic!("expected a delta snapshot");
+        };
+        assert_eq!(snapshot.mode, PollMode::Delta);
+        assert_eq!(snapshot.plans.len(), 1);
+        assert_eq!(snapshot.plans[0].relative_path, "pr/7");
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 2, "must not follow the next page");
+        assert!(requests[0].0.contains("sort=updated"));
+        assert!(!requests[0].0.contains("since="));
+        assert!(requests[1].0.contains("/issues/7/comments"));
+    }
+
+    #[test]
+    fn delta_suppresses_issue_removed_but_keeps_chunk_deletes() {
+        let comments = vec![json!({
+            "id": 1,
+            "user": {"login": "bob"},
+            "body": "A sufficiently long comment body for parity.",
+            "author_association": "MEMBER"
+        })];
+        let item = github_item(2, "2026-01-02T00:00:00Z");
+        let issue = GitHubIssue::from_rest(&item, GitHubKind::Issue, &comments).unwrap();
+        let full = plan_github_issue(&issue, "org/repo", None, 1200, 300).unwrap();
+        assert!(full.calls.len() > 1, "fixture needs a comment chunk");
+        let absent = GitHubIssue::from_rest(
+            &github_item(9, "2026-01-02T00:00:00Z"),
+            GitHubKind::Issue,
+            &[],
+        )
+        .unwrap();
+        let absent = plan_github_issue(&absent, "org/repo", None, 1200, 300).unwrap();
+        let manifest = manifest_from_plans(&[full.clone(), absent]);
+        let mut changed = full;
+        changed.calls.pop();
+        changed.snapshot_sha256 = ContentHash::of(b"changed");
+        let snapshot = IssueSnapshot {
+            plans: vec![changed],
+            page_count: 1,
+            item_count: 1,
+            etag: None,
+            last_updated: None,
+            deletions_allowed: false,
+            page_etags: BTreeMap::new(),
+            comment_rows: Vec::new(),
+            comment_row_keys: BTreeSet::new(),
+            stats: IssuePollStats {
+                mode: "delta",
+                ..IssuePollStats::default()
+            },
+            mode: PollMode::Delta,
+            effective_limit: 100,
+            delta_item_count: 1,
+        };
+        let reconciliation = snapshot.reconciliation(&manifest);
+        assert!(reconciliation.removed_files.is_empty());
+        assert!(reconciliation
+            .deletes
+            .iter()
+            .all(|delete| delete.reason == DeleteReason::ChunkRemoved));
+        assert!(!reconciliation.deletes.is_empty());
+    }
+
+    #[test]
+    fn watermark_advances_to_the_max_observed_updated_at_not_wall_clock() {
+        let now = at("2026-01-02T01:00:00Z");
+        let cursor = cursor_for(&stream(), "2026-01-02T00:00:00Z", 2);
+        let transport = ScriptedTransport::new(vec![
+            response(200, json!([github_item(2, "2026-01-02T00:10:00Z")])),
+            empty_comments(),
+        ]);
+        let IssuePollOutcome::Snapshot(snapshot) = poll_github_with_cancel_at(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            Some(&cursor),
+            &|| false,
+            now,
+        )
+        .unwrap() else {
+            panic!("expected a delta snapshot");
+        };
+        assert_eq!(
+            snapshot.last_updated.as_deref(),
+            Some("2026-01-02T00:10:00Z")
+        );
+    }
+
+    #[test]
+    fn empty_delta_keeps_the_previous_watermark() {
+        let now = at("2026-01-02T01:00:00Z");
+        let cursor = cursor_for(&stream(), "2026-01-02T00:00:00Z", 4);
+        let transport = ScriptedTransport::new(vec![response(200, json!([]))]);
+        let IssuePollOutcome::Snapshot(snapshot) = poll_github_with_cancel_at(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            Some(&cursor),
+            &|| false,
+            now,
+        )
+        .unwrap() else {
+            panic!("expected a delta snapshot");
+        };
+        assert_eq!(snapshot.item_count, 0);
+        assert_eq!(snapshot.delta_item_count, 0);
+        assert_eq!(
+            snapshot.last_updated.as_deref(),
+            Some("2026-01-02T00:00:00Z")
+        );
+    }
+
+    #[test]
+    fn boundary_item_at_the_watermark_is_not_skipped() {
+        let now = at("2026-01-02T01:00:00Z");
+        let cursor = cursor_for(&stream(), "2026-01-02T00:00:00Z", 2);
+        let transport = ScriptedTransport::new(vec![
+            response(200, json!([github_item(3, "2026-01-02T00:00:00Z")])),
+            empty_comments(),
+        ]);
+        let IssuePollOutcome::Snapshot(snapshot) = poll_github_with_cancel_at(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            Some(&cursor),
+            &|| false,
+            now,
+        )
+        .unwrap() else {
+            panic!("expected a delta snapshot");
+        };
+        assert_eq!(snapshot.plans.len(), 1);
+        assert_eq!(snapshot.plans[0].relative_path, "issue/3");
+    }
+
+    #[test]
+    fn malformed_or_future_watermark_falls_back_to_full() {
+        let now = at("2026-01-03T00:00:00Z");
+        for watermark in ["not-a-timestamp", "2999-01-01T00:00:00Z"] {
+            let mut cursor = cursor_for(&stream(), watermark, 2);
+            cursor.last_full_scan_at = Some(now - chrono::Duration::hours(1));
+            cursor.last_updated = Some(watermark.to_string());
+            let transport = ScriptedTransport::new(vec![response(
+                200,
+                json!([github_item(2, "2026-01-01T12:00:00Z")]),
+            )]);
+            let IssuePollOutcome::Snapshot(snapshot) = poll_github_with_cancel_at(
+                &transport,
+                "token",
+                "https://api.github.com",
+                &stream(),
+                Some(&cursor),
+                &|| false,
+                now,
+            )
+            .unwrap() else {
+                panic!("expected a full snapshot for {watermark}");
+            };
+            assert_eq!(snapshot.mode, PollMode::Full, "{watermark}");
+            assert!(transport.requests()[0].0.contains("sort=created"));
+            assert_eq!(
+                snapshot.last_updated.as_deref(),
+                Some("2026-01-01T12:00:00Z"),
+                "{watermark} must invalidate the stored watermark"
+            );
+        }
+    }
+
+    #[test]
+    fn rate_limited_delta_retries_as_delta_not_full() {
+        let now = at("2026-01-02T01:00:00Z");
+        let cursor = cursor_for(&stream(), "2026-01-02T00:00:00Z", 2);
+        let mut limited = response(429, json!({"message": "rate limited"}));
+        limited
+            .headers
+            .insert("x-ratelimit-remaining".to_string(), "0".to_string());
+        let transport = ScriptedTransport::new(vec![
+            limited,
+            response(200, json!([github_item(2, "2026-01-02T00:10:00Z")])),
+            empty_comments(),
+        ]);
+        let error = poll_github_with_cancel_at(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            Some(&cursor),
+            &|| false,
+            now,
+        )
+        .expect_err("first pass is rate limited");
+        assert!(matches!(error, PollError::RateLimited { .. }));
+        let IssuePollOutcome::Snapshot(snapshot) = poll_github_with_cancel_at(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            Some(&cursor),
+            &|| false,
+            now,
+        )
+        .unwrap() else {
+            panic!("retry must stay in delta");
+        };
+        assert_eq!(snapshot.mode, PollMode::Delta);
+        let requests = transport.requests();
+        assert!(requests[0].0.contains("since="));
+        assert!(requests[1].0.contains("since="));
+    }
+
+    #[test]
+    fn truncated_delta_escalates_to_full_without_applying() {
+        let now = at("2026-01-02T01:00:00Z");
+        let mut stream = stream();
+        stream.limit = 2;
+        let cursor = cursor_for(&stream, "2026-01-02T00:00:00Z", 10);
+        let transport = ScriptedTransport::new(vec![
+            response(
+                200,
+                json!([
+                    github_item(1, "2026-01-02T00:10:00Z"),
+                    github_item(2, "2026-01-02T00:20:00Z"),
+                    github_item(3, "2026-01-02T00:30:00Z")
+                ]),
+            ),
+            response(200, json!([github_item(4, "2026-01-02T00:40:00Z")])),
+        ]);
+        let IssuePollOutcome::Snapshot(snapshot) = poll_github_with_cancel_at(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream,
+            Some(&cursor),
+            &|| false,
+            now,
+        )
+        .unwrap() else {
+            panic!("expected an escalated full snapshot");
+        };
+        assert_eq!(snapshot.mode, PollMode::Full);
+        assert_eq!(snapshot.delta_item_count, 0);
+        assert_eq!(snapshot.plans.len(), 1, "delta partial data must not apply");
+        assert_eq!(snapshot.plans[0].relative_path, "issue/4");
+        let requests = transport.requests();
+        assert!(requests[0].0.contains("since="));
+        assert!(requests[1].0.contains("sort=created"));
+    }
+
+    #[test]
+    fn limit_change_forces_full_and_invalidates_the_watermark() {
+        let now = at("2026-01-03T00:00:00Z");
+        let mut stream = stream();
+        stream.limit = 100;
+        let mut cursor = cursor_for(&stream, "2026-01-02T00:00:00Z", 2);
+        cursor.last_full_scan_at = Some(now - chrono::Duration::hours(1));
+        cursor.effective_limit = Some(50);
+        let transport = ScriptedTransport::new(vec![response(
+            200,
+            json!([github_item(2, "2026-01-01T12:00:00Z")]),
+        )]);
+        let IssuePollOutcome::Snapshot(snapshot) = poll_github_with_cancel_at(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream,
+            Some(&cursor),
+            &|| false,
+            now,
+        )
+        .unwrap() else {
+            panic!("expected full");
+        };
+        assert_eq!(snapshot.mode, PollMode::Full);
+        assert!(transport.requests()[0].0.contains("sort=created"));
+        assert_eq!(
+            snapshot.last_updated.as_deref(),
+            Some("2026-01-01T12:00:00Z"),
+            "an invalidated watermark must not be merged with the old value"
+        );
+    }
+
+    #[test]
+    fn fingerprint_change_forces_full_and_invalidates_the_watermark() {
+        let now = at("2026-01-03T00:00:00Z");
+        let mut cursor = cursor_for(&stream(), "2026-01-02T00:00:00Z", 2);
+        cursor.last_full_scan_at = Some(now - chrono::Duration::hours(1));
+        cursor.fingerprint = Some("stale".to_string());
+        let transport = ScriptedTransport::new(vec![response(
+            200,
+            json!([github_item(2, "2026-01-01T12:00:00Z")]),
+        )]);
+        let IssuePollOutcome::Snapshot(snapshot) = poll_github_with_cancel_at(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            Some(&cursor),
+            &|| false,
+            now,
+        )
+        .unwrap() else {
+            panic!("expected full");
+        };
+        assert_eq!(snapshot.mode, PollMode::Full);
+        assert!(transport.requests()[0].0.contains("sort=created"));
+        assert_eq!(
+            snapshot.last_updated.as_deref(),
+            Some("2026-01-01T12:00:00Z")
+        );
+    }
+
+    #[test]
+    fn delta_changed_count_larger_than_the_full_count_escalates() {
+        let now = at("2026-01-02T01:00:00Z");
+        let cursor = cursor_for(&stream(), "2026-01-02T00:00:00Z", 1);
+        let transport = ScriptedTransport::new(vec![
+            response(
+                200,
+                json!([
+                    github_item(1, "2026-01-02T00:10:00Z"),
+                    github_item(2, "2026-01-02T00:20:00Z")
+                ]),
+            ),
+            response(200, json!([github_item(1, "2026-01-02T00:10:00Z")])),
+        ]);
+        let IssuePollOutcome::Snapshot(snapshot) = poll_github_with_cancel_at(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            Some(&cursor),
+            &|| false,
+            now,
+        )
+        .unwrap() else {
+            panic!("expected full");
+        };
+        assert_eq!(snapshot.mode, PollMode::Full);
+        assert_eq!(snapshot.delta_item_count, 0);
+    }
+
+    #[test]
+    fn full_pass_at_the_interval_forces_reconcile() {
+        let now = at("2026-01-03T00:00:00Z");
+        let mut cursor = cursor_for(&stream(), "2026-01-02T00:00:00Z", 2);
+        cursor.last_full_scan_at = Some(now - chrono::Duration::seconds(86_399));
+        assert_eq!(
+            github_poll_decision(&stream(), Some(&cursor), now).mode,
+            PollMode::Delta
+        );
+        cursor.last_full_scan_at = Some(now - chrono::Duration::seconds(86_400));
+        assert_eq!(
+            github_poll_decision(&stream(), Some(&cursor), now).mode,
+            PollMode::Full
+        );
+    }
+
+    #[test]
+    fn multi_page_delta_keeps_the_previous_watermark() {
+        let now = at("2026-01-02T01:00:00Z");
+        let cursor = cursor_for(&stream(), "2026-01-02T00:00:00Z", 10);
+        let mut first = response(200, json!([github_item(1, "2026-01-02T00:10:00Z")]));
+        first.headers.insert(
+            "link".to_string(),
+            "<https://api.github.com/repos/org/repo/issues?page=2>; rel=\"next\"".to_string(),
+        );
+        let mut first_again = response(200, json!([github_item(1, "2026-01-02T00:10:00Z")]));
+        first_again.headers.insert(
+            "link".to_string(),
+            "<https://api.github.com/repos/org/repo/issues?page=2>; rel=\"next\"".to_string(),
+        );
+        let transport = ScriptedTransport::new(vec![
+            first,
+            response(200, json!([github_item(2, "2026-01-02T00:05:00Z")])),
+            first_again,
+            response(200, json!([github_item(3, "2026-01-02T00:05:00Z")])),
+            empty_comments(),
+            empty_comments(),
+        ]);
+        let IssuePollOutcome::Snapshot(snapshot) = poll_github_with_cancel_at(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            Some(&cursor),
+            &|| false,
+            now,
+        )
+        .unwrap() else {
+            panic!("expected a delta snapshot");
+        };
+        assert_eq!(snapshot.page_count, 2);
+        assert_eq!(snapshot.item_count, 2);
+        assert_eq!(
+            snapshot.last_updated.as_deref(),
+            Some("2026-01-02T00:00:00Z"),
+            "an unstable multi-page delta must not advance the watermark"
+        );
+    }
+
+    #[test]
+    fn stable_multi_page_delta_advances_the_watermark() {
+        let now = at("2026-01-02T01:00:00Z");
+        let cursor = cursor_for(&stream(), "2026-01-02T00:00:00Z", 10);
+        let mut first = response(200, json!([github_item(1, "2026-01-02T00:10:00Z")]));
+        first.headers.insert(
+            "link".to_string(),
+            "<https://api.github.com/repos/org/repo/issues?page=2>; rel=\"next\"".to_string(),
+        );
+        let mut first_again = response(200, json!([github_item(1, "2026-01-02T00:10:00Z")]));
+        first_again.headers.insert(
+            "link".to_string(),
+            "<https://api.github.com/repos/org/repo/issues?page=2>; rel=\"next\"".to_string(),
+        );
+        let transport = ScriptedTransport::new(vec![
+            first,
+            response(200, json!([github_item(2, "2026-01-02T00:05:00Z")])),
+            first_again,
+            response(200, json!([github_item(2, "2026-01-02T00:05:00Z")])),
+            empty_comments(),
+            empty_comments(),
+        ]);
+        let IssuePollOutcome::Snapshot(snapshot) = poll_github_with_cancel_at(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            Some(&cursor),
+            &|| false,
+            now,
+        )
+        .unwrap() else {
+            panic!("expected a delta snapshot");
+        };
+        assert_eq!(snapshot.page_count, 2);
+        assert_eq!(
+            snapshot.last_updated.as_deref(),
+            Some("2026-01-02T00:10:00Z"),
+            "a stable multi-page delta advances to the max observed timestamp"
+        );
+    }
+
+    #[test]
+    fn stable_multi_page_pr_delta_advances_without_walking_the_repo() {
+        let now = at("2026-01-02T01:00:00Z");
+        let cursor = cursor_for(&pr_stream(), "2026-01-02T00:00:00Z", 10);
+        let mut page_one = response(200, json!([github_item(1, "2026-01-02T00:10:00Z")]));
+        page_one.headers.insert(
+            "link".to_string(),
+            "<https://api.github.com/repos/org/repo/pulls?page=2>; rel=\"next\"".to_string(),
+        );
+        let mut page_one_again = response(200, json!([github_item(1, "2026-01-02T00:10:00Z")]));
+        page_one_again.headers.insert(
+            "link".to_string(),
+            "<https://api.github.com/repos/org/repo/pulls?page=2>; rel=\"next\"".to_string(),
+        );
+        let mut page_two = response(
+            200,
+            json!([
+                github_item(2, "2026-01-02T00:05:00Z"),
+                github_item(3, "2026-01-01T23:58:00Z")
+            ]),
+        );
+        page_two.headers.insert(
+            "link".to_string(),
+            "<https://api.github.com/repos/org/repo/pulls?page=3>; rel=\"next\"".to_string(),
+        );
+        let mut page_two_again = page_two.clone();
+        page_two_again
+            .headers
+            .insert("etag".to_string(), "\"ignored\"".to_string());
+        let transport = ScriptedTransport::new(vec![
+            page_one,
+            page_two,
+            page_one_again,
+            page_two_again,
+            empty_comments(),
+            empty_comments(),
+        ]);
+        let IssuePollOutcome::Snapshot(snapshot) = poll_github_with_cancel_at(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &pr_stream(),
+            Some(&cursor),
+            &|| false,
+            now,
+        )
+        .unwrap() else {
+            panic!("expected a delta snapshot");
+        };
+        assert_eq!(snapshot.page_count, 2);
+        assert_eq!(snapshot.plans.len(), 2);
+        assert_eq!(
+            snapshot.last_updated.as_deref(),
+            Some("2026-01-02T00:10:00Z"),
+            "a stable PR window advances the watermark"
+        );
+        let requests = transport.requests();
+        assert_eq!(
+            requests.len(),
+            6,
+            "the stability walk must stop at the delta cutoff, not walk the repo: {requests:?}"
+        );
+    }
+
+    #[test]
+    fn unstable_full_pass_keeps_the_previous_watermark() {
+        let now = at("2026-01-02T01:00:00Z");
+        let mut cursor = cursor_for(&stream(), "2026-01-02T00:00:00Z", 10);
+        cursor.last_full_scan_at = None;
+        let mut first = response(200, json!([github_item(1, "2026-01-02T00:10:00Z")]));
+        first.headers.insert(
+            "link".to_string(),
+            "<https://api.github.com/repos/org/repo/issues?state=all&per_page=100&sort=created&direction=desc&page=2>; rel=\"next\"".to_string(),
+        );
+        let mut first_again = response(200, json!([github_item(1, "2026-01-02T00:10:00Z")]));
+        first_again.headers.insert(
+            "link".to_string(),
+            "<https://api.github.com/repos/org/repo/issues?state=all&per_page=100&sort=created&direction=desc&page=2>; rel=\"next\"".to_string(),
+        );
+        let transport = ScriptedTransport::new(vec![
+            first,
+            response(200, json!([github_item(2, "2026-01-02T00:20:00Z")])),
+            first_again,
+            response(200, json!([github_item(3, "2026-01-02T00:30:00Z")])),
+        ]);
+        let IssuePollOutcome::Snapshot(snapshot) = poll_github_with_cancel_at(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            Some(&cursor),
+            &|| false,
+            now,
+        )
+        .unwrap() else {
+            panic!("expected a full snapshot");
+        };
+        assert!(!snapshot.deletions_allowed);
+        assert_eq!(
+            snapshot.last_updated.as_deref(),
+            Some("2026-01-02T00:00:00Z"),
+            "an unstable full walk must not advance the watermark"
+        );
+    }
+
+    #[test]
+    fn escalation_full_does_not_advance_over_an_unstable_walk() {
+        let now = at("2026-01-02T01:00:00Z");
+        let mut stream = stream();
+        stream.limit = 2;
+        let cursor = cursor_for(&stream, "2026-01-02T00:00:00Z", 10);
+        let mut page_one = response(200, json!([github_item(1, "2026-01-02T00:10:00Z")]));
+        page_one.headers.insert(
+            "link".to_string(),
+            "<https://api.github.com/repos/org/repo/issues?state=all&per_page=2&sort=created&direction=desc&page=2>; rel=\"next\"".to_string(),
+        );
+        let mut page_one_again = page_one.clone();
+        page_one_again.headers.remove("etag");
+        let transport = ScriptedTransport::new(vec![
+            // delta triggers truncation
+            response(
+                200,
+                json!([
+                    github_item(1, "2026-01-02T00:10:00Z"),
+                    github_item(2, "2026-01-02T00:20:00Z"),
+                    github_item(3, "2026-01-02T00:30:00Z")
+                ]),
+            ),
+            // escalated full walk, unstable second identity pass
+            page_one,
+            response(200, json!([github_item(2, "2026-01-02T00:20:00Z")])),
+            page_one_again,
+            response(200, json!([github_item(4, "2026-01-02T00:30:00Z")])),
+        ]);
+        let IssuePollOutcome::Snapshot(snapshot) = poll_github_with_cancel_at(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream,
+            Some(&cursor),
+            &|| false,
+            now,
+        )
+        .unwrap() else {
+            panic!("expected escalated full");
+        };
+        assert_eq!(snapshot.mode, PollMode::Full);
+        assert!(!snapshot.deletions_allowed);
+        assert_eq!(
+            snapshot.last_updated.as_deref(),
+            Some("2026-01-02T00:00:00Z"),
+            "an unstable escalated full must not advance the watermark"
+        );
+    }
+
+    #[test]
+    fn escalated_full_ignores_a_future_observation() {
+        let now = at("2026-01-02T01:00:00Z");
+        let cursor = cursor_for(&stream(), "2026-01-02T00:00:00Z", 10);
+        let transport = ScriptedTransport::new(vec![
+            // delta sees a future item and escalates
+            response(200, json!([github_item(1, "2999-01-01T00:00:00Z")])),
+            // full also only sees the future item
+            response(200, json!([github_item(1, "2999-01-01T00:00:00Z")])),
+        ]);
+        let IssuePollOutcome::Snapshot(snapshot) = poll_github_with_cancel_at(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            Some(&cursor),
+            &|| false,
+            now,
+        )
+        .unwrap() else {
+            panic!("expected escalated full");
+        };
+        assert_eq!(snapshot.mode, PollMode::Full);
+        assert_eq!(
+            snapshot.last_updated.as_deref(),
+            Some("2026-01-02T00:00:00Z"),
+            "a future observation must not advance the watermark"
+        );
+    }
+
+    #[test]
+    fn upgrade_with_null_effective_limit_keeps_page_etag_eligibility() {
+        let now = at("2026-01-03T00:00:00Z");
+        let mut cursor = cursor_for(&stream(), "2026-01-02T00:00:00Z", 2);
+        cursor.last_full_scan_at = Some(now - chrono::Duration::hours(1));
+        cursor.effective_limit = None;
+        let decision = github_poll_decision(&stream(), Some(&cursor), now);
+        assert_eq!(decision.mode, PollMode::Full);
+        assert!(decision.allow_page_etags);
+        assert!(!decision.invalidate_watermark);
+    }
+
+    #[test]
+    fn pass_metrics_render_mode_and_change_labels() {
+        reset_issue_metrics();
+        record_issue_pass(&stream(), "delta", 1, 2, 3);
+        let text = issue_prometheus_metrics();
+        assert!(text.contains("engram_ingest_issue_poll_mode_total{"));
+        assert!(text.contains("mode=\"delta\""));
+        assert!(text.contains("engram_ingest_issue_items_total{"));
+        assert!(text.contains("change=\"created\"} 1"));
+        assert!(text.contains("change=\"updated\"} 2"));
+        assert!(text.contains("change=\"unchanged\"} 3"));
     }
 }

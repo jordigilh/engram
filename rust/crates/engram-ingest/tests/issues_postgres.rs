@@ -176,6 +176,17 @@ fn github_item(number: u64, state: &str, labels: &[&str], comments: u64) -> Valu
     })
 }
 
+/// Existing #323 tests exercise full-pass cache replay; after a successful full
+/// the next ingest is a delta, so explicitly force the full pass under test.
+fn force_full_poll(client: &mut Client, source_id: i64) {
+    client
+        .execute(
+            "UPDATE engram_ingest.issue_cursors SET last_full_scan_at = NULL WHERE source_id = $1",
+            &[&source_id],
+        )
+        .expect("force full poll");
+}
+
 fn seed_source(client: &mut Client, stream: &IssueStream) -> i64 {
     upsert_source(client, &stream.source_record()).expect("source")
 }
@@ -276,6 +287,7 @@ fn github_snapshot_replay_edit_delete_and_etag() {
     // Replay with the same snapshot and a matching ETag is a 304 and creates no
     // jobs.
     let routes = routes.etag_304("\"v1\"");
+    force_full_poll(&mut client, source_id);
     let replay = ingest_issue_stream(
         &mut client,
         source_id,
@@ -315,6 +327,7 @@ fn github_snapshot_replay_edit_delete_and_etag() {
                 }]),
             ),
         );
+    force_full_poll(&mut client, source_id);
     let edited = ingest_issue_stream(
         &mut client,
         source_id,
@@ -361,6 +374,7 @@ fn github_snapshot_replay_edit_delete_and_etag() {
                 }]),
             ),
         );
+    force_full_poll(&mut client, source_id);
     let removed = ingest_issue_stream(
         &mut client,
         source_id,
@@ -433,6 +447,7 @@ fn github_failure_does_not_delete_and_records_the_cursor_error() {
         &github_list_url(),
         response(500, json!({"message": "boom"})),
     );
+    force_full_poll(&mut client, source_id);
     let error = ingest_issue_stream(
         &mut client,
         source_id,
@@ -754,6 +769,7 @@ fn pr_stream_uses_pulls_and_deletes_on_removal() {
     assert!(routes.requests()[0].contains("/pulls"));
 
     let routes = Routes::default().get(pulls_url, response(200, json!([])));
+    force_full_poll(&mut client, source_id);
     ingest_issue_stream(
         &mut client,
         source_id,
@@ -962,6 +978,7 @@ fn idle_pass_records_not_modified_and_applies_nothing() {
     let rows_before = load_issue_comment_rows(&mut client, source_id).expect("rows");
 
     let routes = routes.etag_304("\"list-v1\"");
+    force_full_poll(&mut client, source_id);
     let outcome = ingest_issue_stream(
         &mut client,
         source_id,
@@ -1052,6 +1069,7 @@ fn comment_304_replay_keeps_the_last_plan_fingerprint() {
             response(200, json!([github_item(1, "open", &[], 1)])),
         )
         .etag_304("\"comments-v1\"");
+    force_full_poll(&mut client, source_id);
     ingest_issue_stream(
         &mut client,
         source_id,
@@ -1115,6 +1133,7 @@ fn unchanged_items_report_zero_items_changed() {
             &[("etag", "\"v2\"")],
         ),
     );
+    force_full_poll(&mut client, source_id);
     let outcome = ingest_issue_stream(
         &mut client,
         source_id,
@@ -1472,6 +1491,7 @@ fn concurrent_full_poll_wins_over_a_blocked_sweep_write() {
         Utc::now(),
     )
     .expect("seed");
+    force_full_poll(&mut client, source_id);
 
     // Deterministic synchronization: a trigger pauses the real full poll while
     // it holds the cursor row lock, notifies the test, and then waits on an
@@ -1837,6 +1857,7 @@ fn comment_rows_are_pruned_after_a_complete_snapshot() {
                 }]),
             ),
         );
+    force_full_poll(&mut client, source_id);
     ingest_issue_stream(
         &mut client,
         source_id,
@@ -1986,4 +2007,515 @@ fn comment_rows_cascade_when_a_source_is_deleted() {
         .expect("count")
         .get(0);
     assert_eq!(count, 0);
+}
+
+// --- delta polling against the ledger (issue #324) -------------------------
+
+fn github_delta_url() -> String {
+    "https://api.github.com/repos/org/repo/issues?state=all&per_page=100&sort=updated&direction=desc&since=2026-01-01T23:59:00Z"
+        .to_string()
+}
+
+fn setup_delta_client() -> Option<(String, Client)> {
+    let Some(url) = test_url() else {
+        eprintln!("ENGRAM_INGEST_TEST_DATABASE_URL is not set; skipping Postgres harness");
+        return None;
+    };
+    let mut client = connect(&url).expect("connect");
+    let database: String = client
+        .query_one("SELECT current_database()", &[])
+        .expect("database name")
+        .get(0);
+    assert_eq!(database, "engram_ingest_test");
+    client
+        .execute("SELECT pg_advisory_lock($1)", &[&918_273_i64])
+        .expect("harness lock");
+    migrate(&mut client).expect("migrate");
+    truncate(&mut client);
+    Some((url, client))
+}
+
+#[test]
+fn delta_then_full_tombstones_a_removed_issue() {
+    let Some((_url, mut client)) = setup_delta_client() else {
+        return;
+    };
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    let routes = Routes::default().get(
+        &github_list_url(),
+        response(
+            200,
+            json!([
+                github_item(1, "open", &[], 0),
+                github_item(2, "open", &[], 0)
+            ]),
+        ),
+    );
+    ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("seed full");
+    let routes = Routes::default()
+        .get(
+            &github_delta_url(),
+            response(200, json!([github_item(1, "open", &[], 0)])),
+        )
+        .get(&github_comments_url(1), response(200, json!([])));
+    let IssueIngestOutcome::Applied { cursor, .. } = ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("delta") else {
+        panic!("expected delta");
+    };
+    assert_eq!(cursor.poll_mode, "delta");
+    assert_eq!(cursor.item_count, 2);
+    let tombstones: i64 = client
+        .query_one("SELECT count(*) FROM engram_ingest.tombstones", &[])
+        .expect("tombstones")
+        .get(0);
+    assert_eq!(tombstones, 0);
+
+    force_full_poll(&mut client, source_id);
+    let routes = Routes::default().get(
+        &github_list_url(),
+        response(200, json!([github_item(1, "open", &[], 0)])),
+    );
+    let IssueIngestOutcome::Applied { cursor, .. } = ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("full") else {
+        panic!("expected full");
+    };
+    assert_eq!(cursor.poll_mode, "full");
+    assert_eq!(cursor.item_count, 1);
+    let reason: String = client
+        .query_one(
+            "SELECT reason FROM engram_ingest.tombstones WHERE hindsight_document_id = 'repo-issue-2'",
+            &[],
+        )
+        .expect("tombstone")
+        .get(0);
+    assert_eq!(reason, "issue_removed");
+}
+
+#[test]
+fn full_interval_elapsed_and_null_full_scan_force_full() {
+    let Some((_url, mut client)) = setup_delta_client() else {
+        return;
+    };
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    let routes = Routes::default().get(
+        &github_list_url(),
+        response(200, json!([github_item(1, "open", &[], 0)])),
+    );
+    ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("seed full");
+
+    // NULL last_full_scan_at (upgrade) runs full once, then the next pass delta.
+    client
+        .execute(
+            "UPDATE engram_ingest.issue_cursors SET last_full_scan_at = NULL WHERE source_id = $1",
+            &[&source_id],
+        )
+        .expect("emulate upgrade");
+    let routes = Routes::default().get(
+        &github_list_url(),
+        response(200, json!([github_item(1, "open", &[], 0)])),
+    );
+    let IssueIngestOutcome::Applied { cursor, .. } = ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("upgrade full") else {
+        panic!("expected full");
+    };
+    assert_eq!(cursor.poll_mode, "full");
+    assert_eq!(cursor.effective_limit, Some(100));
+
+    let routes = Routes::default()
+        .get(
+            &github_delta_url(),
+            response(200, json!([github_item(1, "open", &[], 0)])),
+        )
+        .get(&github_comments_url(1), response(200, json!([])));
+    let IssueIngestOutcome::Applied { cursor, .. } = ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("delta") else {
+        panic!("expected delta");
+    };
+    assert_eq!(cursor.poll_mode, "delta");
+
+    // The interval alone forces full again.
+    client
+        .execute(
+            "UPDATE engram_ingest.issue_cursors
+                SET last_full_scan_at = now() - interval '2 days' WHERE source_id = $1",
+            &[&source_id],
+        )
+        .expect("age full scan");
+    let routes = Routes::default().get(
+        &github_list_url(),
+        response(200, json!([github_item(1, "open", &[], 0)])),
+    );
+    let IssueIngestOutcome::Applied { cursor, .. } = ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("interval full") else {
+        panic!("expected full");
+    };
+    assert_eq!(cursor.poll_mode, "full");
+}
+
+#[test]
+fn delta_does_not_advance_watermark_on_rate_limit() {
+    let Some((_url, mut client)) = setup_delta_client() else {
+        return;
+    };
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    let routes = Routes::default().get(
+        &github_list_url(),
+        response(200, json!([github_item(1, "open", &[], 0)])),
+    );
+    ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("seed full");
+    let before = load_issue_cursor(&mut client, source_id)
+        .expect("cursor")
+        .expect("row");
+
+    let mut limited = response(429, json!({"message": "rate limited"}));
+    limited
+        .headers
+        .insert("x-ratelimit-remaining".to_string(), "0".to_string());
+    let routes = Routes::default().get(&github_delta_url(), limited);
+    let error = ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect_err("rate limited");
+    assert!(matches!(error, IssueIngestError::Poll(_)));
+    let after = load_issue_cursor(&mut client, source_id)
+        .expect("cursor")
+        .expect("row");
+    assert_eq!(after.last_updated, before.last_updated);
+    assert_eq!(after.status, "error");
+    assert_eq!(after.poll_mode, "delta");
+    assert!(after.page_etags.is_empty());
+
+    // Retry stays in delta.
+    let routes = Routes::default()
+        .get(
+            &github_delta_url(),
+            response(200, json!([github_item(1, "open", &[], 0)])),
+        )
+        .get(&github_comments_url(1), response(200, json!([])));
+    let IssueIngestOutcome::Applied { cursor, .. } = ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("delta retry") else {
+        panic!("expected delta");
+    };
+    assert_eq!(cursor.poll_mode, "delta");
+}
+
+#[test]
+fn limit_or_fingerprint_change_forces_full_and_invalidates_watermark() {
+    let Some((_url, mut client)) = setup_delta_client() else {
+        return;
+    };
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    let routes = Routes::default().get(
+        &github_list_url(),
+        response(200, json!([github_item(1, "open", &[], 0)])),
+    );
+    ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("seed full");
+
+    let mut older = github_item(1, "open", &[], 0);
+    older["updated_at"] = json!("2026-01-01T12:00:00Z");
+    let changed = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 50);
+    let routes = Routes::default().get(&github_list_url_for(50), response(200, json!([older])));
+    let IssueIngestOutcome::Applied { cursor, .. } = ingest_issue_stream(
+        &mut client,
+        source_id,
+        &changed,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("limit full") else {
+        panic!("expected full");
+    };
+    assert_eq!(cursor.poll_mode, "full");
+    assert_eq!(cursor.effective_limit, Some(50));
+    assert_eq!(cursor.last_updated.as_deref(), Some("2026-01-01T12:00:00Z"));
+    assert!(
+        !routes.saw_if_none_match(),
+        "forced full must not replay page ETags"
+    );
+
+    client
+        .execute(
+            "UPDATE engram_ingest.issue_cursors SET fingerprint = 'stale' WHERE source_id = $1",
+            &[&source_id],
+        )
+        .expect("stale fingerprint");
+    let routes = Routes::default().get(
+        &github_list_url_for(50),
+        response(200, json!([github_item(1, "open", &[], 0)])),
+    );
+    let IssueIngestOutcome::Applied { cursor, .. } = ingest_issue_stream(
+        &mut client,
+        source_id,
+        &changed,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("fingerprint full") else {
+        panic!("expected full");
+    };
+    assert_eq!(cursor.poll_mode, "full");
+}
+
+#[test]
+fn page_etags_survive_an_idle_delta_and_clear_after_a_changed_delta() {
+    let Some((_url, mut client)) = setup_delta_client() else {
+        return;
+    };
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    let routes = Routes::default().get(
+        &github_list_url(),
+        response_with_headers(
+            200,
+            json!([github_item(1, "open", &[], 0)]),
+            &[("etag", "\"list-v1\"")],
+        ),
+    );
+    ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("seed full");
+
+    // Idle delta: the boundary item is re-fetched but unchanged, so the full
+    // list cache must survive.
+    let routes = Routes::default()
+        .get(
+            &github_delta_url(),
+            response(200, json!([github_item(1, "open", &[], 0)])),
+        )
+        .get(&github_comments_url(1), response(200, json!([])));
+    let IssueIngestOutcome::Applied { cursor, .. } = ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("idle delta") else {
+        panic!("expected delta");
+    };
+    assert_eq!(cursor.poll_mode, "delta");
+    assert!(
+        !cursor.page_etags.is_empty(),
+        "an unchanged delta must preserve the full-list ETag map"
+    );
+
+    // The next full pass can replay the preserved map.
+    force_full_poll(&mut client, source_id);
+    let routes = Routes::default().etag_304("\"list-v1\"");
+    let IssueIngestOutcome::NotModified { cursor, .. } = ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("full 304") else {
+        panic!("expected not modified");
+    };
+    assert_eq!(cursor.poll_mode, "full");
+    assert!(cursor.last_full_scan_at.is_some());
+
+    // A changed delta invalidates the map so the next full pass gets a body.
+    let routes = Routes::default()
+        .get(
+            &github_delta_url(),
+            response(200, json!([github_item(1, "closed", &[], 0)])),
+        )
+        .get(&github_comments_url(1), response(200, json!([])));
+    let IssueIngestOutcome::Applied { cursor, .. } = ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("changed delta") else {
+        panic!("expected delta");
+    };
+    assert!(cursor.page_etags.is_empty());
+}
+
+#[test]
+fn not_modified_full_advances_the_reconcile_clock() {
+    let Some((_url, mut client)) = setup_delta_client() else {
+        return;
+    };
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    let routes = Routes::default().get(
+        &github_list_url(),
+        response_with_headers(
+            200,
+            json!([github_item(1, "open", &[], 0)]),
+            &[("etag", "\"list-v1\"")],
+        ),
+    );
+    ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("seed full");
+    force_full_poll(&mut client, source_id);
+    let routes = Routes::default().etag_304("\"list-v1\"");
+    let IssueIngestOutcome::NotModified { cursor, .. } = ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("304") else {
+        panic!("expected not modified");
+    };
+    assert_eq!(cursor.poll_mode, "full");
+    assert!(cursor.last_full_scan_at.is_some());
+}
+
+#[test]
+fn migration_v12_backfills_existing_rows() {
+    let Some((_url, mut client)) = setup_delta_client() else {
+        return;
+    };
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    save_issue_cursor(
+        &mut client,
+        source_id,
+        &IssueCursor {
+            status: "ok".to_string(),
+            ..IssueCursor::default()
+        },
+        Utc::now(),
+    )
+    .expect("seed cursor");
+    client
+        .batch_execute(
+            "ALTER TABLE engram_ingest.issue_cursors
+                 DROP CONSTRAINT IF EXISTS issue_cursors_poll_mode_check;
+             ALTER TABLE engram_ingest.issue_cursors
+                 DROP COLUMN poll_mode,
+                 DROP COLUMN last_full_scan_at,
+                 DROP COLUMN last_delta_item_count,
+                 DROP COLUMN effective_limit;
+             DELETE FROM engram_ingest.schema_migrations WHERE version = 12;",
+        )
+        .expect("remove v12 columns");
+    migrate(&mut client).expect("reapply v12");
+    let row = client
+        .query_one(
+            "SELECT poll_mode, last_full_scan_at, last_delta_item_count, effective_limit
+               FROM engram_ingest.issue_cursors WHERE source_id = $1",
+            &[&source_id],
+        )
+        .expect("backfilled row");
+    assert_eq!(row.get::<_, String>(0), "full");
+    assert_eq!(row.get::<_, Option<chrono::DateTime<chrono::Utc>>>(1), None);
+    assert_eq!(row.get::<_, i32>(2), 0);
+    assert_eq!(row.get::<_, Option<i32>>(3), None);
+    let error = client
+        .execute(
+            "UPDATE engram_ingest.issue_cursors SET poll_mode = 'bogus' WHERE source_id = $1",
+            &[&source_id],
+        )
+        .expect_err("CHECK must reject an unknown mode");
+    assert_eq!(error.code().map(|code| code.code()), Some("23514"));
 }

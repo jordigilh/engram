@@ -159,11 +159,16 @@ transcripts, service switch, and Python/CocoIndex removal (#232).
 
 ### Issues
 
-- **Full snapshots, not deltas.** Every poll fetches the whole configured
-  GitHub repo/item-kind or Jira JQL result set, matching Python's
-  `issues_main`. A delta fed to `reconcile` would delete every unchanged issue.
-  Hitting the configured `limit` with more pages left aborts the poll instead of
-  reconciling a truncated snapshot.
+- **Delta and full passes.** GitHub issue/PR streams poll incrementally from a
+  stored `updated_at` watermark once a full pass has established one. A delta
+  applies changed items additively with `deletions_allowed = false`: absence
+  never plans `issue_removed` tombstones, while chunk-level deletes inside a
+  changed item still apply. Full snapshots (cold cursor, fingerprint/limit
+  change, unreadable watermark, or `full_reconcile_interval_seconds`) are the
+  only path that deletes absent items. Jira, discussions and boards remain
+  full-snapshot streams. Hitting the configured `limit` with more pages left
+  aborts the poll instead of reconciling a truncated snapshot; a delta that
+  truncates escalates to full without applying partial data.
 - **Full passes replay every list page by URL and ETag.** `issue_cursors.page_etags`
   stores a canonical `/repos/{owner}/{repo}/...` page URL plus its ETag. A
   provider `Link` using `/repositories/{id}/...` is validated for same origin,

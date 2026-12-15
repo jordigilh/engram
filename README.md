@@ -228,11 +228,16 @@ zvec-grep over per-workspace indexes. The expected improvements:
 | Dimension | Before (batch scripts) | After (current stack) |
 |-----------|----------------------|-----------------------|
 | **Issues coverage** | 500 items (hardcoded cap) | Every configured issue source, paginated |
-| **Issues freshness** | ~24 hours (nightly batch) | 5 minutes (default poll interval) |
+| **Issues freshness** | ~24 hours (nightly batch) | 5 minutes delta poll (default); full reconcile every 24 hours |
 | **Docs freshness** | Manual re-run | Periodic SHA-256 reconciliation (default 5 minutes) |
 | **Code search** | Not available | zvec-grep hybrid lexical + vector search over per-workspace indexes |
 | **Transcript learning** | Nightly batch only | Deterministic detection (regex, zero LLM cost) + on-demand extraction |
 | **Exploration overhead** | Agent greps/globs for context | Recall front-loads synthesized knowledge |
+
+GitHub issue/PR streams poll incrementally with an `updated_at` watermark and
+run a full reconcile every `full_reconcile_interval_seconds` (default 24 hours);
+Jira, discussions and boards still take full snapshots. Full passes remain the
+only path that tombstones items removed from scope.
 
 **How to measure whether it's working:**
 

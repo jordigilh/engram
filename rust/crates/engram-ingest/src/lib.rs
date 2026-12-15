@@ -67,11 +67,13 @@ pub use ids::{chunk_document_id, document_base_id, pathlib_suffix, stable_sectio
 pub use issue_poll::{
     apply_snapshot, comment_sweep_due, ingest_issue_stream, ingest_issue_stream_with_cancel,
     poll_board, poll_board_with_cancel, poll_discussions, poll_discussions_with_cancel,
-    poll_github, poll_github_with_cancel, poll_github_with_comments, poll_issue_stream,
-    poll_issue_stream_with_cancel, poll_jira, poll_jira_with_cancel, revalidate_issue_comments,
-    stream_fingerprint, validate_bank_streams, CommentSweepStats, IssueIngestError,
-    IssueIngestOutcome, IssuePollOutcome, IssuePollStats, IssueProvider, IssueSnapshot,
-    IssueStream, PollError, DEFAULT_GITHUB_API,
+    poll_github, poll_github_with_cancel, poll_github_with_cancel_at, poll_github_with_comments,
+    poll_issue_stream, poll_issue_stream_with_cancel, poll_issue_stream_with_cancel_at, poll_jira,
+    poll_jira_with_cancel, revalidate_issue_comments, stream_fingerprint, validate_bank_streams,
+    CommentSweepStats, IssueIngestError, IssueIngestOutcome, IssuePollOutcome, IssuePollStats,
+    IssueProvider, IssueSnapshot, IssueStream, PollError, PollMode,
+    DEFAULT_FULL_RECONCILE_INTERVAL_SECS, DEFAULT_GITHUB_API, MAX_FULL_RECONCILE_INTERVAL_SECS,
+    MIN_FULL_RECONCILE_INTERVAL_SECS, WATERMARK_SKEW_SECS,
 };
 pub use issues::{
     adf_to_text, issue_document_id, normalize_github_login, plan_github_issue, plan_jira_issue,
@@ -85,8 +87,8 @@ pub use ledger::{
 };
 pub use pdf::{render_pages, render_pdf, PdfError};
 pub use reconcile::{
-    reconcile, reconcile_with_removed_reason, DeleteReason, Reconciliation, ScannedFile,
-    TranscriptWindowMeta,
+    reconcile, reconcile_with_removed_policy, reconcile_with_removed_reason, DeleteReason,
+    Reconciliation, ScannedFile, TranscriptWindowMeta,
 };
 pub use runtime::{PrepareReport, Runtime, RuntimeError, RuntimeHandle, SourceOutcome};
 pub use scan::{scan_source, ScanError, ScanReport};
@@ -108,13 +110,14 @@ pub use store::{
     load_manifest, load_source_revision, load_transcript_watermark,
     load_transcript_watermark_paths, load_transcript_window_owners,
     mark_transcript_invalidation_done, migrate, prune_ingest_events, prune_ingest_events_bounded,
-    record_ingest_event, recover_expired_leases, recover_expired_leases_for_banks,
-    recover_expired_leases_in_bank, recover_expired_leases_outside_banks,
-    redrive_dead_transcript_jobs, refresh_transcript_watermark, save_issue_cursor,
-    sync_issue_comment_rows, upsert_issue_source, upsert_source, ApplySummary, ClaimedJob,
-    DrainCounts, FailDisposition, IssueCommentRow, IssueCursor, PendingInvalidation,
-    RecoveryReport, StoreError, TranscriptWatermark, TranscriptWatermarkUpdate,
-    AUDIT_PRUNE_BATCH_SIZE, AUDIT_PRUNE_RUNTIME_MAX_BATCHES, RECOVERY_BATCH,
+    record_ingest_event, record_issue_cursor_error, recover_expired_leases,
+    recover_expired_leases_for_banks, recover_expired_leases_in_bank,
+    recover_expired_leases_outside_banks, redrive_dead_transcript_jobs,
+    refresh_transcript_watermark, save_issue_cursor, sync_issue_comment_rows, upsert_issue_source,
+    upsert_source, ApplySummary, ClaimedJob, DrainCounts, FailDisposition, IssueCommentRow,
+    IssueCursor, PendingInvalidation, RecoveryReport, StoreError, TranscriptWatermark,
+    TranscriptWatermarkUpdate, AUDIT_PRUNE_BATCH_SIZE, AUDIT_PRUNE_RUNTIME_MAX_BATCHES,
+    RECOVERY_BATCH,
 };
 pub use synthesis::{
     analyze, split_sentences, synthesize_document, Analysis, Stats, Synthesis, SynthesisError,

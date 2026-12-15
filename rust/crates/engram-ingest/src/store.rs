@@ -90,6 +90,10 @@ pub struct ApplySummary {
     pub deleted_chunks: usize,
     pub tombstoned_files: usize,
     pub jobs_created: usize,
+    /// Item classification for audit metrics.
+    pub created_files: usize,
+    pub updated_files: usize,
+    pub unchanged_files: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -175,6 +179,10 @@ pub fn migrate(client: &mut Client) -> Result<(), StoreError> {
         ("issue_cursors", "page_etags"),
         ("issue_cursors", "last_comment_sweep_at"),
         ("issue_cursors", "state_revision"),
+        ("issue_cursors", "poll_mode"),
+        ("issue_cursors", "last_full_scan_at"),
+        ("issue_cursors", "last_delta_item_count"),
+        ("issue_cursors", "effective_limit"),
         ("issue_comment_etags", "source_id"),
         ("issue_comment_etags", "item_key"),
         ("issue_comment_etags", "fingerprint"),
@@ -218,6 +226,7 @@ pub fn migrate(client: &mut Client) -> Result<(), StoreError> {
         ("tombstones", "tombstones_reason_check"),
         ("jobs", "jobs_bank_id_format"),
         ("tombstones", "tombstones_generation_key"),
+        ("issue_cursors", "issue_cursors_poll_mode_check"),
     ] {
         let exists: bool = client
             .query_one(
@@ -821,6 +830,9 @@ pub fn apply_reconciliation(
         deleted_chunks: reconciliation.deletes.len(),
         tombstoned_files: reconciliation.removed_files.len(),
         jobs_created: 0,
+        created_files: 0,
+        updated_files: 0,
+        unchanged_files: reconciliation.stats.unchanged_files,
     };
 
     for file in &reconciliation.retain {
@@ -1590,7 +1602,7 @@ pub fn fail_job(
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssueCursor {
     pub etag: Option<String>,
     pub fingerprint: Option<String>,
@@ -1606,6 +1618,35 @@ pub struct IssueCursor {
     /// Last time a full pass or comment revalidation sweep refreshed comment
     /// state. `None` makes the sweep due immediately.
     pub last_comment_sweep_at: Option<DateTime<Utc>>,
+    /// `delta` or `full`; the default is `full` so a cursor created on an
+    /// error path satisfies the migration CHECK.
+    pub poll_mode: String,
+    /// NULL forces the next pass to be full (for example after upgrade).
+    pub last_full_scan_at: Option<DateTime<Utc>>,
+    pub last_delta_item_count: i32,
+    /// The stream limit observed by the last pass; a mismatch forces full.
+    pub effective_limit: Option<i32>,
+}
+
+impl Default for IssueCursor {
+    fn default() -> Self {
+        Self {
+            etag: None,
+            fingerprint: None,
+            last_updated: None,
+            last_polled_at: None,
+            item_count: 0,
+            page_count: 0,
+            last_error: None,
+            status: "idle".to_string(),
+            page_etags: BTreeMap::new(),
+            last_comment_sweep_at: None,
+            poll_mode: "full".to_string(),
+            last_full_scan_at: None,
+            last_delta_item_count: 0,
+            effective_limit: None,
+        }
+    }
 }
 
 /// One item's conditional comment state. The payload is the raw comment array
@@ -1626,7 +1667,8 @@ pub fn load_issue_cursor(
 ) -> Result<Option<IssueCursor>, StoreError> {
     let row = client.query_opt(
         "SELECT etag, fingerprint, last_updated, last_polled_at, item_count, page_count, last_error, status,
-                page_etags, last_comment_sweep_at
+                page_etags, last_comment_sweep_at,
+                poll_mode, last_full_scan_at, last_delta_item_count, effective_limit
            FROM engram_ingest.issue_cursors
           WHERE source_id = $1",
         &[&source_id],
@@ -1646,6 +1688,10 @@ pub fn load_issue_cursor(
             page_etags: json_string_map(row.get::<_, Value>(8), "issue_cursors.page_etags")
                 .unwrap_or_default(),
             last_comment_sweep_at: row.get(9),
+            poll_mode: row.get(10),
+            last_full_scan_at: row.get(11),
+            last_delta_item_count: row.get(12),
+            effective_limit: row.get(13),
         })
     })
     .transpose()
@@ -1670,8 +1716,9 @@ pub fn save_issue_cursor(
     client.execute(
         "INSERT INTO engram_ingest.issue_cursors
              (source_id, etag, fingerprint, last_updated, last_polled_at, item_count, page_count, last_error, status,
-              page_etags, last_comment_sweep_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+              page_etags, last_comment_sweep_at,
+              poll_mode, last_full_scan_at, last_delta_item_count, effective_limit, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
          ON CONFLICT (source_id) DO UPDATE SET
              etag = EXCLUDED.etag,
              fingerprint = EXCLUDED.fingerprint,
@@ -1683,6 +1730,10 @@ pub fn save_issue_cursor(
              status = EXCLUDED.status,
              page_etags = EXCLUDED.page_etags,
              last_comment_sweep_at = EXCLUDED.last_comment_sweep_at,
+             poll_mode = EXCLUDED.poll_mode,
+             last_full_scan_at = EXCLUDED.last_full_scan_at,
+             last_delta_item_count = EXCLUDED.last_delta_item_count,
+             effective_limit = EXCLUDED.effective_limit,
              state_revision = engram_ingest.issue_cursors.state_revision + 1,
              updated_at = EXCLUDED.updated_at",
         &[
@@ -1697,9 +1748,54 @@ pub fn save_issue_cursor(
             &cursor.status,
             &json_object(&cursor.page_etags),
             &cursor.last_comment_sweep_at,
+            &cursor.poll_mode,
+            &cursor.last_full_scan_at,
+            &cursor.last_delta_item_count,
+            &cursor.effective_limit,
             &now,
         ],
     )?;
+    Ok(())
+}
+
+/// Record a failed pass without rewriting cursor fields another run may have
+/// advanced. A stale failure write must never move the watermark, page ETags or
+/// `last_full_scan_at` backward.
+pub fn record_issue_cursor_error(
+    client: &mut Client,
+    source_id: i64,
+    now: DateTime<Utc>,
+    error: &str,
+    attempted_mode: &str,
+    clear_conditional_cache: bool,
+) -> Result<(), StoreError> {
+    let updated = client.execute(
+        "UPDATE engram_ingest.issue_cursors
+            SET status = 'error', last_error = $2, last_polled_at = $3,
+                poll_mode = $4,
+                etag = CASE WHEN $5 THEN NULL ELSE etag END,
+                page_etags = CASE WHEN $5 THEN '{}'::jsonb ELSE page_etags END,
+                updated_at = $3
+          WHERE source_id = $1",
+        &[
+            &source_id,
+            &error,
+            &now,
+            &attempted_mode,
+            &clear_conditional_cache,
+        ],
+    )?;
+    if updated == 0 {
+        let cursor = IssueCursor {
+            etag: None,
+            status: "error".to_string(),
+            last_error: Some(error.to_string()),
+            last_polled_at: Some(now),
+            poll_mode: attempted_mode.to_string(),
+            ..IssueCursor::default()
+        };
+        save_issue_cursor(client, source_id, &cursor, now)?;
+    }
     Ok(())
 }
 
@@ -2414,7 +2510,7 @@ mod tests {
             .all(|pair| pair[0].version < pair[1].version));
         assert_eq!(
             MIGRATIONS.last().map(|migration| migration.version),
-            Some(11)
+            Some(12)
         );
     }
 

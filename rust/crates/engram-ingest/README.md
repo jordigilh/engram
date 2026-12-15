@@ -183,7 +183,9 @@ transcripts, service switch, and Python/CocoIndex removal (#232).
   stored comment pages, fetches only changed items kind-aware (`/pulls/{n}` for
   PRs, `/issues/{n}` for issues), applies with `deletions_allowed = false`, and
   never plans `issue_removed`, changes `item_count`, or advances full-pass state.
-  A 404/410 prunes that item's row and logs `gone` without failing the stream.
+  A 404/410 on the item prunes its row and logs `gone`; a gone comment page
+  keeps the last known row, forces a sweep retry, and never deletes indexed
+  comments. Neither fails the stream.
 - **Conditional state is invalidated safely.** `page_etags` is cleared before a
   snapshot is applied and on a failed/truncated pass. `limit` is part of
   `stream_fingerprint`, so changing it invalidates list ETags, comment rows, and

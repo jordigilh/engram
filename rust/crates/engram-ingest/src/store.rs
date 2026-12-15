@@ -1764,7 +1764,8 @@ pub fn load_issue_comment_rows(
     client: &mut Client,
     source_id: i64,
 ) -> Result<Vec<IssueCommentRow>, StoreError> {
-    client
+    let mut invalid = Vec::new();
+    let rows = client
         .query(
             "SELECT item_key, fingerprint, page_etags, payload, comment_count
                FROM engram_ingest.issue_comment_etags
@@ -1773,23 +1774,33 @@ pub fn load_issue_comment_rows(
             &[&source_id],
         )?
         .into_iter()
-        .map(|row| {
+        .filter_map(|row| {
+            let item_key: String = row.get(0);
             let payload = row.get::<_, Value>(3);
-            let payload = payload.as_array().cloned().ok_or_else(|| {
-                StoreError::InvalidState(format!(
-                    "issue_comment_etags.payload for {:?} is not a JSON array",
-                    row.get::<_, String>(0)
-                ))
-            })?;
-            Ok(IssueCommentRow {
-                item_key: row.get(0),
+            let Some(payload) = payload.as_array().cloned() else {
+                invalid.push(item_key);
+                return None;
+            };
+            let Ok(page_etags) = json_string_map(row.get(2), "issue_comment_etags.page_etags")
+            else {
+                invalid.push(item_key);
+                return None;
+            };
+            Some(IssueCommentRow {
+                item_key,
                 fingerprint: row.get(1),
-                page_etags: json_string_map(row.get(2), "issue_comment_etags.page_etags")?,
+                page_etags,
                 payload,
                 comment_count: row.get(4),
             })
         })
-        .collect()
+        .collect();
+    if !invalid.is_empty() {
+        // A corrupt row is a cache miss, not a stream failure. Prune it so the
+        // next complete pass rewrites it.
+        delete_issue_comment_rows(client, source_id, &invalid)?;
+    }
+    Ok(rows)
 }
 
 pub fn save_issue_comment_rows(

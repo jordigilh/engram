@@ -1473,20 +1473,98 @@ fn concurrent_full_poll_wins_over_a_blocked_sweep_write() {
     )
     .expect("seed");
 
-    // Hold the cursor lock so the sweep blocks after reading the old token.
-    let mut transaction = client.transaction().expect("transaction");
-    transaction
-        .query_one(
-            "SELECT state_revision FROM engram_ingest.issue_cursors
-              WHERE source_id = $1 FOR UPDATE",
-            &[&source_id],
+    // Deterministic synchronization: a trigger pauses the real full poll while
+    // it holds the cursor row lock, notifies the test, and then waits on an
+    // advisory lock. The sweep starts, captures the old token, and blocks on the
+    // same cursor row. Releasing the advisory lock lets the poll commit first.
+    client
+        .batch_execute(
+            "CREATE OR REPLACE FUNCTION engram_ingest.test_pause_poll()
+             RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF current_setting('application_name') = 'test-poll'
+                    AND coalesce(current_setting('engram.test_poll_paused', true), '') <> 'on'
+                 THEN
+                     PERFORM set_config('engram.test_poll_paused', 'on', false);
+                     PERFORM pg_advisory_lock(111222333);
+                     PERFORM pg_advisory_xact_lock(987654321);
+                 END IF;
+                 RETURN NEW;
+             END $$;
+             DROP TRIGGER IF EXISTS test_pause_poll ON engram_ingest.issue_cursors;
+             CREATE TRIGGER test_pause_poll BEFORE UPDATE ON engram_ingest.issue_cursors
+                 FOR EACH ROW EXECUTE FUNCTION engram_ingest.test_pause_poll();",
         )
-        .expect("cursor lock");
+        .expect("pause trigger");
+
+    let mut observer = connect(&url).expect("observer");
+    observer
+        .execute("SELECT pg_advisory_lock(987654321)", &[])
+        .expect("observer lock");
+
+    let thread_url = url.clone();
+    let thread_stream = stream.clone();
+    let poll = std::thread::spawn(move || {
+        let mut poll_client = connect(&thread_url).expect("poll connect");
+        poll_client
+            .execute("SET application_name = 'test-poll'", &[])
+            .expect("poll name");
+        let routes = Routes::default()
+            .get(
+                &github_list_url(),
+                response_with_headers(
+                    200,
+                    json!([github_item(1, "open", &[], 1)]),
+                    &[("etag", "\"list-v2\"")],
+                ),
+            )
+            .get(
+                &github_comments_url(1),
+                response_with_headers(
+                    200,
+                    json!([{
+                        "id": 9,
+                        "body": "The newer comment body.",
+                        "author_association": "MEMBER",
+                        "user": {"login": "alice"}
+                    }]),
+                    &[("etag", "\"comments-v2\"")],
+                ),
+            );
+        ingest_issue_stream(
+            &mut poll_client,
+            source_id,
+            &thread_stream,
+            &routes,
+            "token",
+            Utc::now(),
+        )
+        .expect("full poll")
+    });
+
+    loop {
+        let paused: bool = observer
+            .query_one(
+                "SELECT EXISTS (
+                     SELECT 1 FROM pg_locks
+                      WHERE locktype = 'advisory' AND objid = 111222333)",
+                &[],
+            )
+            .expect("poll pause state")
+            .get(0);
+        if paused {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     let thread_url = url.clone();
     let thread_stream = stream.clone();
     let sweep = std::thread::spawn(move || {
         let mut sweep_client = connect(&thread_url).expect("sweep connect");
+        sweep_client
+            .execute("SET application_name = 'test-sweep'", &[])
+            .expect("sweep name");
         let transport = Routes::default().etag_304("\"comments-v1\"");
         revalidate_issue_comments(
             &mut sweep_client,
@@ -1501,39 +1579,28 @@ fn concurrent_full_poll_wins_over_a_blocked_sweep_write() {
         .expect("sweep result")
     });
 
-    // Let the sweep capture the old token and block on the cursor lock, then
-    // commit a newer full-poll state. The sweep must observe the token change
-    // and leave the newer ETags and comment row untouched.
-    std::thread::sleep(Duration::from_millis(300));
-    transaction
-        .execute(
-            "UPDATE engram_ingest.issue_comment_etags
-                SET payload = $2, updated_at = now()
-              WHERE source_id = $1 AND item_key = 'issue:1'",
-            &[
-                &source_id,
-                &json!([{
-                    "id": 9,
-                    "body": "The newer comment body.",
-                    "author_association": "MEMBER",
-                    "user": {"login": "alice"}
-                }]),
-            ],
-        )
-        .expect("newer row");
-    transaction
-        .execute(
-            "UPDATE engram_ingest.issue_cursors
-                SET page_etags = $2, state_revision = state_revision + 1, updated_at = now()
-              WHERE source_id = $1",
-            &[
-                &source_id,
-                &json!({"https://api.github.com/repos/org/repo/issues/1/comments?per_page=100": "\"newer\""}),
-            ],
-        )
-        .expect("newer cursor");
-    transaction.commit().expect("commit");
+    // Wait until the sweep is actually blocked on the poll's cursor row lock.
+    loop {
+        let waiting: bool = observer
+            .query_one(
+                "SELECT EXISTS (
+                     SELECT 1 FROM pg_stat_activity
+                      WHERE application_name = 'test-sweep'
+                        AND wait_event_type = 'Lock')",
+                &[],
+            )
+            .expect("sweep lock state")
+            .get(0);
+        if waiting {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    observer
+        .execute("SELECT pg_advisory_unlock(987654321)", &[])
+        .expect("release poll");
 
+    poll.join().expect("poll join");
     let stats = sweep.join().expect("sweep join");
     assert!(stats.stale_skipped >= 1);
     let rows = load_issue_comment_rows(&mut client, source_id).expect("rows");
@@ -1541,7 +1608,18 @@ fn concurrent_full_poll_wins_over_a_blocked_sweep_write() {
     let cursor = load_issue_cursor(&mut client, source_id)
         .expect("cursor")
         .expect("row");
-    assert!(cursor.page_etags.values().any(|etag| etag == "\"newer\""));
+    assert!(cursor.page_etags.values().any(|etag| etag == "\"list-v2\""));
+    assert!(rows[0]
+        .page_etags
+        .values()
+        .any(|etag| etag == "\"comments-v2\""));
+
+    observer
+        .batch_execute(
+            "DROP TRIGGER IF EXISTS test_pause_poll ON engram_ingest.issue_cursors;
+             DROP FUNCTION IF EXISTS engram_ingest.test_pause_poll();",
+        )
+        .expect("cleanup trigger");
 }
 
 #[test]

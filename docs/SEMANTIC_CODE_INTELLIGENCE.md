@@ -441,20 +441,16 @@ retained as migration history.
 The primary URL defaults to `http://127.0.0.1:7999/mcp` and can be overridden
 with `ZVEC_GREP_MCP_URL`. Historical shadow URL `http://127.0.0.1:8891/mcp`
 and `COCOINDEX_MCP_URL` no longer have a live service behind them.
-The URL is an HTTP listener, not an executable path. On macOS, the
-`io.vectorize.zvec-grep` LaunchAgent runs the published multi-architecture Rust
-image through `scripts/run-zvec-grep-container.sh`; `zg` remains bound to
-loopback inside the container and a namespace-local bridge exposes only host
-`127.0.0.1:7999`. The native gateway continues to use
-`http://127.0.0.1:7999/mcp`. The image contains the matching Linux
-`libzvec_c_api.so` and Jieba dictionaries, so the host's macOS library path is
-not used by this backend. The container wrapper requires an explicit
-`ZVEC_GREP_WORKSPACE_ROOTS` allowlist and bind-mounts only those configured
-parents, plus the exact macOS per-user `.../T/opencode` subtree used by
-OpenCode temporary worktrees. macOS uses `getconf DARWIN_USER_TEMP_DIR`; other
-hosts must use the explicit `ZVEC_GREP_OPENCODE_TEMP_ROOT` override. It never
-falls back to mounting the whole home directory or a temp parent; the override
-is restricted to that same exact `opencode` directory.
+The URL is an HTTP listener, not an executable path. On macOS the
+`io.vectorize.zvec-grep-native` LaunchAgent runs `~/.local/zvec-grep-native/bin/zg`
+directly and binds host `127.0.0.1:7999`; `INSTALL.md` installs and verifies it
+with `engram-zvec-grep-native`. The gateway continues to use
+`http://127.0.0.1:7999/mcp`. There is no container runtime on this path: `zg`
+resolves its own `libzvec_c_api.dylib` and Jieba dictionaries from its install
+prefix and indexes this host's workspaces directly, so a second deployment
+shape cannot claim the same loopback port. A local macOS build may enable zg's
+`mlx` feature (Apple GPU embeddings); that is a build-time choice of the same
+native binary, not another service.
 The comparison log is `~/.engram/logs/zvec-cocoindex-shadow.jsonl`. It records
 the canonical root, branch, commit, dirty state, per-backend latency, and
 redacted query/response metadata; source/query content is not persisted. A

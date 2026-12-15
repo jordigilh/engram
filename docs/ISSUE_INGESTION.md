@@ -23,9 +23,10 @@ does not reliably move a list ETag or `updated_at`. `comment_revalidate_interval
 (default 21600, minimum 900) bounds comment staleness: stored comment pages are
 replayed, a full trailing page is probed with `page=last+1`, and only changed
 items are refetched kind-aware (`/pulls/{n}` for PRs, `/issues/{n}` for issues).
-The sweep applies additively with `deletions_allowed = false`; a 404/410 prunes
-that item's comment row and logs `gone` without failing the stream or planning
-document deletes. It runs in both full and delta modes, and a completed full
+The sweep applies additively with `deletions_allowed = false`; a 404/410 on the
+item prunes its comment row and logs `gone`, while a gone comment page keeps the
+last known row and forces a retry. Neither fails the stream or plans document
+deletes. It runs in both full and delta modes, and a completed full
 pass resets `issue_cursors.last_comment_sweep_at`.
 
 ## Configure the streams

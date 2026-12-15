@@ -1001,10 +1001,13 @@ pub(crate) fn poll_github_with_state(
     let mut plans = Vec::new();
     let mut comment_rows_out = Vec::new();
     let mut comment_row_keys = BTreeSet::new();
-    let mut had_gone = false;
     let comment_rows_by_key: BTreeMap<(&str, &str), &IssueCommentRow> = comment_rows
         .iter()
         .map(|row| ((row.item_key.as_str(), row.fingerprint.as_str()), row))
+        .collect();
+    let comment_rows_by_item: BTreeMap<&str, &IssueCommentRow> = comment_rows
+        .iter()
+        .map(|row| (row.item_key.as_str(), row))
         .collect();
     for item in items.iter() {
         check_cancel(cancel)?;
@@ -1074,15 +1077,32 @@ pub(crate) fn poll_github_with_state(
                     // invalid row, and force the next pass to rebuild instead of
                     // 304-ing the list cache and never repairing the item.
                     eprintln!(
-                        "engram-ingest: {repo}#{number}: comment state gone; pruning cached row"
+                        "engram-ingest: {repo}#{number}: comment state gone; keeping cached \
+                         comments, forcing a sweep retry"
                     );
-                    had_gone = true;
                     stats.comments_gone += 1;
-                    // Keep the last known comments indexed until a successful
-                    // fetch replaces them. The cleared list cache still forces
-                    // the next pass to rebuild.
-                    comment_row_keys.insert(item_key);
-                    row.map(|row| row.payload.clone()).unwrap_or_default()
+                    // Keep the last known comments indexed. Rewriting the row
+                    // with no page ETags makes the sweep retry this item
+                    // unconditionally without disabling list replay.
+                    let previous =
+                        row.or_else(|| comment_rows_by_item.get(item_key.as_str()).copied());
+                    if let Some(previous) = previous {
+                        comment_row_keys.insert(item_key.clone());
+                        comment_rows_out.push(IssueCommentRow {
+                            item_key: item_key.clone(),
+                            fingerprint: fingerprint.clone(),
+                            page_etags: BTreeMap::new(),
+                            payload: previous.payload.clone(),
+                            comment_count: if is_pr {
+                                None
+                            } else {
+                                item_comment_count.or(previous.comment_count)
+                            },
+                        });
+                        previous.payload.clone()
+                    } else {
+                        Vec::new()
+                    }
                 }
             }
         };
@@ -1096,9 +1116,10 @@ pub(crate) fn poll_github_with_state(
         )?);
     }
 
-    // A gone comment page, or a delta-mode pass, must not seed a cache that a
-    // later full pass could replay as an all-304 no-op.
-    if had_gone || !allow_page_etags {
+    // A delta-mode pass must not seed a cache that a later full pass could
+    // replay as an all-304 no-op. Comment-page 404s are handled by rewriting
+    // that item's row with no page ETags, so the sweep retries it.
+    if !allow_page_etags {
         page_etags.clear();
     }
     stats.items_changed = plans.len();
@@ -1399,7 +1420,7 @@ fn github_comments_conditional(
                     .unwrap_or(1);
                 let probe = format!(
                     "{base_url}?per_page={GITHUB_PAGE_SIZE}&page={}",
-                    last_page + 1
+                    last_page.saturating_add(1)
                 );
                 check_cancel(cancel)?;
                 stats.comments_requested += 1;
@@ -2688,7 +2709,7 @@ fn plan_comment_revalidation(
                             .unwrap_or(1);
                         let probe = format!(
                             "{comments_root}/{number}/comments?per_page={GITHUB_PAGE_SIZE}&page={}",
-                            last_page + 1
+                            last_page.saturating_add(1)
                         );
                         check_cancel(cancel)?;
                         plan.stats.requests.comments_requested += 1;
@@ -4914,9 +4935,16 @@ mod tests {
             .iter()
             .any(|call| call.content.contains("The previously stored comment body.")));
         assert!(
-            snapshot.page_etags.is_empty(),
-            "a gone comment page must force the next list rebuild"
+            !snapshot.page_etags.is_empty(),
+            "a comment-page 404 must not disable list replay"
         );
+        let row = snapshot
+            .comment_rows
+            .iter()
+            .find(|row| row.item_key == "issue:1")
+            .expect("kept row is rewritten");
+        assert!(row.page_etags.is_empty(), "the sweep must retry it");
+        assert_eq!(row.payload.len(), 1);
     }
 
     #[test]

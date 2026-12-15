@@ -165,7 +165,9 @@ transcripts, service switch, and Python/CocoIndex removal (#232).
   never plans `issue_removed` tombstones, while chunk-level deletes inside a
   changed item still apply. Full snapshots (cold cursor, fingerprint/limit
   change, unreadable watermark, or `full_reconcile_interval_seconds`) are the
-  only path that deletes absent items. Jira, discussions and boards remain
+  only path that deletes absent items. That interval is a reconciliation
+  eligibility interval, not a hard deletion bound: scan scheduling, execution
+  time and failed passes add delay. Jira, discussions and boards remain
   full-snapshot streams. Hitting the configured `limit` with more pages left
   aborts the poll instead of reconciling a truncated snapshot; a delta that
   truncates escalates to full without applying partial data.

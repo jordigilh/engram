@@ -91,7 +91,7 @@ fn record_issue_metric(metric: &str, stream: &IssueStream, outcome: &str, count:
     let key = (
         metric.to_string(),
         stream.provider.as_str().to_string(),
-        stream.identity(),
+        format!("{}:{}", stream.bank_id, stream.identity()),
         outcome.to_string(),
     );
     *issue_metrics()
@@ -130,7 +130,7 @@ pub fn record_issue_pass(
     updated: u64,
     unchanged: u64,
 ) {
-    let identity = stream.identity();
+    let identity = format!("{}:{}", stream.bank_id, stream.identity());
     {
         let mut metrics = issue_pass_metrics().lock().expect("issue pass metrics");
         *metrics
@@ -1141,11 +1141,20 @@ pub(crate) fn poll_github_with_state(
         let page: Vec<Value> = serde_json::from_slice(&response.body)
             .map_err(|error| PollError::Invalid(error.to_string()))?;
         for item in &page {
-            if let Some(updated) = item.get("updated_at").and_then(Value::as_str) {
-                last_updated = Some(match last_updated {
-                    Some(current) if current.as_str() >= updated => current,
-                    _ => updated.to_string(),
-                });
+            if let Some(updated) = item
+                .get("updated_at")
+                .and_then(Value::as_str)
+                .and_then(parse_timestamp)
+            {
+                // Reject future timestamps before taking the maximum so a
+                // valid past observation is not lost (SI-10).
+                if updated <= Utc::now() + watermark_skew() {
+                    let observed = last_updated
+                        .as_deref()
+                        .and_then(parse_timestamp)
+                        .map_or(updated, |current| current.max(updated));
+                    last_updated = Some(format_timestamp(observed));
+                }
             }
             if is_pr_stream || item.get("pull_request").is_none() {
                 matched_count += 1;
@@ -1728,6 +1737,21 @@ fn poll_github_delta(
             Err(error) => return Err(error),
         }
     };
+
+    if !stable {
+        // A partial unstable delta must not be applied; fetch the complete
+        // snapshot instead.
+        return escalate_delta_to_full(
+            transport,
+            token,
+            api_base,
+            stream,
+            cursor,
+            comment_rows,
+            now,
+            cancel,
+        );
+    }
 
     let (plans, comment_rows_out, comment_row_keys) = plan_github_items(
         transport,
@@ -3364,10 +3388,12 @@ pub fn apply_snapshot(
             summary.unchanged_files = reconciliation.stats.unchanged_files;
             let mut created = 0;
             let mut updated = 0;
-            for file in &reconciliation.retain {
-                match manifest.documents.get(&file.relative_path) {
-                    Some(document) if document.state == RecordState::Active => updated += 1,
-                    _ => created += 1,
+            if summary.retained_files > 0 {
+                for file in &reconciliation.retain {
+                    match manifest.documents.get(&file.relative_path) {
+                        Some(document) if document.state == RecordState::Active => updated += 1,
+                        _ => created += 1,
+                    }
                 }
             }
             summary.created_files = created;
@@ -6725,26 +6751,36 @@ mod tests {
     }
 
     #[test]
-    fn multi_page_delta_keeps_the_previous_watermark() {
+    fn unstable_multi_page_delta_escalates_to_full() {
         let now = at("2026-01-02T01:00:00Z");
         let cursor = cursor_for(&stream(), "2026-01-02T00:00:00Z", 10);
+        let delta_link = "<https://api.github.com/repos/org/repo/issues?state=all&per_page=100&sort=updated&direction=desc&since=2026-01-01T23:59:00Z&page=2>; rel=\"next\"";
+        let full_link = "<https://api.github.com/repos/org/repo/issues?state=all&per_page=100&sort=created&direction=desc&page=2>; rel=\"next\"";
         let mut first = response(200, json!([github_item(1, "2026-01-02T00:10:00Z")]));
-        first.headers.insert(
-            "link".to_string(),
-            "<https://api.github.com/repos/org/repo/issues?state=all&per_page=100&sort=updated&direction=desc&since=2026-01-01T23:59:00Z&page=2>; rel=\"next\"".to_string(),
-        );
+        first
+            .headers
+            .insert("link".to_string(), delta_link.to_string());
         let mut first_again = response(200, json!([github_item(1, "2026-01-02T00:10:00Z")]));
-        first_again.headers.insert(
-            "link".to_string(),
-            "<https://api.github.com/repos/org/repo/issues?state=all&per_page=100&sort=updated&direction=desc&since=2026-01-01T23:59:00Z&page=2>; rel=\"next\"".to_string(),
-        );
+        first_again
+            .headers
+            .insert("link".to_string(), delta_link.to_string());
+        let mut full_one = response(200, json!([github_item(1, "2026-01-02T00:10:00Z")]));
+        full_one
+            .headers
+            .insert("link".to_string(), full_link.to_string());
+        let mut full_one_again = response(200, json!([github_item(1, "2026-01-02T00:10:00Z")]));
+        full_one_again
+            .headers
+            .insert("link".to_string(), full_link.to_string());
         let transport = ScriptedTransport::new(vec![
             first,
             response(200, json!([github_item(2, "2026-01-02T00:05:00Z")])),
             first_again,
             response(200, json!([github_item(3, "2026-01-02T00:05:00Z")])),
-            empty_comments(),
-            empty_comments(),
+            full_one,
+            response(200, json!([github_item(2, "2026-01-02T00:05:00Z")])),
+            full_one_again,
+            response(200, json!([github_item(2, "2026-01-02T00:05:00Z")])),
         ]);
         let IssuePollOutcome::Snapshot(snapshot) = poll_github_with_cancel_at(
             &transport,
@@ -6756,14 +6792,15 @@ mod tests {
             now,
         )
         .unwrap() else {
-            panic!("expected a delta snapshot");
+            panic!("expected a full snapshot");
         };
-        assert_eq!(snapshot.page_count, 2);
-        assert_eq!(snapshot.item_count, 2);
+        assert_eq!(snapshot.mode, PollMode::Full);
+        assert!(snapshot.deletions_allowed);
+        assert_eq!(snapshot.plans.len(), 2);
         assert_eq!(
             snapshot.last_updated.as_deref(),
-            Some("2026-01-02T00:00:00Z"),
-            "an unstable multi-page delta must not advance the watermark"
+            Some("2026-01-02T00:10:00Z"),
+            "the escalated stable full advances normally"
         );
     }
 

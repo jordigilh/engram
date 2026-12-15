@@ -38,10 +38,10 @@ use crate::issues::{
 use crate::ledger::{RecordState, SourceRecord, ISSUE_LAYOUT_VERSION};
 use crate::reconcile::{reconcile_with_removed_policy, DeleteReason, Reconciliation, ScannedFile};
 use crate::store::{
-    apply_comment_sweep_state, apply_reconciliation, load_issue_comment_rows, load_issue_cursor,
-    load_issue_state_revision, load_manifest, load_source_revision, record_issue_cursor_error,
-    save_issue_cursor, sync_issue_comment_rows, ApplySummary, IssueCommentRow, IssueCursor,
-    StoreError,
+    apply_comment_sweep_state, apply_reconciliation, invalidate_issue_cursor_caches,
+    load_issue_comment_rows, load_issue_cursor, load_issue_state_revision, load_manifest,
+    load_source_revision, record_issue_cursor_error, save_issue_cursor, sync_issue_comment_rows,
+    ApplySummary, IssueCommentRow, IssueCursor, StoreError,
 };
 
 pub const DEFAULT_GITHUB_API: &str = "https://api.github.com";
@@ -243,15 +243,6 @@ pub fn issue_prometheus_metrics() -> String {
     output
 }
 
-#[cfg(test)]
-fn reset_issue_metrics() {
-    issue_metrics().lock().expect("issue metrics").clear();
-    issue_pass_metrics()
-        .lock()
-        .expect("issue pass metrics")
-        .clear();
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum PollError {
     #[error("HTTP transport failed: {0}")]
@@ -268,8 +259,32 @@ pub enum PollError {
     Unstable(String),
     #[error("poll cancelled by the caller")]
     Cancelled,
+    /// An attempted operation (for example a delta that escalated to full)
+    /// failed. The mode lets the caller record what it actually tried.
+    #[error("{error}")]
+    Attempted {
+        mode: PollMode,
+        error: Box<PollError>,
+    },
     #[error(transparent)]
     Issue(#[from] IssueError),
+}
+
+impl PollError {
+    pub fn attempted_mode(&self) -> Option<PollMode> {
+        match self {
+            Self::Attempted { mode, .. } => Some(*mode),
+            _ => None,
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        match self {
+            Self::Cancelled => true,
+            Self::Attempted { error, .. } => error.is_cancelled(),
+            _ => false,
+        }
+    }
 }
 
 impl PollError {
@@ -277,6 +292,7 @@ impl PollError {
         match self {
             Self::Transport(_) | Self::RateLimited { .. } | Self::Unstable(_) => true,
             Self::Http { status, .. } => *status >= 500,
+            Self::Attempted { error, .. } => error.is_transient(),
             _ => false,
         }
     }
@@ -284,6 +300,7 @@ impl PollError {
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
             Self::RateLimited { retry_after } => *retry_after,
+            Self::Attempted { error, .. } => error.retry_after(),
             _ => None,
         }
     }
@@ -1552,6 +1569,13 @@ pub(crate) fn github_poll_decision(
             }
         },
     }
+    if cursor.status == "error" && cursor.poll_mode == PollMode::Full.as_str() {
+        // Retry the full operation that failed (for example a delta that
+        // escalated). The interval full is not starved because a successful
+        // retry clears the error status.
+        force_full = true;
+        allow_page_etags = false;
+    }
     GithubPollDecision {
         mode: if force_full {
             PollMode::Full
@@ -1974,7 +1998,7 @@ fn escalate_delta_to_full(
 ) -> Result<IssuePollOutcome, PollError> {
     // A truncated or malformed delta is never partially applied: fetch the
     // complete snapshot instead, with page-ETag replay disabled.
-    let mut outcome = poll_github_with_state(
+    let mut outcome = match poll_github_with_state(
         transport,
         token,
         api_base,
@@ -1984,7 +2008,16 @@ fn escalate_delta_to_full(
         false,
         now,
         cancel,
-    )?;
+    ) {
+        Ok(outcome) => outcome,
+        Err(PollError::Cancelled) => return Err(PollError::Cancelled),
+        Err(error) => {
+            return Err(PollError::Attempted {
+                mode: PollMode::Full,
+                error: Box::new(error),
+            })
+        }
+    };
     if let IssuePollOutcome::Snapshot(snapshot) = &mut outcome {
         snapshot.mode = PollMode::Full;
         // The escalation path bypasses the normal Full arm's merge; apply the
@@ -3271,6 +3304,7 @@ pub fn ingest_issue_stream_with_cancel(
     cancel: &dyn Fn() -> bool,
 ) -> Result<IssueIngestOutcome, IssueIngestError> {
     let previous = load_issue_cursor(client, source_id)?;
+    let expected_state_revision = load_issue_state_revision(client, source_id)?;
     let base_revision = load_source_revision(client, source_id)?;
     let fingerprint = stream_fingerprint(stream);
     let comment_rows = if stream.provider == IssueProvider::GitHub {
@@ -3292,13 +3326,18 @@ pub fn ingest_issue_stream_with_cancel(
         Ok(outcome) => outcome,
         Err(PollError::Cancelled) => return Err(IssueIngestError::Cancelled),
         Err(error) => {
+            if error.is_cancelled() {
+                return Err(IssueIngestError::Cancelled);
+            }
+            let attempted = error.attempted_mode().unwrap_or(decision.mode);
             record_issue_cursor_error(
                 client,
                 source_id,
                 now,
                 &error.to_string(),
-                decision.mode.as_str(),
-                decision.mode == PollMode::Full,
+                attempted.as_str(),
+                attempted == PollMode::Full,
+                expected_state_revision,
             )?;
             record_issue_metric("engram_ingest_issue_requests_total", stream, "error", 1);
             return Err(IssueIngestError::Poll(error));
@@ -3334,15 +3373,10 @@ pub fn ingest_issue_stream_with_cancel(
                 return Err(IssueIngestError::Cancelled);
             }
             snapshot.stats.items_changed = changed_item_count(client, source_id, &snapshot.plans)?;
-            // Drop the old inventory before applying so a crash between the
-            // ledger commit and the new cursor cannot replay a 304 for the old
-            // list or old comment state.
-            let mut invalidated = previous.clone().unwrap_or_default();
-            invalidated.etag = None;
-            invalidated.page_etags.clear();
-            invalidated.status = "applying".to_string();
-            invalidated.last_polled_at = Some(now);
-            save_issue_cursor(client, source_id, &invalidated, now)?;
+            // Drop the old inventory before applying without rewriting cursor
+            // fields read earlier; a newer attempt's cursor must survive.
+            let _ =
+                invalidate_issue_cursor_caches(client, source_id, now, expected_state_revision)?;
             let summary = match apply_snapshot(client, source_id, &snapshot, base_revision, now) {
                 Ok(summary) => summary,
                 Err(error) => {
@@ -3353,12 +3387,13 @@ pub fn ingest_issue_stream_with_cancel(
                         &error.to_string(),
                         snapshot.mode.as_str(),
                         snapshot.mode == PollMode::Full,
+                        expected_state_revision,
                     );
                     return Err(IssueIngestError::Store(error));
                 }
             };
             if stream.provider == IssueProvider::GitHub {
-                sync_issue_comment_rows(
+                let _ = sync_issue_comment_rows(
                     client,
                     source_id,
                     &snapshot.comment_rows,
@@ -6280,18 +6315,21 @@ mod tests {
 
     #[test]
     fn issue_metrics_render_prometheus_counters() {
-        reset_issue_metrics();
-        record_issue_metric("engram_ingest_issue_requests_total", &stream(), "ok", 2);
+        let unique = IssueStream::github(
+            "request-metric-test",
+            "request-metric-test-issues",
+            "org/request-metric",
+            GitHubKind::Issue,
+            None,
+            100,
+        );
+        record_issue_metric("engram_ingest_issue_requests_total", &unique, "ok", 2);
+        let identity = format!("{}:{}", unique.bank_id, unique.identity());
         let text = issue_prometheus_metrics();
         assert!(text.contains("engram_ingest_issue_requests_total"));
         assert!(text.contains("provider=\"github\""));
         assert!(text.contains("outcome=\"ok\""));
-        assert!(text.lines().any(
-            |line| line.starts_with("engram_ingest_issue_requests_total{")
-                && line.contains("outcome=\"ok\"")
-                && line.contains("} ")
-        ));
-        reset_issue_metrics();
+        assert!(text.contains(&format!("stream=\"{identity}\"")));
     }
 
     #[test]
@@ -7131,5 +7169,37 @@ mod tests {
         assert_eq!(get("engram_ingest_issue_items_total", "created"), 1);
         assert_eq!(get("engram_ingest_issue_items_total", "updated"), 2);
         assert_eq!(get("engram_ingest_issue_items_total", "unchanged"), 3);
+    }
+
+    #[test]
+    fn failed_full_retries_full_even_before_the_interval() {
+        let now = at("2026-01-02T01:00:00Z");
+        let mut cursor = cursor_for(&stream(), "2026-01-02T00:00:00Z", 2);
+        cursor.status = "error".to_string();
+        cursor.poll_mode = "full".to_string();
+        cursor.last_full_scan_at = Some(now - chrono::Duration::seconds(60));
+        let decision = github_poll_decision(&stream(), Some(&cursor), now);
+        assert_eq!(decision.mode, PollMode::Full);
+        assert!(!decision.allow_page_etags);
+    }
+
+    #[test]
+    fn attempted_error_delegates_mode_and_retry_metadata() {
+        let error = PollError::Attempted {
+            mode: PollMode::Full,
+            error: Box::new(PollError::RateLimited {
+                retry_after: Some(Duration::from_secs(9)),
+            }),
+        };
+        assert_eq!(error.attempted_mode(), Some(PollMode::Full));
+        assert_eq!(error.retry_after(), Some(Duration::from_secs(9)));
+        assert!(error.is_transient());
+        assert!(!error.is_cancelled());
+
+        let cancelled = PollError::Attempted {
+            mode: PollMode::Delta,
+            error: Box::new(PollError::Cancelled),
+        };
+        assert!(cancelled.is_cancelled());
     }
 }

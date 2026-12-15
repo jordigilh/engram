@@ -18,7 +18,7 @@ use crate::git_sync::{GitSync, GitSyncHandle, GitSyncOutcome};
 use crate::http::{HttpTransport, ReqwestTransport};
 use crate::issue_poll::{
     comment_sweep_due, ingest_issue_stream_with_cancel, record_issue_failure,
-    revalidate_issue_comments, IssueIngestError, IssueIngestOutcome, IssuePollStats, PollError,
+    revalidate_issue_comments, IssueIngestError, IssueIngestOutcome, IssuePollStats,
 };
 use crate::reconcile::{reconcile, Reconciliation};
 use crate::scan::{scan_source_with_shutdown, ScanError};
@@ -466,14 +466,13 @@ impl Runtime {
                     break;
                 }
                 Err(error) => {
-                    if let IssueIngestError::Poll(PollError::RateLimited {
-                        retry_after: Some(delay),
-                    }) = &error
-                    {
-                        self.issue_retry_after
-                            .lock()
-                            .expect("issue retry deadlines")
-                            .insert(source_id, Instant::now() + *delay);
+                    if let IssueIngestError::Poll(poll_error) = &error {
+                        if let Some(delay) = poll_error.retry_after() {
+                            self.issue_retry_after
+                                .lock()
+                                .expect("issue retry deadlines")
+                                .insert(source_id, Instant::now() + delay);
+                        }
                     }
                     let reason = format!("{label}: {error}");
                     eprintln!("engram-ingest: issue stream failed: {reason}");
@@ -516,14 +515,13 @@ impl Runtime {
                             break;
                         }
                         Err(error) => {
-                            if let IssueIngestError::Poll(PollError::RateLimited {
-                                retry_after: Some(delay),
-                            }) = &error
-                            {
-                                self.issue_retry_after
-                                    .lock()
-                                    .expect("issue retry deadlines")
-                                    .insert(source_id, Instant::now() + *delay);
+                            if let IssueIngestError::Poll(poll_error) = &error {
+                                if let Some(delay) = poll_error.retry_after() {
+                                    self.issue_retry_after
+                                        .lock()
+                                        .expect("issue retry deadlines")
+                                        .insert(source_id, Instant::now() + delay);
+                                }
                             }
                             let reason = format!("{label}: comment sweep failed: {error}");
                             eprintln!("engram-ingest: {reason}");

@@ -7,8 +7,9 @@ use std::time::Duration;
 use chrono::Utc;
 use engram_ingest::{
     apply_comment_sweep_state, apply_snapshot, connect, ingest_issue_stream,
-    load_issue_comment_rows, load_issue_cursor, load_issue_state_revision, load_source_revision,
-    migrate, revalidate_issue_comments, save_issue_cursor, stream_fingerprint,
+    invalidate_issue_cursor_caches, load_issue_comment_rows, load_issue_cursor,
+    load_issue_state_revision, load_source_revision, migrate, record_issue_cursor_error,
+    revalidate_issue_comments, save_issue_cursor, save_issue_cursor_if_current, stream_fingerprint,
     sync_issue_comment_rows, upsert_source, GitHubKind, HttpResponse, HttpTransport, IssueCursor,
     IssueIngestError, IssueIngestOutcome, IssueSnapshot, IssueStream, PollError, StoreError,
     DEFAULT_GITHUB_API,
@@ -2365,6 +2366,13 @@ fn page_etags_survive_an_idle_delta_and_clear_after_a_changed_delta() {
         Utc::now(),
     )
     .expect("seed full");
+    let seeded = load_issue_cursor(&mut client, source_id)
+        .expect("cursor")
+        .expect("row");
+    assert!(
+        !seeded.page_etags.is_empty(),
+        "the seed must establish a full-list ETag cache"
+    );
 
     // Idle delta: the boundary item is re-fetched but unchanged, so the full
     // list cache must survive.
@@ -2518,4 +2526,118 @@ fn migration_v12_backfills_existing_rows() {
         )
         .expect_err("CHECK must reject an unknown mode");
     assert_eq!(error.code().map(|code| code.code()), Some("23514"));
+}
+
+#[test]
+fn failed_escalated_full_records_the_attempted_mode() {
+    let Some((_url, mut client)) = setup_delta_client() else {
+        return;
+    };
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    let routes = Routes::default().get(
+        &github_list_url(),
+        response(200, json!([github_item(1, "open", &[], 0)])),
+    );
+    ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("seed full");
+    // The delta returns more items than the saved full count, forcing a full
+    // escalation; that full request then fails.
+    let routes = Routes::default()
+        .get(
+            &github_delta_url(),
+            response(
+                200,
+                json!([
+                    github_item(1, "open", &[], 0),
+                    github_item(2, "open", &[], 0)
+                ]),
+            ),
+        )
+        .get(
+            &github_list_url(),
+            response(500, json!({"message": "boom"})),
+        );
+    let error = ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect_err("escalated full fails");
+    assert!(matches!(error, IssueIngestError::Poll(_)));
+    let cursor = load_issue_cursor(&mut client, source_id)
+        .expect("cursor")
+        .expect("row");
+    assert_eq!(cursor.status, "error");
+    assert_eq!(cursor.poll_mode, "full");
+}
+
+#[test]
+fn fenced_cursor_writes_preserve_a_newer_cursor() {
+    let Some((_url, mut client)) = setup_delta_client() else {
+        return;
+    };
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    let now = Utc::now();
+    let mut page_etags = BTreeMap::new();
+    page_etags.insert(github_list_url(), "\"list-v1\"".to_string());
+    let newer = IssueCursor {
+        last_updated: Some("2026-01-02T00:00:00Z".to_string()),
+        page_etags,
+        status: "ok".to_string(),
+        last_full_scan_at: Some(now),
+        poll_mode: "full".to_string(),
+        ..IssueCursor::default()
+    };
+    save_issue_cursor(&mut client, source_id, &newer, now).expect("newer cursor");
+    let revision = load_issue_state_revision(&mut client, source_id).expect("revision");
+
+    record_issue_cursor_error(
+        &mut client,
+        source_id,
+        now + chrono::Duration::seconds(5),
+        "stale failure",
+        "full",
+        true,
+        revision + 1,
+    )
+    .expect("fenced error");
+    let applied = save_issue_cursor_if_current(
+        &mut client,
+        source_id,
+        &IssueCursor {
+            last_updated: Some("2026-01-01T00:00:00Z".to_string()),
+            status: "ok".to_string(),
+            ..IssueCursor::default()
+        },
+        now + chrono::Duration::seconds(5),
+        revision + 1,
+    )
+    .expect("fenced save");
+    assert!(!applied);
+    assert!(!invalidate_issue_cursor_caches(
+        &mut client,
+        source_id,
+        now + chrono::Duration::seconds(5),
+        revision + 1,
+    )
+    .expect("fenced invalidation"));
+
+    let cursor = load_issue_cursor(&mut client, source_id)
+        .expect("cursor")
+        .expect("row");
+    assert_eq!(cursor.status, "ok");
+    assert_eq!(cursor.last_updated.as_deref(), Some("2026-01-02T00:00:00Z"));
+    assert!(!cursor.page_etags.is_empty());
 }

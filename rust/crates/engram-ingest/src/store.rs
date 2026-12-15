@@ -1758,6 +1758,82 @@ pub fn save_issue_cursor(
     Ok(())
 }
 
+/// Save only if the cursor still has the state revision read at poll start.
+/// Returns false when a newer attempt committed first; the caller must not
+/// treat that as an apply failure.
+pub fn save_issue_cursor_if_current(
+    client: &mut Client,
+    source_id: i64,
+    cursor: &IssueCursor,
+    now: DateTime<Utc>,
+    expected_state_revision: i64,
+) -> Result<bool, StoreError> {
+    let updated = client.execute(
+        "INSERT INTO engram_ingest.issue_cursors
+             (source_id, etag, fingerprint, last_updated, last_polled_at, item_count, page_count, last_error, status,
+              page_etags, last_comment_sweep_at,
+              poll_mode, last_full_scan_at, last_delta_item_count, effective_limit, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+         ON CONFLICT (source_id) DO UPDATE SET
+             etag = EXCLUDED.etag,
+             fingerprint = EXCLUDED.fingerprint,
+             last_updated = EXCLUDED.last_updated,
+             last_polled_at = EXCLUDED.last_polled_at,
+             item_count = EXCLUDED.item_count,
+             page_count = EXCLUDED.page_count,
+             last_error = EXCLUDED.last_error,
+             status = EXCLUDED.status,
+             page_etags = EXCLUDED.page_etags,
+             last_comment_sweep_at = EXCLUDED.last_comment_sweep_at,
+             poll_mode = EXCLUDED.poll_mode,
+             last_full_scan_at = EXCLUDED.last_full_scan_at,
+             last_delta_item_count = EXCLUDED.last_delta_item_count,
+             effective_limit = EXCLUDED.effective_limit,
+             state_revision = engram_ingest.issue_cursors.state_revision + 1,
+             updated_at = EXCLUDED.updated_at
+         WHERE engram_ingest.issue_cursors.state_revision = $17",
+        &[
+            &source_id,
+            &cursor.etag,
+            &cursor.fingerprint,
+            &cursor.last_updated,
+            &cursor.last_polled_at,
+            &cursor.item_count,
+            &cursor.page_count,
+            &cursor.last_error,
+            &cursor.status,
+            &json_object(&cursor.page_etags),
+            &cursor.last_comment_sweep_at,
+            &cursor.poll_mode,
+            &cursor.last_full_scan_at,
+            &cursor.last_delta_item_count,
+            &cursor.effective_limit,
+            &now,
+            &expected_state_revision,
+        ],
+    )?;
+    Ok(updated > 0)
+}
+
+/// Clear conditional caches before apply without rewriting cursor state. This
+/// is the pre-apply write: it must not restore a watermark read earlier.
+pub fn invalidate_issue_cursor_caches(
+    client: &mut Client,
+    source_id: i64,
+    now: DateTime<Utc>,
+    expected_state_revision: i64,
+) -> Result<bool, StoreError> {
+    let updated = client.execute(
+        "UPDATE engram_ingest.issue_cursors
+            SET etag = NULL, page_etags = '{}'::jsonb, status = 'applying',
+                last_polled_at = $2, updated_at = $2,
+                state_revision = state_revision + 1
+          WHERE source_id = $1 AND state_revision = $3",
+        &[&source_id, &now, &expected_state_revision],
+    )?;
+    Ok(updated > 0)
+}
+
 /// Record a failed pass without rewriting cursor fields another run may have
 /// advanced. A stale failure write must never move the watermark, page ETags or
 /// `last_full_scan_at` backward.
@@ -1768,6 +1844,7 @@ pub fn record_issue_cursor_error(
     error: &str,
     attempted_mode: &str,
     clear_conditional_cache: bool,
+    expected_state_revision: i64,
 ) -> Result<(), StoreError> {
     let updated = client.execute(
         "UPDATE engram_ingest.issue_cursors
@@ -1776,25 +1853,27 @@ pub fn record_issue_cursor_error(
                 etag = CASE WHEN $5 THEN NULL ELSE etag END,
                 page_etags = CASE WHEN $5 THEN '{}'::jsonb ELSE page_etags END,
                 updated_at = $3
-          WHERE source_id = $1",
+          WHERE source_id = $1 AND state_revision = $6",
         &[
             &source_id,
             &error,
             &now,
             &attempted_mode,
             &clear_conditional_cache,
+            &expected_state_revision,
         ],
     )?;
     if updated == 0 {
-        let cursor = IssueCursor {
-            etag: None,
-            status: "error".to_string(),
-            last_error: Some(error.to_string()),
-            last_polled_at: Some(now),
-            poll_mode: attempted_mode.to_string(),
-            ..IssueCursor::default()
-        };
-        save_issue_cursor(client, source_id, &cursor, now)?;
+        // No cursor at the expected revision. Insert only when the source still
+        // exists; never overwrite a newer attempt.
+        client.execute(
+            "INSERT INTO engram_ingest.issue_cursors
+                 (source_id, status, last_error, last_polled_at, poll_mode, updated_at)
+             SELECT $1, 'error', $2, $3, $4, $3
+              WHERE EXISTS (SELECT 1 FROM engram_ingest.sources WHERE id = $1)
+             ON CONFLICT (source_id) DO NOTHING",
+            &[&source_id, &error, &now, &attempted_mode],
+        )?;
     }
     Ok(())
 }
@@ -1977,7 +2056,7 @@ pub fn sync_issue_comment_rows(
     keep: &BTreeSet<String>,
     prune: bool,
     now: DateTime<Utc>,
-) -> Result<(), StoreError> {
+) -> Result<i64, StoreError> {
     let mut transaction = client.transaction()?;
     // Acquire the cursor row first. The sweep takes the same row lock first;
     // taking it here keeps both writers in one lock order.
@@ -2019,8 +2098,14 @@ pub fn sync_issue_comment_rows(
             &[&source_id, &keep],
         )?;
     }
+    let state_revision: i64 = transaction
+        .query_one(
+            "SELECT state_revision FROM engram_ingest.issue_cursors WHERE source_id = $1",
+            &[&source_id],
+        )?
+        .get(0);
     transaction.commit()?;
-    Ok(())
+    Ok(state_revision)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

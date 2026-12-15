@@ -2064,7 +2064,8 @@ fn runtime_polls_issue_streams_with_dedup_and_replay() {
     // A matching ETag is a 304: no new jobs and the source is not re-applied.
     client
         .execute(
-            "UPDATE engram_ingest.issue_cursors SET last_full_scan_at = NULL",
+            "UPDATE engram_ingest.issue_cursors
+                SET last_full_scan_at = now() - interval '2 days'",
             &[],
         )
         .expect("force full");
@@ -2313,7 +2314,8 @@ fn cancelled_poll_does_not_apply_or_advance_the_cursor() {
     .expect("seed ingest");
     client
         .execute(
-            "UPDATE engram_ingest.issue_cursors SET last_full_scan_at = NULL",
+            "UPDATE engram_ingest.issue_cursors
+                SET last_full_scan_at = now() - interval '2 days'",
             &[],
         )
         .expect("force full");
@@ -2480,7 +2482,8 @@ fn two_consecutive_passes_leave_documents_unchanged_under_all_304() {
 
     client
         .execute(
-            "UPDATE engram_ingest.issue_cursors SET last_full_scan_at = NULL",
+            "UPDATE engram_ingest.issue_cursors
+                SET last_full_scan_at = now() - interval '2 days'",
             &[],
         )
         .expect("force full");
@@ -2551,7 +2554,8 @@ fn revalidation_sweep_runs_during_full_passes() {
     ));
     client
         .execute(
-            "UPDATE engram_ingest.issue_cursors SET last_full_scan_at = NULL",
+            "UPDATE engram_ingest.issue_cursors
+                SET last_full_scan_at = now() - interval '2 days'",
             &[],
         )
         .expect("force full");
@@ -2652,7 +2656,8 @@ fn periodic_full_pass_tombstones_a_removed_issue() {
         .expect("seed prepare");
     client
         .execute(
-            "UPDATE engram_ingest.issue_cursors SET last_full_scan_at = NULL",
+            "UPDATE engram_ingest.issue_cursors
+                SET last_full_scan_at = now() - interval '2 days'",
             &[],
         )
         .expect("force full");

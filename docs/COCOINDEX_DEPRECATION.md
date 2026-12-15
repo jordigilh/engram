@@ -176,9 +176,10 @@ unreadable watermark, or `full_reconcile_interval_seconds` forces a full pass,
 which is the only path that removes out-of-scope items. Full passes replay each
 stored list page URL with its own ETag. GitHub comment pages have a separate
 inventory and stored payload, revalidated on
-`comment_revalidate_interval_seconds` in every mode (issue #323). A rate-limited
-stream records the error, clears its conditional page cache, and retries in the
-same mode on a later pass without planning deletes.
+`comment_revalidate_interval_seconds` in every mode (issue #323). A failed full
+pass clears its conditional page cache; a rate-limited delta preserves existing
+ETags, records the error, and retries in the same mode on a later pass without
+planning deletes.
 
 ### Transcripts
 

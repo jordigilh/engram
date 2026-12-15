@@ -1,6 +1,6 @@
 //! Postgres + HTTP fixture harness for native issue ingestion (issue #243).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -179,10 +179,14 @@ fn github_item(number: u64, state: &str, labels: &[&str], comments: u64) -> Valu
 
 /// Existing #323 tests exercise full-pass cache replay; after a successful full
 /// the next ingest is a delta, so explicitly force the full pass under test.
+/// Backdate the clock instead of nulling it: a NULL clock is the post-upgrade
+/// bootstrap, which intentionally disables page-ETag replay.
 fn force_full_poll(client: &mut Client, source_id: i64) {
     client
         .execute(
-            "UPDATE engram_ingest.issue_cursors SET last_full_scan_at = NULL WHERE source_id = $1",
+            "UPDATE engram_ingest.issue_cursors
+                SET last_full_scan_at = now() - interval '2 days'
+              WHERE source_id = $1",
             &[&source_id],
         )
         .expect("force full poll");
@@ -1401,15 +1405,17 @@ fn empty_poll_bumps_state_token_and_stale_sweep_write_is_rejected() {
 
     // Simulate an empty-reconciliation full poll: it still writes comment rows
     // and the cursor without bumping sources.revision.
-    sync_issue_comment_rows(
+    assert!(sync_issue_comment_rows(
         &mut client,
         source_id,
         &[],
         &BTreeSet::new(),
         false,
         Utc::now(),
+        token,
     )
-    .expect("empty poll rows");
+    .expect("empty poll rows")
+    .is_some());
     save_issue_cursor(&mut client, source_id, &cursor, Utc::now()).expect("empty poll cursor");
     assert!(load_issue_state_revision(&mut client, source_id).expect("token") > token);
     assert_eq!(
@@ -1926,15 +1932,18 @@ fn comment_rows_survive_an_incomplete_snapshot() {
         2
     );
 
-    sync_issue_comment_rows(
+    let token = load_issue_state_revision(&mut client, source_id).expect("token");
+    assert!(sync_issue_comment_rows(
         &mut client,
         source_id,
         &[],
         &BTreeSet::new(),
         false,
         Utc::now(),
+        token,
     )
-    .expect("incomplete snapshot");
+    .expect("incomplete snapshot")
+    .is_some());
     assert_eq!(
         load_issue_comment_rows(&mut client, source_id)
             .expect("rows")
@@ -2626,13 +2635,14 @@ fn fenced_cursor_writes_preserve_a_newer_cursor() {
     )
     .expect("fenced save");
     assert!(!applied);
-    assert!(!invalidate_issue_cursor_caches(
+    assert!(invalidate_issue_cursor_caches(
         &mut client,
         source_id,
         now + chrono::Duration::seconds(5),
         revision + 1,
     )
-    .expect("fenced invalidation"));
+    .expect("fenced invalidation")
+    .is_none());
 
     let cursor = load_issue_cursor(&mut client, source_id)
         .expect("cursor")
@@ -2640,4 +2650,572 @@ fn fenced_cursor_writes_preserve_a_newer_cursor() {
     assert_eq!(cursor.status, "ok");
     assert_eq!(cursor.last_updated.as_deref(), Some("2026-01-02T00:00:00Z"));
     assert!(!cursor.page_etags.is_empty());
+}
+
+#[test]
+fn cold_start_applies_and_advances_three_fenced_revisions() {
+    let Some((_url, mut client)) = setup_delta_client() else {
+        return;
+    };
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    let routes = Routes::default().get(
+        &github_list_url(),
+        response(200, json!([github_item(1, "open", &[], 0)])),
+    );
+    let IssueIngestOutcome::Applied { cursor, .. } = ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("cold start") else {
+        panic!("expected an applied snapshot");
+    };
+    assert_eq!(cursor.status, "ok");
+    assert_eq!(
+        load_issue_state_revision(&mut client, source_id).expect("revision"),
+        3,
+        "invalidate, comment sync, and the final save each advance one revision"
+    );
+}
+
+#[test]
+fn upgrade_row_at_revision_zero_applies_and_advances() {
+    let Some((_url, mut client)) = setup_delta_client() else {
+        return;
+    };
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    save_issue_cursor(
+        &mut client,
+        source_id,
+        &IssueCursor {
+            fingerprint: Some(stream_fingerprint(&stream)),
+            last_updated: Some("2026-01-01T00:00:00Z".to_string()),
+            status: "ok".to_string(),
+            ..IssueCursor::default()
+        },
+        Utc::now(),
+    )
+    .expect("pre-upgrade cursor");
+    assert_eq!(
+        load_issue_state_revision(&mut client, source_id).expect("revision"),
+        0
+    );
+    let routes = Routes::default().get(
+        &github_list_url(),
+        response(200, json!([github_item(1, "open", &[], 0)])),
+    );
+    let IssueIngestOutcome::Applied { cursor, .. } = ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("upgrade full") else {
+        panic!("expected an applied snapshot");
+    };
+    assert!(
+        cursor.page_etags.is_empty(),
+        "the bootstrap must fetch bodies"
+    );
+    assert_eq!(
+        load_issue_state_revision(&mut client, source_id).expect("revision"),
+        3
+    );
+}
+
+#[test]
+fn cold_error_writes_are_revision_bumped_and_not_overwritten() {
+    let Some((_url, mut client)) = setup_delta_client() else {
+        return;
+    };
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    let now = Utc::now();
+    record_issue_cursor_error(
+        &mut client,
+        source_id,
+        now,
+        "first failure",
+        "full",
+        true,
+        0,
+    )
+    .expect("first cold failure");
+    assert_eq!(
+        load_issue_state_revision(&mut client, source_id).expect("revision"),
+        1
+    );
+    record_issue_cursor_error(
+        &mut client,
+        source_id,
+        now,
+        "second failure",
+        "delta",
+        false,
+        0,
+    )
+    .expect("stale cold failure");
+    let cursor = load_issue_cursor(&mut client, source_id)
+        .expect("cursor")
+        .expect("row");
+    assert_eq!(cursor.poll_mode, "full");
+    assert_eq!(cursor.last_error.as_deref(), Some("first failure"));
+    record_issue_cursor_error(
+        &mut client,
+        source_id,
+        now,
+        "second failure",
+        "delta",
+        false,
+        1,
+    )
+    .expect("current failure");
+    let cursor = load_issue_cursor(&mut client, source_id)
+        .expect("cursor")
+        .expect("row");
+    assert_eq!(cursor.poll_mode, "delta");
+    assert_eq!(
+        load_issue_state_revision(&mut client, source_id).expect("revision"),
+        2
+    );
+}
+
+#[test]
+fn sync_comment_rows_rejects_a_stale_revision() {
+    let Some((_url, mut client)) = setup_delta_client() else {
+        return;
+    };
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    save_issue_cursor(&mut client, source_id, &IssueCursor::default(), Utc::now()).expect("cursor");
+    assert!(sync_issue_comment_rows(
+        &mut client,
+        source_id,
+        &[],
+        &BTreeSet::new(),
+        false,
+        Utc::now(),
+        1,
+    )
+    .expect("stale sync")
+    .is_none());
+    assert_eq!(
+        load_issue_state_revision(&mut client, source_id).expect("revision"),
+        0
+    );
+    assert!(sync_issue_comment_rows(
+        &mut client,
+        source_id,
+        &[],
+        &BTreeSet::new(),
+        false,
+        Utc::now(),
+        0,
+    )
+    .expect("current sync")
+    .is_some());
+    assert_eq!(
+        load_issue_state_revision(&mut client, source_id).expect("revision"),
+        1
+    );
+}
+
+#[test]
+fn delta_rate_limit_preserves_the_full_page_etag_cache() {
+    let Some((_url, mut client)) = setup_delta_client() else {
+        return;
+    };
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    let routes = Routes::default().get(
+        &github_list_url(),
+        response_with_headers(
+            200,
+            json!([github_item(1, "open", &[], 0)]),
+            &[("etag", "\"list-v1\"")],
+        ),
+    );
+    ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("seed full");
+    let before = load_issue_cursor(&mut client, source_id)
+        .expect("cursor")
+        .expect("row");
+    assert!(!before.page_etags.is_empty());
+
+    let mut limited = response(429, json!({"message": "rate limited"}));
+    limited
+        .headers
+        .insert("retry-after".to_string(), "9".to_string());
+    let routes = Routes::default().get(&github_delta_url(), limited);
+    let error = ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect_err("rate limited delta");
+    assert!(matches!(error, IssueIngestError::Poll(_)));
+    let after = load_issue_cursor(&mut client, source_id)
+        .expect("cursor")
+        .expect("row");
+    assert_eq!(after.status, "error");
+    assert_eq!(after.poll_mode, "delta");
+    assert_eq!(after.page_etags, before.page_etags);
+}
+
+#[test]
+fn post_upgrade_bootstrap_ignores_the_page_etag_cache() {
+    let Some((_url, mut client)) = setup_delta_client() else {
+        return;
+    };
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    let routes = Routes::default().get(
+        &github_list_url(),
+        response_with_headers(
+            200,
+            json!([github_item(1, "open", &[], 0)]),
+            &[("etag", "\"list-v1\"")],
+        ),
+    );
+    ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("seed full");
+    client
+        .execute(
+            "UPDATE engram_ingest.issue_cursors
+                SET last_full_scan_at = NULL, effective_limit = NULL
+              WHERE source_id = $1",
+            &[&source_id],
+        )
+        .expect("emulate v11 cursor");
+
+    let routes = Routes::default().etag_304("\"list-v1\"").get(
+        &github_list_url(),
+        response_with_headers(
+            200,
+            json!([github_item(1, "open", &[], 0)]),
+            &[("etag", "\"list-v2\"")],
+        ),
+    );
+    let IssueIngestOutcome::Applied { cursor, .. } = ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("bootstrap full") else {
+        panic!("a bootstrap full must fetch bodies");
+    };
+    assert!(!routes.saw_if_none_match());
+    assert!(cursor.page_etags.is_empty());
+}
+
+#[test]
+fn final_cursor_save_losing_the_fence_keeps_the_newer_cursor() {
+    let Some((_url, mut client)) = setup_delta_client() else {
+        return;
+    };
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    let routes = Routes::default().get(
+        &github_list_url(),
+        response(200, json!([github_item(1, "open", &[], 0)])),
+    );
+    ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("seed full");
+    force_full_poll(&mut client, source_id);
+
+    client
+        .batch_execute(
+            "CREATE OR REPLACE FUNCTION engram_ingest.test_final_sentinel()
+             RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF OLD.status = 'applying' AND NEW.status = 'applying'
+                    AND OLD.state_revision <> NEW.state_revision THEN
+                     NEW.last_updated := '2027-01-01T00:00:00Z';
+                     NEW.page_etags := '{\"sentinel\":\"1\"}'::jsonb;
+                 END IF;
+                 RETURN NEW;
+             END $$;
+             CREATE OR REPLACE FUNCTION engram_ingest.test_final_suppress()
+             RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF OLD.status = 'applying' AND NEW.status = 'ok' THEN
+                     RETURN NULL;
+                 END IF;
+                 RETURN NEW;
+             END $$;
+             DROP TRIGGER IF EXISTS test_final_sentinel ON engram_ingest.issue_cursors;
+             DROP TRIGGER IF EXISTS test_final_suppress ON engram_ingest.issue_cursors;
+             CREATE TRIGGER test_final_sentinel
+                 BEFORE UPDATE ON engram_ingest.issue_cursors
+                 FOR EACH ROW
+                 WHEN (current_setting('application_name') = 'test-final-save')
+                 EXECUTE FUNCTION engram_ingest.test_final_sentinel();
+             CREATE TRIGGER test_final_suppress
+                 BEFORE UPDATE ON engram_ingest.issue_cursors
+                 FOR EACH ROW
+                 WHEN (current_setting('application_name') = 'test-final-save')
+                 EXECUTE FUNCTION engram_ingest.test_final_suppress();",
+        )
+        .expect("final-save triggers");
+    client
+        .execute("SET application_name = 'test-final-save'", &[])
+        .expect("test application name");
+
+    let routes = Routes::default().get(
+        &github_list_url(),
+        response(200, json!([github_item(1, "closed", &[], 0)])),
+    );
+    let IssueIngestOutcome::Applied { cursor, .. } = ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("fenced full") else {
+        panic!("the documents were applied even though the cursor save lost");
+    };
+    assert_eq!(cursor.last_updated.as_deref(), Some("2027-01-01T00:00:00Z"));
+    assert_eq!(
+        cursor.page_etags.get("sentinel").map(String::as_str),
+        Some("1")
+    );
+
+    client
+        .batch_execute(
+            "DROP TRIGGER IF EXISTS test_final_sentinel ON engram_ingest.issue_cursors;
+             DROP TRIGGER IF EXISTS test_final_suppress ON engram_ingest.issue_cursors;
+             DROP FUNCTION IF EXISTS engram_ingest.test_final_sentinel();
+             DROP FUNCTION IF EXISTS engram_ingest.test_final_suppress();",
+        )
+        .expect("drop final-save triggers");
+}
+
+struct SequenceTransport {
+    responses: Mutex<VecDeque<HttpResponse>>,
+}
+
+impl HttpTransport for SequenceTransport {
+    fn get(&self, url: &str, _headers: &[(&str, String)]) -> Result<HttpResponse, PollError> {
+        self.responses
+            .lock()
+            .expect("sequence")
+            .pop_front()
+            .ok_or_else(|| PollError::Invalid(format!("no sequenced response for {url}")))
+    }
+
+    fn post_json(
+        &self,
+        url: &str,
+        _headers: &[(&str, String)],
+        _body: &Value,
+    ) -> Result<HttpResponse, PollError> {
+        Err(PollError::Invalid(format!(
+            "unexpected POST in sequence for {url}"
+        )))
+    }
+}
+
+struct BumpOnce {
+    routes: Routes,
+    client: Mutex<Client>,
+    source_id: i64,
+    bumped: Mutex<bool>,
+}
+
+impl HttpTransport for BumpOnce {
+    fn get(&self, url: &str, headers: &[(&str, String)]) -> Result<HttpResponse, PollError> {
+        let mut bumped = self.bumped.lock().expect("bump flag");
+        if !*bumped {
+            *bumped = true;
+            self.client
+                .lock()
+                .expect("bump client")
+                .execute(
+                    "UPDATE engram_ingest.issue_cursors
+                        SET state_revision = state_revision + 1
+                      WHERE source_id = $1",
+                    &[&self.source_id],
+                )
+                .expect("bump revision");
+        }
+        drop(bumped);
+        HttpTransport::get(&self.routes, url, headers)
+    }
+
+    fn post_json(
+        &self,
+        url: &str,
+        headers: &[(&str, String)],
+        body: &Value,
+    ) -> Result<HttpResponse, PollError> {
+        HttpTransport::post_json(&self.routes, url, headers, body)
+    }
+}
+
+#[test]
+fn pre_apply_fence_loss_returns_superseded_without_applying() {
+    let Some((url, mut client)) = setup_delta_client() else {
+        return;
+    };
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    let routes = Routes::default().get(
+        &github_list_url(),
+        response(200, json!([github_item(1, "open", &[], 0)])),
+    );
+    ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("seed full");
+    let before = load_issue_cursor(&mut client, source_id)
+        .expect("cursor")
+        .expect("row");
+    let jobs_before = job_rows(&mut client).len();
+
+    let bump_client = connect(&url).expect("bump connection");
+    let transport = BumpOnce {
+        routes: Routes::default()
+            .get(
+                &github_delta_url(),
+                response(200, json!([github_item(1, "open", &[], 0)])),
+            )
+            .get(&github_comments_url(1), response(200, json!([]))),
+        client: Mutex::new(bump_client),
+        source_id,
+        bumped: Mutex::new(false),
+    };
+    let outcome = ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &transport,
+        "token",
+        Utc::now(),
+    )
+    .expect("superseded poll");
+    assert!(matches!(outcome, IssueIngestOutcome::Superseded));
+    assert_eq!(job_rows(&mut client).len(), jobs_before);
+    let after = load_issue_cursor(&mut client, source_id)
+        .expect("cursor")
+        .expect("row");
+    assert_eq!(after.last_updated, before.last_updated);
+    assert_eq!(
+        load_issue_state_revision(&mut client, source_id).expect("revision"),
+        4,
+        "the concurrent bump wins and the stale pass writes nothing"
+    );
+}
+
+#[test]
+fn unstable_full_walk_keeps_the_last_verified_counts() {
+    let Some((_url, mut client)) = setup_delta_client() else {
+        return;
+    };
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    let routes = Routes::default().get(
+        &github_list_url(),
+        response(
+            200,
+            json!([
+                github_item(1, "open", &[], 0),
+                github_item(2, "open", &[], 0),
+                github_item(3, "open", &[], 0)
+            ]),
+        ),
+    );
+    ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("seed full");
+    let seeded = load_issue_cursor(&mut client, source_id)
+        .expect("cursor")
+        .expect("row");
+    assert_eq!(seeded.item_count, 3);
+    force_full_poll(&mut client, source_id);
+
+    let page_two = format!("{}&page=2", github_list_url());
+    let mut first_page = response(200, json!([github_item(1, "open", &[], 0)]));
+    first_page
+        .headers
+        .insert("link".to_string(), format!("<{page_two}>; rel=\"next\""));
+    let mut first_page_again = response(200, json!([github_item(1, "open", &[], 0)]));
+    first_page_again
+        .headers
+        .insert("link".to_string(), format!("<{page_two}>; rel=\"next\""));
+    // The first walk sees one item; the verification walk sees two. The
+    // sequence transport preserves both walks instead of URL-keyed overwrites.
+    let transport = SequenceTransport {
+        responses: Mutex::new(VecDeque::from([
+            first_page,
+            response(200, json!([])),
+            first_page_again,
+            response(200, json!([github_item(2, "open", &[], 0)])),
+        ])),
+    };
+    let IssueIngestOutcome::Applied { cursor, .. } = ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &transport,
+        "token",
+        Utc::now(),
+    )
+    .expect("unstable full") else {
+        panic!("expected an applied snapshot");
+    };
+    assert_eq!(
+        cursor.item_count, 3,
+        "an unverified walk must not replace the last verified count"
+    );
+    assert_eq!(
+        cursor.page_count, 1,
+        "an unverified walk must not replace the last verified page count"
+    );
 }

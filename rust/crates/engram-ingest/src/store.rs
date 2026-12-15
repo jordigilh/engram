@@ -1661,40 +1661,57 @@ pub struct IssueCommentRow {
     pub comment_count: Option<i32>,
 }
 
+fn issue_cursor_from_row(row: &postgres::Row) -> IssueCursor {
+    IssueCursor {
+        etag: row.get(0),
+        fingerprint: row.get(1),
+        last_updated: row.get(2),
+        last_polled_at: row.get(3),
+        item_count: row.get(4),
+        page_count: row.get(5),
+        last_error: row.get(6),
+        status: row.get(7),
+        // A malformed cache is a cache miss, never a stream failure: the next
+        // unconditional poll replaces it. Only the map is discarded.
+        page_etags: json_string_map(row.get::<_, Value>(8), "issue_cursors.page_etags")
+            .unwrap_or_default(),
+        last_comment_sweep_at: row.get(9),
+        poll_mode: row.get(10),
+        last_full_scan_at: row.get(11),
+        last_delta_item_count: row.get(12),
+        effective_limit: row.get(13),
+    }
+}
+
+const ISSUE_CURSOR_COLUMNS: &str =
+    "etag, fingerprint, last_updated, last_polled_at, item_count, page_count, \
+     last_error, status, page_etags, last_comment_sweep_at, poll_mode, last_full_scan_at, \
+     last_delta_item_count, effective_limit";
+
+/// Read the cursor and the revision it belongs to in one statement. Fencing a
+/// write with a revision read by a second query can pair an old cursor with a
+/// newer revision and authorize a stale write.
+pub fn load_issue_cursor_with_state_revision(
+    client: &mut Client,
+    source_id: i64,
+) -> Result<(Option<IssueCursor>, i64), StoreError> {
+    let sql = format!(
+        "SELECT {ISSUE_CURSOR_COLUMNS}, state_revision
+           FROM engram_ingest.issue_cursors
+          WHERE source_id = $1"
+    );
+    let row = client.query_opt(&sql, &[&source_id])?;
+    Ok(match row {
+        Some(row) => (Some(issue_cursor_from_row(&row)), row.get(14)),
+        None => (None, 0),
+    })
+}
+
 pub fn load_issue_cursor(
     client: &mut Client,
     source_id: i64,
 ) -> Result<Option<IssueCursor>, StoreError> {
-    let row = client.query_opt(
-        "SELECT etag, fingerprint, last_updated, last_polled_at, item_count, page_count, last_error, status,
-                page_etags, last_comment_sweep_at,
-                poll_mode, last_full_scan_at, last_delta_item_count, effective_limit
-           FROM engram_ingest.issue_cursors
-          WHERE source_id = $1",
-        &[&source_id],
-    )?;
-    row.map(|row| {
-        Ok(IssueCursor {
-            etag: row.get(0),
-            fingerprint: row.get(1),
-            last_updated: row.get(2),
-            last_polled_at: row.get(3),
-            item_count: row.get(4),
-            page_count: row.get(5),
-            last_error: row.get(6),
-            status: row.get(7),
-            // A malformed cache is a cache miss, never a stream failure: the
-            // next unconditional poll replaces it. Only the map is discarded.
-            page_etags: json_string_map(row.get::<_, Value>(8), "issue_cursors.page_etags")
-                .unwrap_or_default(),
-            last_comment_sweep_at: row.get(9),
-            poll_mode: row.get(10),
-            last_full_scan_at: row.get(11),
-            last_delta_item_count: row.get(12),
-            effective_limit: row.get(13),
-        })
-    })
-    .transpose()
+    Ok(load_issue_cursor_with_state_revision(client, source_id)?.0)
 }
 
 pub fn load_issue_state_revision(client: &mut Client, source_id: i64) -> Result<i64, StoreError> {
@@ -1707,6 +1724,9 @@ pub fn load_issue_state_revision(client: &mut Client, source_id: i64) -> Result<
         .unwrap_or(0))
 }
 
+/// Unfenced cursor write. Production ingest paths must use
+/// [`save_issue_cursor_if_current`]; this remains for test/migration seed data
+/// and embedders that deliberately own the row.
 pub fn save_issue_cursor(
     client: &mut Client,
     source_id: i64,
@@ -1817,26 +1837,52 @@ pub fn save_issue_cursor_if_current(
 
 /// Clear conditional caches before apply without rewriting cursor state. This
 /// is the pre-apply write: it must not restore a watermark read earlier.
+///
+/// Returns the revision this attempt acquired. `None` means another attempt
+/// advanced the cursor (or the source vanished) and this snapshot must not be
+/// applied. The update branch fences an existing row; the insert branch covers
+/// only a cold source (`expected == 0`), and its `ON CONFLICT DO NOTHING` gives
+/// a concurrent creator the win.
 pub fn invalidate_issue_cursor_caches(
     client: &mut Client,
     source_id: i64,
     now: DateTime<Utc>,
     expected_state_revision: i64,
-) -> Result<bool, StoreError> {
-    let updated = client.execute(
+) -> Result<Option<i64>, StoreError> {
+    let updated = client.query_opt(
         "UPDATE engram_ingest.issue_cursors
-            SET etag = NULL, page_etags = '{}'::jsonb, status = 'applying',
-                last_polled_at = $2, updated_at = $2,
+            SET etag = NULL,
+                page_etags = '{}'::jsonb,
+                status = 'applying',
+                last_polled_at = $2,
+                updated_at = $2,
                 state_revision = state_revision + 1
-          WHERE source_id = $1 AND state_revision = $3",
+          WHERE source_id = $1 AND state_revision = $3
+          RETURNING state_revision",
         &[&source_id, &now, &expected_state_revision],
     )?;
-    Ok(updated > 0)
+    if let Some(row) = updated {
+        return Ok(Some(row.get(0)));
+    }
+    if expected_state_revision != 0 {
+        return Ok(None);
+    }
+    let created = client.query_opt(
+        "INSERT INTO engram_ingest.issue_cursors
+             (source_id, etag, page_etags, status, last_polled_at, updated_at, state_revision)
+         VALUES ($1, NULL, '{}'::jsonb, 'applying', $2, $2, 1)
+         ON CONFLICT (source_id) DO NOTHING
+         RETURNING state_revision",
+        &[&source_id, &now],
+    )?;
+    Ok(created.map(|row| row.get(0)))
 }
 
 /// Record a failed pass without rewriting cursor fields another run may have
 /// advanced. A stale failure write must never move the watermark, page ETags or
-/// `last_full_scan_at` backward.
+/// `last_full_scan_at` backward. Each recorded failure advances the revision so
+/// a second failure based on the same old revision cannot replace this attempt's
+/// mode; a stale failure may therefore be dropped entirely, which is intended.
 pub fn record_issue_cursor_error(
     client: &mut Client,
     source_id: i64,
@@ -1852,6 +1898,7 @@ pub fn record_issue_cursor_error(
                 poll_mode = $4,
                 etag = CASE WHEN $5 THEN NULL ELSE etag END,
                 page_etags = CASE WHEN $5 THEN '{}'::jsonb ELSE page_etags END,
+                state_revision = state_revision + 1,
                 updated_at = $3
           WHERE source_id = $1 AND state_revision = $6",
         &[
@@ -1863,13 +1910,13 @@ pub fn record_issue_cursor_error(
             &expected_state_revision,
         ],
     )?;
-    if updated == 0 {
-        // No cursor at the expected revision. Insert only when the source still
-        // exists; never overwrite a newer attempt.
+    if updated == 0 && expected_state_revision == 0 {
+        // Cold source. Insert at revision 1 so two concurrent cold failures do
+        // not both match revision 0; never overwrite a newer attempt.
         client.execute(
             "INSERT INTO engram_ingest.issue_cursors
-                 (source_id, status, last_error, last_polled_at, poll_mode, updated_at)
-             SELECT $1, 'error', $2, $3, $4, $3
+                 (source_id, status, last_error, last_polled_at, poll_mode, state_revision, updated_at)
+             SELECT $1, 'error', $2, $3, $4, 1, $3
               WHERE EXISTS (SELECT 1 FROM engram_ingest.sources WHERE id = $1)
              ON CONFLICT (source_id) DO NOTHING",
             &[&source_id, &error, &now, &attempted_mode],
@@ -2056,18 +2103,41 @@ pub fn sync_issue_comment_rows(
     keep: &BTreeSet<String>,
     prune: bool,
     now: DateTime<Utc>,
-) -> Result<i64, StoreError> {
+    expected_state_revision: i64,
+) -> Result<Option<i64>, StoreError> {
     let mut transaction = client.transaction()?;
     // Acquire the cursor row first. The sweep takes the same row lock first;
-    // taking it here keeps both writers in one lock order.
-    transaction.execute(
-        "INSERT INTO engram_ingest.issue_cursors (source_id, status)
-         VALUES ($1, 'idle')
-         ON CONFLICT (source_id) DO UPDATE SET
-             state_revision = engram_ingest.issue_cursors.state_revision + 1,
-             updated_at = $2",
-        &[&source_id, &now],
+    // taking it here keeps both writers in one lock order. Only the attempt
+    // that owns the revision may write comment rows.
+    let bumped = transaction.query_opt(
+        "UPDATE engram_ingest.issue_cursors
+            SET state_revision = state_revision + 1, updated_at = $2
+          WHERE source_id = $1 AND state_revision = $3
+          RETURNING state_revision",
+        &[&source_id, &now, &expected_state_revision],
     )?;
+    let state_revision = match bumped.map(|row| row.get::<_, i64>(0)) {
+        Some(revision) => revision,
+        None if expected_state_revision == 0 => {
+            let created = transaction.query_opt(
+                "INSERT INTO engram_ingest.issue_cursors
+                     (source_id, status, state_revision, updated_at)
+                 VALUES ($1, 'idle', 1, $2)
+                 ON CONFLICT (source_id) DO NOTHING
+                 RETURNING state_revision",
+                &[&source_id, &now],
+            )?;
+            let Some(created) = created else {
+                transaction.rollback()?;
+                return Ok(None);
+            };
+            created.get::<_, i64>(0)
+        }
+        None => {
+            transaction.rollback()?;
+            return Ok(None);
+        }
+    };
     for row in rows {
         transaction.execute(
             "INSERT INTO engram_ingest.issue_comment_etags
@@ -2098,14 +2168,8 @@ pub fn sync_issue_comment_rows(
             &[&source_id, &keep],
         )?;
     }
-    let state_revision: i64 = transaction
-        .query_one(
-            "SELECT state_revision FROM engram_ingest.issue_cursors WHERE source_id = $1",
-            &[&source_id],
-        )?
-        .get(0);
     transaction.commit()?;
-    Ok(state_revision)
+    Ok(Some(state_revision))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

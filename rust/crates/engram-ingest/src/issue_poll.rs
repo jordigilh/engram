@@ -115,6 +115,41 @@ fn issue_pass_metrics() -> &'static Mutex<BTreeMap<IssuePassKey, u64>> {
     ISSUE_PASS_METRICS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+/// Record the pages already fetched by a delta attempt that will escalate to a
+/// full pass, so the fallback does not hide the first request volume.
+fn record_delta_attempt(stream: &IssueStream, stats: &IssuePollStats) {
+    let requests_ok = stats
+        .pages_requested
+        .saturating_sub(stats.pages_not_modified) as u64;
+    record_issue_metric(
+        "engram_ingest_issue_requests_total",
+        stream,
+        "ok",
+        requests_ok,
+    );
+    record_issue_metric("engram_ingest_issue_pages_total", stream, "ok", requests_ok);
+    record_issue_metric(
+        "engram_ingest_issue_pages_total",
+        stream,
+        "not_modified",
+        stats.pages_not_modified as u64,
+    );
+    record_issue_metric(
+        "engram_ingest_issue_comments_total",
+        stream,
+        "fetched",
+        stats
+            .comments_requested
+            .saturating_sub(stats.comments_not_modified) as u64,
+    );
+    record_issue_metric(
+        "engram_ingest_issue_comments_total",
+        stream,
+        "not_modified",
+        stats.comments_not_modified as u64,
+    );
+}
+
 /// Record a stream-level failure before/without a poll result (deferred retry,
 /// missing credential). It uses the same AU-12 request counter family.
 pub(crate) fn record_issue_failure(stream: &IssueStream, outcome: &str) {
@@ -995,6 +1030,7 @@ pub(crate) fn poll_github_with_state_at(
                 cursor,
                 comment_rows,
                 decision.allow_page_etags,
+                now,
                 cancel,
             )?;
             if let IssuePollOutcome::Snapshot(snapshot) = &mut outcome {
@@ -1026,6 +1062,7 @@ pub(crate) fn poll_github_with_state(
     cursor: Option<&IssueCursor>,
     comment_rows: &[IssueCommentRow],
     allow_page_etags: bool,
+    now: DateTime<Utc>,
     cancel: &dyn Fn() -> bool,
 ) -> Result<IssuePollOutcome, PollError> {
     let repo = stream
@@ -1141,22 +1178,22 @@ pub(crate) fn poll_github_with_state(
         let page: Vec<Value> = serde_json::from_slice(&response.body)
             .map_err(|error| PollError::Invalid(error.to_string()))?;
         for item in &page {
-            if let Some(updated) = item
-                .get("updated_at")
-                .and_then(Value::as_str)
-                .and_then(parse_timestamp)
-            {
-                // Reject future timestamps before taking the maximum so a
-                // valid past observation is not lost (SI-10).
-                if updated <= Utc::now() + watermark_skew() {
-                    let observed = last_updated
-                        .as_deref()
-                        .and_then(parse_timestamp)
-                        .map_or(updated, |current| current.max(updated));
-                    last_updated = Some(format_timestamp(observed));
-                }
-            }
             if is_pr_stream || item.get("pull_request").is_none() {
+                match item
+                    .get("updated_at")
+                    .and_then(Value::as_str)
+                    .and_then(parse_timestamp)
+                {
+                    Some(updated) if updated <= now + watermark_skew() => {
+                        let observed = last_updated
+                            .as_deref()
+                            .and_then(parse_timestamp)
+                            .map_or(updated, |current| current.max(updated));
+                        last_updated = Some(format_timestamp(observed));
+                    }
+                    Some(_) => {}
+                    None => {}
+                }
                 matched_count += 1;
                 if matched_count > stream.limit {
                     return Err(PollError::Truncated(stream.limit));
@@ -1608,6 +1645,7 @@ fn poll_github_delta(
         check_cancel(cancel)?;
         page_count += 1;
         if page_count > MAX_PAGES {
+            record_delta_attempt(stream, &stats);
             return escalate_delta_to_full(
                 transport,
                 token,
@@ -1637,6 +1675,7 @@ fn poll_github_delta(
                 .and_then(Value::as_str)
                 .and_then(parse_timestamp)
             else {
+                record_delta_attempt(stream, &stats);
                 return escalate_delta_to_full(
                     transport,
                     token,
@@ -1649,6 +1688,7 @@ fn poll_github_delta(
                 );
             };
             if updated > now + watermark_skew() {
+                record_delta_attempt(stream, &stats);
                 return escalate_delta_to_full(
                     transport,
                     token,
@@ -1669,6 +1709,7 @@ fn poll_github_delta(
             }
             matched_count += 1;
             if matched_count > stream.limit {
+                record_delta_attempt(stream, &stats);
                 return escalate_delta_to_full(
                     transport,
                     token,
@@ -1702,6 +1743,7 @@ fn poll_github_delta(
     }
 
     if matched_count as i64 > i64::from(cursor.item_count) {
+        record_delta_attempt(stream, &stats);
         return escalate_delta_to_full(
             transport,
             token,
@@ -1717,7 +1759,18 @@ fn poll_github_delta(
     let stable = if page_count <= 1 {
         true
     } else {
-        let first: Vec<u64> = github_identities(&items, is_pr_stream);
+        let first: Vec<(u64, DateTime<Utc>)> = items
+            .iter()
+            .filter(|item| is_pr_stream || item.get("pull_request").is_none())
+            .filter_map(|item| {
+                let number = item.get("number").and_then(Value::as_u64)?;
+                let updated = item
+                    .get("updated_at")
+                    .and_then(Value::as_str)
+                    .and_then(parse_timestamp)?;
+                Some((number, updated))
+            })
+            .collect();
         match fetch_github_delta_identities(
             transport,
             &initial_url,
@@ -1741,6 +1794,7 @@ fn poll_github_delta(
     if !stable {
         // A partial unstable delta must not be applied; fetch the complete
         // snapshot instead.
+        record_delta_attempt(stream, &stats);
         return escalate_delta_to_full(
             transport,
             token,
@@ -1842,7 +1896,7 @@ fn fetch_github_delta_identities(
     limit: usize,
     stats: &mut IssuePollStats,
     cancel: &dyn Fn() -> bool,
-) -> Result<Vec<u64>, PollError> {
+) -> Result<Vec<(u64, DateTime<Utc>)>, PollError> {
     let mut identities = Vec::new();
     let mut url = initial_url.to_string();
     let mut visited = BTreeSet::from([url.clone()]);
@@ -1875,8 +1929,13 @@ fn fetch_github_delta_identities(
             if updated < cutoff {
                 continue;
             }
-            if let Some(number) = item.get("number").and_then(Value::as_u64) {
-                identities.push(number);
+            if let (Some(number), Some(updated)) = (
+                item.get("number").and_then(Value::as_u64),
+                item.get("updated_at")
+                    .and_then(Value::as_str)
+                    .and_then(parse_timestamp),
+            ) {
+                identities.push((number, updated));
             }
             if identities.len() > limit {
                 return Err(PollError::Truncated(limit));
@@ -1923,6 +1982,7 @@ fn escalate_delta_to_full(
         Some(cursor),
         comment_rows,
         false,
+        now,
         cancel,
     )?;
     if let IssuePollOutcome::Snapshot(snapshot) = &mut outcome {
@@ -7044,15 +7104,32 @@ mod tests {
     }
 
     #[test]
-    fn pass_metrics_render_mode_and_change_labels() {
-        reset_issue_metrics();
-        record_issue_pass(&stream(), "delta", 1, 2, 3);
-        let text = issue_prometheus_metrics();
-        assert!(text.contains("engram_ingest_issue_poll_mode_total{"));
-        assert!(text.contains("mode=\"delta\""));
-        assert!(text.contains("engram_ingest_issue_items_total{"));
-        assert!(text.contains("change=\"created\"} 1"));
-        assert!(text.contains("change=\"updated\"} 2"));
-        assert!(text.contains("change=\"unchanged\"} 3"));
+    fn pass_metrics_record_mode_and_change_labels() {
+        let unique = IssueStream::github(
+            "metric-test",
+            "metric-test-issues",
+            "org/metric",
+            GitHubKind::Issue,
+            None,
+            100,
+        );
+        record_issue_pass(&unique, "delta", 1, 2, 3);
+        let identity = format!("{}:{}", unique.bank_id, unique.identity());
+        let metrics = issue_pass_metrics().lock().expect("metrics");
+        let get = |metric: &str, change: &str| {
+            metrics
+                .get(&(
+                    metric.to_string(),
+                    identity.clone(),
+                    "delta".to_string(),
+                    change.to_string(),
+                ))
+                .copied()
+                .unwrap_or_default()
+        };
+        assert_eq!(get("engram_ingest_issue_poll_mode_total", ""), 1);
+        assert_eq!(get("engram_ingest_issue_items_total", "created"), 1);
+        assert_eq!(get("engram_ingest_issue_items_total", "updated"), 2);
+        assert_eq!(get("engram_ingest_issue_items_total", "unchanged"), 3);
     }
 }

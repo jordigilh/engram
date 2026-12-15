@@ -165,10 +165,13 @@ transcripts, service switch, and Python/CocoIndex removal (#232).
   Hitting the configured `limit` with more pages left aborts the poll instead of
   reconciling a truncated snapshot.
 - **Full passes replay every list page by URL and ETag.** `issue_cursors.page_etags`
-  stores the absolute page URL from the `Link` chain and that page's ETag. All
-  stored URLs are replayed with their own `If-None-Match`; only an all-304 replay
-  is `not_modified`. Any 200, a malformed/cross-origin URL, or a missing/empty
-  map rebuilds the snapshot from page 1. An empty map never yields
+  stores a canonical `/repos/{owner}/{repo}/...` page URL plus its ETag. A
+  provider `Link` using `/repositories/{id}/...` is validated for same origin,
+  literal endpoint, and query, then rewritten to the configured repository's
+  canonical path before it is stored; a wrong endpoint is rejected. All stored
+  URLs are replayed with their own `If-None-Match`; only an all-304 replay is
+  `not_modified`. Any 200, a malformed/cross-origin/legacy ID-form URL, or a
+  missing/empty map rebuilds the snapshot from page 1. An empty map never yields
   `not_modified`, so a cleared cache cannot make a stream vacuous.
 - **Comment pages have their own inventory and stored payload.** A comment edit
   does not reliably move a list ETag or `updated_at`, so each item's comment-page
@@ -187,7 +190,11 @@ transcripts, service switch, and Python/CocoIndex removal (#232).
   keeps the last known row, forces a sweep retry, and never deletes indexed
   comments. Neither fails the stream.
 - **Conditional state is invalidated safely.** `page_etags` is cleared before a
-  snapshot is applied and on a failed/truncated pass. `limit` is part of
+  snapshot is applied and on a failed/truncated pass. The sweep's cache/row/clock
+  write is one transaction guarded by the DB-managed
+  `issue_cursors.state_revision`; a full poll that commits during the sweep bumps
+  the token and makes the sweep a logged `stale=` skip instead of a failure.
+  `limit` is part of
   `stream_fingerprint`, so changing it invalidates list ETags, comment rows, and
   the single-page fast path. The sweep clock lives on
   `issue_cursors.last_comment_sweep_at`; unchanged rows are not rewritten, so a

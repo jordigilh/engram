@@ -38,10 +38,9 @@ use crate::issues::{
 use crate::ledger::{RecordState, SourceRecord, ISSUE_LAYOUT_VERSION};
 use crate::reconcile::{reconcile_with_removed_reason, DeleteReason, Reconciliation, ScannedFile};
 use crate::store::{
-    apply_reconciliation, clear_issue_page_etags, delete_issue_comment_rows,
-    load_issue_comment_rows, load_issue_cursor, load_manifest, load_source_revision,
-    save_comment_sweep_state, save_issue_comment_rows, save_issue_cursor, sync_issue_comment_rows,
-    ApplySummary, IssueCommentRow, IssueCursor, StoreError,
+    apply_comment_sweep_state, apply_reconciliation, load_issue_comment_rows, load_issue_cursor,
+    load_issue_state_revision, load_manifest, load_source_revision, save_issue_cursor,
+    sync_issue_comment_rows, ApplySummary, IssueCommentRow, IssueCursor, StoreError,
 };
 
 pub const DEFAULT_GITHUB_API: &str = "https://api.github.com";
@@ -902,6 +901,7 @@ pub(crate) fn poll_github_with_state(
     }
 
     let mut url = initial_url.clone();
+    let mut visited = BTreeSet::from([initial_url.clone()]);
     let mut items: Vec<Value> = Vec::new();
     let mut page_count = 0usize;
     let mut matched_count = 0usize;
@@ -955,12 +955,15 @@ pub(crate) fn poll_github_with_state(
         let Some(next) = next else {
             break;
         };
-        if !same_origin(&next, api_base) {
-            return Err(PollError::Invalid(format!(
-                "refusing to follow a GitHub page on another origin: {next}"
-            )));
-        }
-        url = next;
+        url = canonical_page_link(
+            &next,
+            api_base,
+            repo,
+            endpoint,
+            per_page,
+            PageLink::List,
+            &mut visited,
+        )?;
     }
 
     // Never cache a partial page inventory.
@@ -980,8 +983,10 @@ pub(crate) fn poll_github_with_state(
             &initial_url,
             &headers,
             api_base,
+            repo,
             is_pr_stream,
             stream.limit,
+            per_page,
             &mut stats,
             cancel,
         ) {
@@ -1192,14 +1197,6 @@ pub fn stream_fingerprint(stream: &IssueStream) -> String {
     ContentHash::of(&serde_json::to_vec(&value).unwrap_or_default()).to_string()
 }
 
-fn same_origin(candidate: &str, base: &str) -> bool {
-    let (Ok(candidate), Ok(base)) = (reqwest::Url::parse(candidate), reqwest::Url::parse(base))
-    else {
-        return false;
-    };
-    urls_same_origin(&candidate, &base)
-}
-
 fn github_identities(items: &[Value], is_pr_stream: bool) -> Vec<u64> {
     items
         .iter()
@@ -1214,13 +1211,16 @@ fn fetch_github_identities(
     initial_url: &str,
     headers: &[(&str, String)],
     api_base: &str,
+    repo: &str,
     is_pr_stream: bool,
     limit: usize,
+    per_page: usize,
     stats: &mut IssuePollStats,
     cancel: &dyn Fn() -> bool,
 ) -> Result<Vec<u64>, PollError> {
     let mut identities = Vec::new();
     let mut url = initial_url.to_string();
+    let mut visited = BTreeSet::from([url.clone()]);
     for _ in 0..MAX_PAGES {
         check_cancel(cancel)?;
         stats.pages_requested += 1;
@@ -1241,12 +1241,15 @@ fn fetch_github_identities(
         let Some(next) = response.header("link").and_then(next_link) else {
             return Ok(identities);
         };
-        if !same_origin(&next, api_base) {
-            return Err(PollError::Invalid(format!(
-                "refusing to follow a GitHub page on another origin: {next}"
-            )));
-        }
-        url = next;
+        url = canonical_page_link(
+            &next,
+            api_base,
+            repo,
+            if is_pr_stream { "pulls" } else { "issues" },
+            per_page,
+            PageLink::List,
+            &mut visited,
+        )?;
     }
     Err(PollError::Truncated(limit))
 }
@@ -1275,17 +1278,87 @@ fn valid_page_query(pairs: &BTreeMap<String, String>, per_page: usize) -> bool {
             .unwrap_or(true)
 }
 
-fn repository_path_matches(path: &str, prefix: &str, repo: &str, suffix: &str) -> bool {
-    if path == format!("{prefix}/repos/{repo}/{suffix}") {
-        return true;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PageLink {
+    List,
+    Comments,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn canonical_page_link(
+    next: &str,
+    api_base: &str,
+    repo: &str,
+    suffix: &str,
+    per_page: usize,
+    kind: PageLink,
+    visited: &mut BTreeSet<String>,
+) -> Result<String, PollError> {
+    let (Ok(mut url), Ok(base)) = (reqwest::Url::parse(next), reqwest::Url::parse(api_base)) else {
+        return Err(PollError::Invalid(format!(
+            "refusing to follow an invalid GitHub page URL: {next}"
+        )));
+    };
+    if !urls_same_origin(&url, &base) || url.fragment().is_some() {
+        return Err(PollError::Invalid(format!(
+            "refusing to follow a GitHub page outside the provider origin: {next}"
+        )));
     }
-    let Some(rest) = path.strip_prefix(&format!("{prefix}/repositories/")) else {
-        return false;
+    let prefix = base.path().trim_end_matches('/');
+    let canonical_path = format!("{prefix}/repos/{repo}/{suffix}");
+    let id_prefix = format!("{prefix}/repositories/");
+    let id_form = url
+        .path()
+        .strip_prefix(&id_prefix)
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(id, tail)| {
+            !id.is_empty()
+                && id != "0"
+                && id.bytes().all(|byte| byte.is_ascii_digit())
+                && tail == suffix
+        });
+    if url.path() != canonical_path && !id_form {
+        return Err(PollError::Invalid(format!(
+            "refusing to follow a GitHub page with an unexpected path: {next}"
+        )));
+    }
+    let Some(pairs) = query_pairs_map(&url) else {
+        return Err(PollError::Invalid(format!(
+            "refusing to follow a GitHub page with duplicate query parameters: {next}"
+        )));
     };
-    let Some((id, tail)) = rest.split_once('/') else {
-        return false;
+    let query_allowed = match kind {
+        PageLink::List => {
+            pairs.get("state").map(String::as_str) == Some("all")
+                && pairs.get("sort").map(String::as_str) == Some("created")
+                && pairs.get("direction").map(String::as_str) == Some("desc")
+                && pairs.keys().all(|key| {
+                    matches!(
+                        key.as_str(),
+                        "state" | "sort" | "direction" | "per_page" | "page"
+                    )
+                })
+        }
+        PageLink::Comments => pairs
+            .keys()
+            .all(|key| matches!(key.as_str(), "per_page" | "page")),
     };
-    !id.is_empty() && id != "0" && id.bytes().all(|byte| byte.is_ascii_digit()) && tail == suffix
+    if !query_allowed || !valid_page_query(&pairs, per_page) {
+        return Err(PollError::Invalid(format!(
+            "refusing to follow a GitHub page with an unexpected query: {next}"
+        )));
+    }
+    let query = url.query().map(str::to_string);
+    url.set_path(&canonical_path);
+    url.set_query(query.as_deref());
+    url.set_fragment(None);
+    let canonical = url.to_string();
+    if !visited.insert(canonical.clone()) {
+        return Err(PollError::Invalid(format!(
+            "refusing to follow a repeated GitHub page URL: {canonical}"
+        )));
+    }
+    Ok(canonical)
 }
 
 fn github_list_page_url(
@@ -1303,7 +1376,7 @@ fn github_list_page_url(
     };
     let prefix = base.path().trim_end_matches('/');
     urls_same_origin(&url, &base)
-        && repository_path_matches(url.path(), prefix, repo, endpoint)
+        && url.path() == format!("{prefix}/repos/{repo}/{endpoint}")
         && url.fragment().is_none()
         && pairs.get("state").map(String::as_str) == Some("all")
         && pairs.get("sort").map(String::as_str) == Some("created")
@@ -1326,12 +1399,7 @@ fn comment_page_url(url: &str, api_base: &str, repo: &str, number: u64) -> bool 
     };
     let prefix = base.path().trim_end_matches('/');
     urls_same_origin(&url, &base)
-        && repository_path_matches(
-            url.path(),
-            prefix,
-            repo,
-            &format!("issues/{number}/comments"),
-        )
+        && url.path() == format!("{prefix}/repos/{repo}/issues/{number}/comments")
         && url.fragment().is_none()
         && pairs
             .keys()
@@ -1449,14 +1517,15 @@ fn github_comments_conditional(
             }
         }
     }
-    let (comments, page_etags) =
-        match github_comments_snapshot(transport, api_base, headers, &first_url, stats, cancel) {
-            Ok(snapshot) => snapshot,
-            Err(PollError::Http {
-                status: 404 | 410, ..
-            }) => return Ok(CommentFetch::Gone),
-            Err(error) => return Err(error),
-        };
+    let (comments, page_etags) = match github_comments_snapshot(
+        transport, api_base, headers, &first_url, repo, number, stats, cancel,
+    ) {
+        Ok(snapshot) => snapshot,
+        Err(PollError::Http {
+            status: 404 | 410, ..
+        }) => return Ok(CommentFetch::Gone),
+        Err(error) => return Err(error),
+    };
     Ok(CommentFetch::Fetched {
         comments,
         page_etags,
@@ -1470,10 +1539,13 @@ fn github_comments_snapshot(
     api_base: &str,
     headers: &[(&str, String)],
     first_url: &str,
+    repo: &str,
+    number: u64,
     stats: &mut IssuePollStats,
     cancel: &dyn Fn() -> bool,
 ) -> Result<(Vec<Value>, BTreeMap<String, String>), PollError> {
     let mut url = first_url.to_string();
+    let mut visited = BTreeSet::from([url.clone()]);
     let mut comments = Vec::new();
     let mut page_etags = BTreeMap::new();
     let mut every_page_had_etag = true;
@@ -1499,12 +1571,15 @@ fn github_comments_snapshot(
         comments.extend(page);
         match response.header("link").and_then(next_link) {
             Some(next) => {
-                if !same_origin(&next, api_base) {
-                    return Err(PollError::Invalid(format!(
-                        "refusing to follow a GitHub comment page on another origin: {next}"
-                    )));
-                }
-                url = next;
+                url = canonical_page_link(
+                    &next,
+                    api_base,
+                    repo,
+                    &format!("issues/{number}/comments"),
+                    GITHUB_PAGE_SIZE,
+                    PageLink::Comments,
+                    &mut visited,
+                )?;
             }
             None => {
                 if !every_page_had_etag {
@@ -1531,7 +1606,10 @@ fn github_comments(
         api_base.trim_end_matches('/')
     );
     let mut stats = IssuePollStats::default();
-    Ok(github_comments_snapshot(transport, api_base, headers, &first_url, &mut stats, cancel)?.0)
+    Ok(github_comments_snapshot(
+        transport, api_base, headers, &first_url, repo, number, &mut stats, cancel,
+    )?
+    .0)
 }
 
 fn github_headers(token: &str) -> Vec<(&'static str, String)> {
@@ -2495,6 +2573,7 @@ pub struct CommentSweepStats {
     pub items_rebuilt: usize,
     pub items_gone: usize,
     pub item_errors: usize,
+    pub stale_skipped: usize,
     pub rows_pruned: usize,
     pub requests: IssuePollStats,
 }
@@ -2549,15 +2628,18 @@ pub fn revalidate_issue_comments(
     if cancel() {
         return Err(IssueIngestError::Cancelled);
     }
-    // Capture the expected revision before observing provider content; a
-    // competing commit during the sweep must make this plan stale.
+    // Capture both version tokens before observing comment rows or provider
+    // content. `state_revision` guards comment rows + page_etags; the document
+    // revision guards `apply_snapshot`. They are independent counters.
+    let expected_state_revision = load_issue_state_revision(client, source_id)?;
     let base_revision = load_source_revision(client, source_id)?;
     let rows = load_issue_comment_rows(client, source_id)?;
-    let plan = match plan_comment_revalidation(transport, token, api_base, stream, &rows, cancel) {
-        Ok(plan) => plan,
-        Err(PollError::Cancelled) => return Err(IssueIngestError::Cancelled),
-        Err(error) => return Err(IssueIngestError::Poll(error)),
-    };
+    let mut plan =
+        match plan_comment_revalidation(transport, token, api_base, stream, &rows, cancel) {
+            Ok(plan) => plan,
+            Err(PollError::Cancelled) => return Err(IssueIngestError::Cancelled),
+            Err(error) => return Err(IssueIngestError::Poll(error)),
+        };
     if cancel() {
         return Err(IssueIngestError::Cancelled);
     }
@@ -2589,20 +2671,37 @@ pub fn revalidate_issue_comments(
             .saturating_sub(plan.stats.requests.comments_not_modified) as u64,
     );
     if let Some(snapshot) = &plan.snapshot {
-        apply_snapshot(client, source_id, snapshot, base_revision, now)?;
-    }
-    if !plan.gone.is_empty() {
-        // Persist the forced list rebuild before the gone row disappears.
-        clear_issue_page_etags(client, source_id, now)?;
+        match apply_snapshot(client, source_id, snapshot, base_revision, now) {
+            Ok(_) => {}
+            Err(StoreError::StaleSnapshot) => {
+                plan.stats.stale_skipped += 1;
+                return Ok(plan.stats);
+            }
+            Err(error) => return Err(IssueIngestError::Store(error)),
+        }
     }
     let mut stale = plan.gone.clone();
     stale.extend(plan.pruned.iter().cloned());
-    delete_issue_comment_rows(client, source_id, &stale)?;
-    save_issue_comment_rows(client, source_id, &plan.upserts, now)?;
-    // Persist only the clock. A full poll may have committed while the sweep
-    // was making requests, so never write back the whole stale cursor.
-    save_comment_sweep_state(client, source_id, now, false)?;
-    Ok(plan.stats)
+    // One transaction checks the DB-managed state token under a row lock, then
+    // clears the list cache only for a gone item, rewrites comment rows and
+    // advances the sweep clock. A full poll that committed during the sweep
+    // bumps the token and makes this write a benign skip.
+    match apply_comment_sweep_state(
+        client,
+        source_id,
+        expected_state_revision,
+        !plan.gone.is_empty(),
+        &stale,
+        &plan.upserts,
+        now,
+    ) {
+        Ok(()) => Ok(plan.stats),
+        Err(StoreError::StaleSnapshot) => {
+            plan.stats.stale_skipped += 1;
+            Ok(plan.stats)
+        }
+        Err(error) => Err(IssueIngestError::Store(error)),
+    }
 }
 
 fn plan_comment_revalidation(
@@ -2789,6 +2888,8 @@ fn plan_comment_revalidation(
                 api_base,
                 &headers,
                 &first_url,
+                repo,
+                number,
                 &mut plan.stats.requests,
                 cancel,
             ) {
@@ -2973,12 +3074,12 @@ mod tests {
         let mut first = response(200, json!([github_item(1, "2026-01-02T00:00:00Z")]));
         first.headers.insert(
             "link".to_string(),
-            "<https://api.github.com/next>; rel=\"next\"".to_string(),
+            "<https://api.github.com/repos/org/repo/issues?state=all&per_page=100&sort=created&direction=desc&page=2>; rel=\"next\"".to_string(),
         );
         let mut first_again = response(200, json!([github_item(1, "2026-01-02T00:00:00Z")]));
         first_again.headers.insert(
             "link".to_string(),
-            "<https://api.github.com/next>; rel=\"next\"".to_string(),
+            "<https://api.github.com/repos/org/repo/issues?state=all&per_page=100&sort=created&direction=desc&page=2>; rel=\"next\"".to_string(),
         );
         let transport = ScriptedTransport::new(vec![
             first,
@@ -3006,7 +3107,7 @@ mod tests {
             Some("2026-01-03T00:00:00Z")
         );
         let requests = transport.requests();
-        assert!(requests[1].0.ends_with("/next"));
+        assert!(requests[1].0.ends_with("page=2"));
     }
 
     #[test]
@@ -3051,12 +3152,12 @@ mod tests {
             .insert("etag".to_string(), "\"abc\"".to_string());
         first.headers.insert(
             "link".to_string(),
-            "<https://api.github.com/next>; rel=\"next\"".to_string(),
+            "<https://api.github.com/repos/org/repo/issues?state=all&per_page=100&sort=created&direction=desc&page=2>; rel=\"next\"".to_string(),
         );
         let mut first_again = response(200, json!([github_item(1, "2026-01-02T00:00:00Z")]));
         first_again.headers.insert(
             "link".to_string(),
-            "<https://api.github.com/next>; rel=\"next\"".to_string(),
+            "<https://api.github.com/repos/org/repo/issues?state=all&per_page=100&sort=created&direction=desc&page=2>; rel=\"next\"".to_string(),
         );
         let transport = ScriptedTransport::new(vec![
             first,
@@ -3082,7 +3183,7 @@ mod tests {
         let mut first = response(200, json!([github_item(1, "2026-01-02T00:00:00Z")]));
         first.headers.insert(
             "link".to_string(),
-            "<https://api.github.com/next>; rel=\"next\"".to_string(),
+            "<https://api.github.com/repos/org/repo/issues?state=all&per_page=1&sort=created&direction=desc&page=2>; rel=\"next\"".to_string(),
         );
         let transport = ScriptedTransport::new(vec![
             first,
@@ -3296,7 +3397,7 @@ mod tests {
         );
         comments.headers.insert(
             "link".to_string(),
-            "<https://api.github.com/comments-next>; rel=\"next\"".to_string(),
+            "<https://api.github.com/repos/org/repo/issues/1/comments?per_page=100&page=2>; rel=\"next\"".to_string(),
         );
         let transport = ScriptedTransport::new(vec![
             response(
@@ -3345,7 +3446,7 @@ mod tests {
         let mut first = response(200, json!([github_item(1, "2026-01-02T00:00:00Z")]));
         first.headers.insert(
             "link".to_string(),
-            "<https://api.github.com/next>; rel=\"next\"".to_string(),
+            "<https://api.github.com/repos/org/repo/issues?state=all&per_page=100&sort=created&direction=desc&page=2>; rel=\"next\"".to_string(),
         );
         let transport = ScriptedTransport::new(vec![
             first,
@@ -3383,7 +3484,7 @@ mod tests {
         let mut first = response(200, json!([github_item(1, "2026-01-02T00:00:00Z")]));
         first.headers.insert(
             "link".to_string(),
-            "<https://api.github.com/next>; rel=\"next\"".to_string(),
+            "<https://api.github.com/repos/org/repo/issues?state=all&per_page=100&sort=created&direction=desc&page=2>; rel=\"next\"".to_string(),
         );
         // Two pages complete the first pass; no response is needed after the
         // cancellation check in the identity pass.
@@ -3613,7 +3714,7 @@ mod tests {
         );
         comments_page.headers.insert(
             "link".to_string(),
-            "<https://api.github.com/comments-next>; rel=\"next\"".to_string(),
+            "<https://api.github.com/repos/org/repo/issues/1/comments?per_page=100&page=2>; rel=\"next\"".to_string(),
         );
         let transport = ScriptedTransport::new(vec![
             response(
@@ -3902,12 +4003,12 @@ mod tests {
             .insert("etag".to_string(), "\"p1\"".to_string());
         first.headers.insert(
             "link".to_string(),
-            "<https://api.github.com/next>; rel=\"next\"".to_string(),
+            "<https://api.github.com/repos/org/repo/issues?state=all&per_page=100&sort=created&direction=desc&page=2>; rel=\"next\"".to_string(),
         );
         let mut first_again = response(200, json!([github_item(1, "2026-01-02T00:00:00Z")]));
         first_again.headers.insert(
             "link".to_string(),
-            "<https://api.github.com/next>; rel=\"next\"".to_string(),
+            "<https://api.github.com/repos/org/repo/issues?state=all&per_page=100&sort=created&direction=desc&page=2>; rel=\"next\"".to_string(),
         );
         let mut second = response(200, json!([github_item(2, "2026-01-03T00:00:00Z")]));
         second
@@ -4395,6 +4496,12 @@ mod tests {
         format!("{}&page={page}", list_url())
     }
 
+    fn id_list_page_url(page: u32) -> String {
+        format!(
+            "https://api.github.com/repositories/42/issues?state=all&per_page=100&sort=created&direction=desc&page={page}"
+        )
+    }
+
     fn comment_url(number: u64, page: u32) -> String {
         format!(
             "https://api.github.com/repos/org/repo/issues/{number}/comments?per_page=100&page={page}"
@@ -4413,8 +4520,7 @@ mod tests {
     #[test]
     fn full_pass_replays_stored_page_urls_and_all_304_is_not_modified() {
         let first = list_url();
-        // GitHub may switch a `Link: next` URL to the repository-id form.
-        let second = "https://api.github.com/repositories/42/issues?state=all&per_page=100&sort=created&direction=desc&page=2".to_string();
+        let second = list_page_url(2);
         let transport = ScriptedTransport::new(vec![not_modified(), not_modified()]);
         let cursor = IssueCursor {
             fingerprint: Some(stream_fingerprint(&stream())),
@@ -4448,6 +4554,175 @@ mod tests {
             requests[1].1.get("if-none-match").map(String::as_str),
             Some("\"p2\"")
         );
+    }
+
+    #[test]
+    fn repository_id_links_are_canonicalized_for_replay() {
+        let id_next = id_list_page_url(2);
+        let mut first = with_etag(
+            response(200, json!([github_item(1, "2026-01-02T00:00:00Z")])),
+            "\"p1\"",
+        );
+        first
+            .headers
+            .insert("link".to_string(), format!("<{id_next}>; rel=\"next\""));
+        let second = with_etag(
+            response(200, json!([github_item(2, "2026-01-03T00:00:00Z")])),
+            "\"p2\"",
+        );
+        let mut first_again = response(200, json!([github_item(1, "2026-01-02T00:00:00Z")]));
+        first_again
+            .headers
+            .insert("link".to_string(), format!("<{id_next}>; rel=\"next\""));
+        let transport = ScriptedTransport::new(vec![
+            first,
+            second,
+            first_again,
+            response(200, json!([github_item(2, "2026-01-03T00:00:00Z")])),
+        ]);
+        let IssuePollOutcome::Snapshot(snapshot) = poll_github(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            None,
+        )
+        .unwrap() else {
+            panic!("expected snapshot");
+        };
+        assert!(snapshot
+            .page_etags
+            .keys()
+            .all(|url| !url.contains("/repositories/")));
+        assert!(snapshot.page_etags.contains_key(&list_page_url(2)));
+        assert!(
+            snapshot.deletions_allowed,
+            "identity pass must follow the canonicalized ID link"
+        );
+    }
+
+    #[test]
+    fn comment_repository_id_link_is_canonicalized_for_replay() {
+        let id_next =
+            "https://api.github.com/repositories/42/issues/1/comments?per_page=100&page=2";
+        let mut comments = with_etag(
+            response(200, json!([comment(1, "A long enough first comment.")])),
+            "\"c1\"",
+        );
+        comments
+            .headers
+            .insert("link".to_string(), format!("<{id_next}>; rel=\"next\""));
+        let transport = ScriptedTransport::new(vec![
+            response(
+                200,
+                json!([github_item_with_comments(1, "2026-01-02T00:00:00Z", 2)]),
+            ),
+            comments,
+            with_etag(
+                response(200, json!([comment(2, "A long enough second comment.")])),
+                "\"c2\"",
+            ),
+        ]);
+        let IssuePollOutcome::Snapshot(snapshot) = poll_github(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            None,
+        )
+        .unwrap() else {
+            panic!("expected snapshot");
+        };
+        let row = &snapshot.comment_rows[0];
+        assert!(row
+            .page_etags
+            .keys()
+            .all(|url| !url.contains("/repositories/")));
+        assert!(row
+            .page_etags
+            .keys()
+            .any(|url| url.ends_with("comments?per_page=100&page=2")));
+    }
+
+    #[test]
+    fn stored_repository_id_page_url_is_never_replayed() {
+        let transport = ScriptedTransport::new(vec![with_etag(
+            response(200, json!([github_item(1, "2026-01-02T00:00:00Z")])),
+            "\"v1\"",
+        )]);
+        let cursor = IssueCursor {
+            fingerprint: Some(stream_fingerprint(&stream())),
+            page_etags: BTreeMap::from([(id_list_page_url(2), "\"legacy\"".to_string())]),
+            ..IssueCursor::default()
+        };
+        let outcome = poll_github(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            Some(&cursor),
+        )
+        .unwrap();
+        let requests = transport.requests();
+        assert_eq!(requests[0].0, list_url());
+        assert_eq!(requests[0].1.get("if-none-match"), None);
+        let IssuePollOutcome::Snapshot(snapshot) = outcome else {
+            panic!("expected rebuild snapshot");
+        };
+        assert!(snapshot
+            .page_etags
+            .keys()
+            .all(|url| !url.contains("/repositories/")));
+    }
+
+    #[test]
+    fn repository_id_link_with_wrong_endpoint_is_rejected() {
+        let mut first = response(200, json!([github_item(1, "2026-01-02T00:00:00Z")]));
+        first.headers.insert(
+            "link".to_string(),
+            "<https://api.github.com/repositories/42/pulls?state=all&per_page=100&sort=created&direction=desc&page=2>; rel=\"next\"".to_string(),
+        );
+        let transport = ScriptedTransport::new(vec![first]);
+        let error = poll_github(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(error, PollError::Invalid(_)));
+        assert_eq!(transport.requests().len(), 1);
+    }
+
+    #[test]
+    fn comment_repository_id_link_with_wrong_number_is_rejected() {
+        let mut comments = response(200, json!([comment(1, "A long enough comment.")]));
+        comments.headers.insert(
+            "link".to_string(),
+            "<https://api.github.com/repositories/42/issues/999/comments?per_page=100&page=2>; rel=\"next\"".to_string(),
+        );
+        let transport = ScriptedTransport::new(vec![
+            response(
+                200,
+                json!([github_item_with_comments(1, "2026-01-02T00:00:00Z", 2)]),
+            ),
+            comments,
+        ]);
+        let error = poll_github(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(error, PollError::Invalid(_)));
+        assert_eq!(transport.requests().len(), 2);
+        assert!(!transport
+            .requests()
+            .iter()
+            .any(|(url, _)| url.contains("/issues/999/")));
     }
 
     #[test]
@@ -4989,7 +5264,7 @@ mod tests {
         let mut first = response(200, json!([github_item(1, "2026-01-02T00:00:00Z")]));
         first.headers.insert(
             "link".to_string(),
-            "<https://api.github.com/next>; rel=\"next\"".to_string(),
+            "<https://api.github.com/repos/org/repo/issues?state=all&per_page=1&sort=created&direction=desc&page=2>; rel=\"next\"".to_string(),
         );
         let transport = ScriptedTransport::new(vec![
             response(200, json!([])),

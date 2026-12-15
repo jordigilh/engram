@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use chrono::Utc;
 use engram_ingest::{
@@ -1420,6 +1421,127 @@ fn empty_poll_bumps_state_token_and_stale_sweep_write_is_rejected() {
         apply_comment_sweep_state(&mut client, source_id, current, false, &[], &[], Utc::now())
             .expect("current sweep");
     }
+}
+
+#[test]
+fn concurrent_full_poll_wins_over_a_blocked_sweep_write() {
+    let Some(url) = test_url() else {
+        return;
+    };
+    let mut client = connect(&url).expect("connect");
+    let database: String = client
+        .query_one("SELECT current_database()", &[])
+        .expect("database name")
+        .get(0);
+    assert_eq!(database, "engram_ingest_test");
+    client
+        .execute("SELECT pg_advisory_lock($1)", &[&918_273_i64])
+        .expect("harness lock");
+    migrate(&mut client).expect("migrate");
+    truncate(&mut client);
+    let stream = IssueStream::github("p", "p-issues", "org/repo", GitHubKind::Issue, None, 100);
+    let source_id = seed_source(&mut client, &stream);
+    let routes = Routes::default()
+        .get(
+            &github_list_url(),
+            response_with_headers(
+                200,
+                json!([github_item(1, "open", &[], 1)]),
+                &[("etag", "\"list-v1\"")],
+            ),
+        )
+        .get(
+            &github_comments_url(1),
+            response_with_headers(
+                200,
+                json!([{
+                    "id": 9,
+                    "body": "The old comment body.",
+                    "author_association": "MEMBER",
+                    "user": {"login": "alice"}
+                }]),
+                &[("etag", "\"comments-v1\"")],
+            ),
+        );
+    ingest_issue_stream(
+        &mut client,
+        source_id,
+        &stream,
+        &routes,
+        "token",
+        Utc::now(),
+    )
+    .expect("seed");
+
+    // Hold the cursor lock so the sweep blocks after reading the old token.
+    let mut transaction = client.transaction().expect("transaction");
+    transaction
+        .query_one(
+            "SELECT state_revision FROM engram_ingest.issue_cursors
+              WHERE source_id = $1 FOR UPDATE",
+            &[&source_id],
+        )
+        .expect("cursor lock");
+
+    let thread_url = url.clone();
+    let thread_stream = stream.clone();
+    let sweep = std::thread::spawn(move || {
+        let mut sweep_client = connect(&thread_url).expect("sweep connect");
+        let transport = Routes::default().etag_304("\"comments-v1\"");
+        revalidate_issue_comments(
+            &mut sweep_client,
+            source_id,
+            &thread_stream,
+            &transport,
+            "token",
+            DEFAULT_GITHUB_API,
+            Utc::now(),
+            &|| false,
+        )
+        .expect("sweep result")
+    });
+
+    // Let the sweep capture the old token and block on the cursor lock, then
+    // commit a newer full-poll state. The sweep must observe the token change
+    // and leave the newer ETags and comment row untouched.
+    std::thread::sleep(Duration::from_millis(300));
+    transaction
+        .execute(
+            "UPDATE engram_ingest.issue_comment_etags
+                SET payload = $2, updated_at = now()
+              WHERE source_id = $1 AND item_key = 'issue:1'",
+            &[
+                &source_id,
+                &json!([{
+                    "id": 9,
+                    "body": "The newer comment body.",
+                    "author_association": "MEMBER",
+                    "user": {"login": "alice"}
+                }]),
+            ],
+        )
+        .expect("newer row");
+    transaction
+        .execute(
+            "UPDATE engram_ingest.issue_cursors
+                SET page_etags = $2, state_revision = state_revision + 1, updated_at = now()
+              WHERE source_id = $1",
+            &[
+                &source_id,
+                &json!({"https://api.github.com/repos/org/repo/issues/1/comments?per_page=100": "\"newer\""}),
+            ],
+        )
+        .expect("newer cursor");
+    transaction.commit().expect("commit");
+
+    let stats = sweep.join().expect("sweep join");
+    assert!(stats.stale_skipped >= 1);
+    let rows = load_issue_comment_rows(&mut client, source_id).expect("rows");
+    assert_eq!(rows[0].payload[0]["body"], json!("The newer comment body."));
+    let cursor = load_issue_cursor(&mut client, source_id)
+        .expect("cursor")
+        .expect("row");
+    assert!(cursor.page_etags.values().any(|etag| etag == "\"newer\""));
 }
 
 #[test]

@@ -461,6 +461,9 @@ impl Runtime {
                     );
                     ingest_succeeded = true;
                 }
+                Ok(IssueIngestOutcome::Superseded) => {
+                    eprintln!("engram-ingest: {label}: skipped, a newer poll owns the cursor");
+                }
                 Err(IssueIngestError::Cancelled) => {
                     eprintln!("engram-ingest: {label}: poll cancelled by shutdown");
                     break;

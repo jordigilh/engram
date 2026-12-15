@@ -16,6 +16,12 @@
 //! applies additively (`deletions_allowed = false`), never plans
 //! `issue_removed`, and never changes the full-pass cursor counters.
 //!
+//! GitHub streams default to an `updated_at` watermark delta with a 60-second
+//! overlap; a delta applies changed items additively and never plans absence
+//! deletes. A cold cursor, a fingerprint/limit change, an unreadable watermark,
+//! or an elapsed `full_reconcile_interval_seconds` makes the stream eligible for
+//! a full pass, which is the only path that deletes absent items.
+//!
 //! All HTTP access goes through [`HttpTransport`] so tests can script
 //! pagination, 304s, rate limits, and failures without a network.
 
@@ -39,9 +45,9 @@ use crate::ledger::{RecordState, SourceRecord, ISSUE_LAYOUT_VERSION};
 use crate::reconcile::{reconcile_with_removed_policy, DeleteReason, Reconciliation, ScannedFile};
 use crate::store::{
     apply_comment_sweep_state, apply_reconciliation, invalidate_issue_cursor_caches,
-    load_issue_comment_rows, load_issue_cursor, load_issue_state_revision, load_manifest,
-    load_source_revision, record_issue_cursor_error, save_issue_cursor, sync_issue_comment_rows,
-    ApplySummary, IssueCommentRow, IssueCursor, StoreError,
+    load_issue_comment_rows, load_issue_cursor_with_state_revision, load_issue_state_revision,
+    load_manifest, load_source_revision, record_issue_cursor_error, save_issue_cursor_if_current,
+    sync_issue_comment_rows, ApplySummary, IssueCommentRow, IssueCursor, StoreError,
 };
 
 pub const DEFAULT_GITHUB_API: &str = "https://api.github.com";
@@ -1240,11 +1246,14 @@ pub(crate) fn poll_github_with_state(
 
     // Offset-based pages have no snapshot token. Run a second full pass and
     // require the ordered issue identities to match before deleting absent
-    // issues; a shift between pages makes the two passes disagree.
-    let deletions_allowed = if page_count <= 1 {
-        true
+    // issues; a shift between pages makes the two passes disagree. Membership
+    // (numbers) proves absence deletes; versions (number, updated_at) also gate
+    // the watermark so an edit seen only by the verification walk cannot be
+    // excluded by a later cutoff.
+    let (deletions_allowed, versions_stable) = if page_count <= 1 {
+        (true, true)
     } else {
-        let first_identities = github_identities(&items, is_pr_stream);
+        let first_versions = github_identity_versions(&items, is_pr_stream);
         match fetch_github_identities(
             transport,
             &initial_url,
@@ -1257,15 +1266,24 @@ pub(crate) fn poll_github_with_state(
             &mut stats,
             cancel,
         ) {
-            Ok(second) => first_identities == second,
-            Err(PollError::Truncated(_)) => false,
+            Ok(second_versions) => {
+                let first_numbers: Vec<u64> =
+                    first_versions.iter().map(|(number, _)| *number).collect();
+                let second_numbers: Vec<u64> =
+                    second_versions.iter().map(|(number, _)| *number).collect();
+                let membership_stable = first_numbers == second_numbers;
+                (membership_stable, first_versions == second_versions)
+            }
+            Err(PollError::Truncated(_)) => (false, false),
             Err(error) => return Err(error),
         }
     };
     // A shifted or truncated identity pass proves the list was not stable. A
     // cached 304 replay for that list could suppress the repair pass forever,
-    // so never persist an inventory unless this snapshot is stable.
-    if !deletions_allowed {
+    // so never persist an inventory unless this snapshot is stable. A
+    // version-only change must also clear it: the first walk may be older than
+    // the list's current state.
+    if !deletions_allowed || !versions_stable {
         page_etags.clear();
     }
 
@@ -1340,7 +1358,9 @@ pub(crate) fn poll_github_with_state(
         page_count,
         item_count: matched_count,
         etag: if page_count == 1 { first_etag } else { None },
-        last_updated,
+        // A version-unstable walk never advances the watermark; the full arm's
+        // merge keeps the prior value so the next delta repairs the edit.
+        last_updated: if versions_stable { last_updated } else { None },
         deletions_allowed,
         page_etags,
         comment_rows: comment_rows_out,
@@ -1513,14 +1533,24 @@ pub(crate) struct GithubPollDecision {
     pub invalidate_watermark: bool,
 }
 
-/// Decide full vs delta from the stored cursor. Every uncertain cursor state
-/// escalates to `full`. A forced/invalidated full disables page-ETag replay so
-/// the reconcile always sees a body.
+/// Decide full vs delta for a GitHub stream from the stored cursor. Every
+/// uncertain cursor state escalates to `full`; other providers always take a
+/// full snapshot. A forced/invalidated full disables page-ETag replay so the
+/// reconcile always sees a body.
 pub(crate) fn github_poll_decision(
     stream: &IssueStream,
     cursor: Option<&IssueCursor>,
     now: DateTime<Utc>,
 ) -> GithubPollDecision {
+    if stream.provider != IssueProvider::GitHub {
+        // Jira, discussions and boards only take full snapshots. The decision
+        // is still consulted for error bookkeeping, so keep its mode truthful.
+        return GithubPollDecision {
+            mode: PollMode::Full,
+            allow_page_etags: true,
+            invalidate_watermark: false,
+        };
+    }
     let Some(cursor) = cursor else {
         return GithubPollDecision {
             mode: PollMode::Full,
@@ -1532,7 +1562,10 @@ pub(crate) fn github_poll_decision(
     let mut allow_page_etags = true;
     let mut invalidate_watermark = false;
     if cursor.last_full_scan_at.is_none() {
+        // The post-upgrade bootstrap must fetch bodies: an all-304 replay would
+        // mark the full pass complete without reconciling the list or comments.
         force_full = true;
+        allow_page_etags = false;
     }
     let fingerprint = stream_fingerprint(stream);
     if cursor.fingerprint.as_deref() != Some(fingerprint.as_str()) {
@@ -1547,8 +1580,9 @@ pub(crate) fn github_poll_decision(
             invalidate_watermark = true;
         }
     } else {
-        // Not yet observed (first pass after the 0012 upgrade): a normal full.
+        // Not yet observed (first pass after the 0012 upgrade): fetch bodies.
         force_full = true;
+        allow_page_etags = false;
     }
     if let Some(last_full) = cursor.last_full_scan_at {
         let elapsed = now.signed_duration_since(last_full).num_seconds();
@@ -2049,11 +2083,20 @@ pub fn stream_fingerprint(stream: &IssueStream) -> String {
     ContentHash::of(&serde_json::to_vec(&value).unwrap_or_default()).to_string()
 }
 
-fn github_identities(items: &[Value], is_pr_stream: bool) -> Vec<u64> {
+type GithubIdentityVersion = (u64, Option<DateTime<Utc>>);
+
+fn github_identity_versions(items: &[Value], is_pr_stream: bool) -> Vec<GithubIdentityVersion> {
     items
         .iter()
         .filter(|item| is_pr_stream || item.get("pull_request").is_none())
-        .filter_map(|item| item.get("number").and_then(Value::as_u64))
+        .filter_map(|item| {
+            let number = item.get("number").and_then(Value::as_u64)?;
+            let updated = item
+                .get("updated_at")
+                .and_then(Value::as_str)
+                .and_then(parse_timestamp);
+            Some((number, updated))
+        })
         .collect()
 }
 
@@ -2069,7 +2112,7 @@ fn fetch_github_identities(
     per_page: usize,
     stats: &mut IssuePollStats,
     cancel: &dyn Fn() -> bool,
-) -> Result<Vec<u64>, PollError> {
+) -> Result<Vec<GithubIdentityVersion>, PollError> {
     let mut identities = Vec::new();
     let mut url = initial_url.to_string();
     let mut visited = BTreeSet::from([url.clone()]);
@@ -2086,7 +2129,7 @@ fn fetch_github_identities(
         }
         let page: Vec<Value> = serde_json::from_slice(&response.body)
             .map_err(|error| PollError::Invalid(error.to_string()))?;
-        identities.extend(github_identities(&page, is_pr_stream));
+        identities.extend(github_identity_versions(&page, is_pr_stream));
         if identities.len() > limit {
             return Err(PollError::Truncated(limit));
         }
@@ -2713,6 +2756,7 @@ pub fn poll_jira_with_cancel(
             items_changed: items.len(),
             ..IssuePollStats::default()
         },
+        effective_limit: stream_limit_i32(stream),
         ..IssueSnapshot::default()
     }))
 }
@@ -2994,6 +3038,7 @@ pub fn poll_discussions_with_cancel(
             items_changed: discussions.len(),
             ..IssuePollStats::default()
         },
+        effective_limit: stream_limit_i32(stream),
         ..IssueSnapshot::default()
     }))
 }
@@ -3226,6 +3271,7 @@ pub fn poll_board_with_cancel(
             items_changed: 1,
             ..IssuePollStats::default()
         },
+        effective_limit: stream_limit_i32(stream),
         ..IssueSnapshot::default()
     }))
 }
@@ -3265,6 +3311,10 @@ pub enum IssueIngestOutcome {
         cursor: IssueCursor,
         stats: IssuePollStats,
     },
+    /// A newer attempt owned the cursor before this pass applied anything.
+    /// Nothing was written; the next pass replays the stream. This is not a
+    /// failure.
+    Superseded,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -3303,9 +3353,8 @@ pub fn ingest_issue_stream_with_cancel(
     now: DateTime<Utc>,
     cancel: &dyn Fn() -> bool,
 ) -> Result<IssueIngestOutcome, IssueIngestError> {
-    let previous = load_issue_cursor(client, source_id)?;
-    let expected_state_revision = load_issue_state_revision(client, source_id)?;
-    let base_revision = load_source_revision(client, source_id)?;
+    let (previous, cursor_revision) = load_issue_cursor_with_state_revision(client, source_id)?;
+    let source_revision = load_source_revision(client, source_id)?;
     let fingerprint = stream_fingerprint(stream);
     let comment_rows = if stream.provider == IssueProvider::GitHub {
         load_issue_comment_rows(client, source_id)?
@@ -3337,7 +3386,7 @@ pub fn ingest_issue_stream_with_cancel(
                 &error.to_string(),
                 attempted.as_str(),
                 attempted == PollMode::Full,
-                expected_state_revision,
+                cursor_revision,
             )?;
             record_issue_metric("engram_ingest_issue_requests_total", stream, "error", 1);
             return Err(IssueIngestError::Poll(error));
@@ -3355,16 +3404,22 @@ pub fn ingest_issue_stream_with_cancel(
                 cursor.poll_mode = PollMode::Full.as_str().to_string();
                 cursor.effective_limit = Some(stream_limit_i32(stream));
                 cursor.last_delta_item_count = 0;
-                if decision.invalidate_watermark {
-                    // A malformed/future watermark or a fingerprint/limit change
-                    // cannot be repaired by a 304: drop the caches so the next
-                    // pass fetches a body and rebuilds the watermark.
-                    cursor.last_updated = None;
-                    cursor.page_etags.clear();
-                    cursor.etag = None;
-                }
             }
-            save_issue_cursor(client, source_id, &cursor, now)?;
+            let cursor = if save_issue_cursor_if_current(
+                client,
+                source_id,
+                &cursor,
+                now,
+                cursor_revision,
+            )? {
+                cursor
+            } else {
+                match load_issue_cursor_with_state_revision(client, source_id)? {
+                    (Some(newer), _) => newer,
+                    // The source vanished between the 304 and the save.
+                    (None, _) => return Ok(IssueIngestOutcome::Superseded),
+                }
+            };
             record_issue_pass(stream, stats.mode, 0, 0, 0);
             Ok(IssueIngestOutcome::NotModified { cursor, stats })
         }
@@ -3373,11 +3428,14 @@ pub fn ingest_issue_stream_with_cancel(
                 return Err(IssueIngestError::Cancelled);
             }
             snapshot.stats.items_changed = changed_item_count(client, source_id, &snapshot.plans)?;
-            // Drop the old inventory before applying without rewriting cursor
-            // fields read earlier; a newer attempt's cursor must survive.
-            let _ =
-                invalidate_issue_cursor_caches(client, source_id, now, expected_state_revision)?;
-            let summary = match apply_snapshot(client, source_id, &snapshot, base_revision, now) {
+            // Drop the old inventory before applying. A newer attempt's cursor
+            // must survive; if it won, this snapshot is not applied at all.
+            let Some(apply_revision) =
+                invalidate_issue_cursor_caches(client, source_id, now, cursor_revision)?
+            else {
+                return Ok(IssueIngestOutcome::Superseded);
+            };
+            let summary = match apply_snapshot(client, source_id, &snapshot, source_revision, now) {
                 Ok(summary) => summary,
                 Err(error) => {
                     let _ = record_issue_cursor_error(
@@ -3387,37 +3445,28 @@ pub fn ingest_issue_stream_with_cancel(
                         &error.to_string(),
                         snapshot.mode.as_str(),
                         snapshot.mode == PollMode::Full,
-                        expected_state_revision,
+                        apply_revision,
                     );
                     return Err(IssueIngestError::Store(error));
                 }
             };
-            if stream.provider == IssueProvider::GitHub {
-                let _ = sync_issue_comment_rows(
-                    client,
-                    source_id,
-                    &snapshot.comment_rows,
-                    &snapshot.comment_row_keys,
-                    // A delta only knows its changed items and must not prune the
-                    // rest of the comment inventory.
-                    snapshot.mode == PollMode::Full && snapshot.deletions_allowed,
-                    now,
-                )?;
-            }
             let prior = previous.unwrap_or_default();
             let full = snapshot.mode == PollMode::Full;
+            // Only a verified full pass owns the counts and the reconcile clock.
+            let full_complete = full && snapshot.deletions_allowed;
+            let items_changed = snapshot.stats.items_changed;
             let cursor = IssueCursor {
                 etag: if full { snapshot.etag } else { prior.etag },
                 fingerprint: Some(fingerprint),
                 last_updated: snapshot.last_updated,
                 last_polled_at: Some(now),
                 // A delta never shrinks the full count it is layered on.
-                item_count: if full {
+                item_count: if full_complete {
                     snapshot.item_count as i32
                 } else {
                     prior.item_count
                 },
-                page_count: if full {
+                page_count: if full_complete {
                     snapshot.page_count as i32
                 } else {
                     prior.page_count
@@ -3429,7 +3478,7 @@ pub fn ingest_issue_stream_with_cancel(
                 // because a later 304 could hide removals.
                 page_etags: if full {
                     snapshot.page_etags
-                } else if snapshot.stats.items_changed == 0 {
+                } else if items_changed == 0 {
                     prior.page_etags
                 } else {
                     BTreeMap::new()
@@ -3440,7 +3489,7 @@ pub fn ingest_issue_stream_with_cancel(
                     prior.last_comment_sweep_at
                 },
                 poll_mode: snapshot.mode.as_str().to_string(),
-                last_full_scan_at: if full && snapshot.deletions_allowed {
+                last_full_scan_at: if full_complete {
                     Some(now)
                 } else {
                     prior.last_full_scan_at
@@ -3448,11 +3497,76 @@ pub fn ingest_issue_stream_with_cancel(
                 last_delta_item_count: snapshot.delta_item_count,
                 effective_limit: Some(snapshot.effective_limit),
             };
+            let expected_revision = if stream.provider == IssueProvider::GitHub {
+                match sync_issue_comment_rows(
+                    client,
+                    source_id,
+                    &snapshot.comment_rows,
+                    &snapshot.comment_row_keys,
+                    // A delta only knows its changed items and must not prune the
+                    // rest of the comment inventory.
+                    full && snapshot.deletions_allowed,
+                    now,
+                    apply_revision,
+                ) {
+                    Ok(Some(revision)) => revision,
+                    Ok(None) => {
+                        // Documents were applied; a newer attempt owns the
+                        // cursor. Return that cursor, never overwrite it.
+                        let cursor = match load_issue_cursor_with_state_revision(client, source_id)?
+                        {
+                            (Some(newer), _) => newer,
+                            (None, _) => cursor,
+                        };
+                        let stats = snapshot.stats;
+                        record_issue_pass(
+                            stream,
+                            stats.mode,
+                            summary.created_files as u64,
+                            summary.updated_files as u64,
+                            summary.unchanged_files as u64,
+                        );
+                        return Ok(IssueIngestOutcome::Applied {
+                            summary,
+                            cursor,
+                            stats,
+                        });
+                    }
+                    Err(error) => {
+                        let _ = record_issue_cursor_error(
+                            client,
+                            source_id,
+                            now,
+                            &error.to_string(),
+                            snapshot.mode.as_str(),
+                            snapshot.mode == PollMode::Full,
+                            apply_revision,
+                        );
+                        return Err(IssueIngestError::Store(error));
+                    }
+                }
+            } else {
+                apply_revision
+            };
+            let cursor = if save_issue_cursor_if_current(
+                client,
+                source_id,
+                &cursor,
+                now,
+                expected_revision,
+            )? {
+                cursor
+            } else {
+                // Documents are applied. Keep the newer attempt's cursor.
+                match load_issue_cursor_with_state_revision(client, source_id)? {
+                    (Some(newer), _) => newer,
+                    (None, _) => cursor,
+                }
+            };
             let stats = snapshot.stats;
-            save_issue_cursor(client, source_id, &cursor, now)?;
             record_issue_pass(
                 stream,
-                snapshot.mode.as_str(),
+                stats.mode,
                 summary.created_files as u64,
                 summary.updated_files as u64,
                 summary.unchanged_files as u64,
@@ -4062,6 +4176,8 @@ mod tests {
             fingerprint: Some(stream_fingerprint(&stream())),
             page_count: 1,
             page_etags: BTreeMap::from([(list_url(), "\"abc\"".to_string())]),
+            last_full_scan_at: Some(at("2026-01-02T00:00:00Z")),
+            effective_limit: Some(stream_limit_i32(&stream())),
             ..IssueCursor::default()
         };
         let outcome = poll_github(
@@ -4268,6 +4384,8 @@ mod tests {
             fingerprint: Some(stream_fingerprint(&stream())),
             page_count: 1,
             page_etags: BTreeMap::from([(list_url(), "\"v1\"".to_string())]),
+            last_full_scan_at: Some(at("2026-01-02T00:00:00Z")),
+            effective_limit: Some(stream_limit_i32(&stream())),
             ..Default::default()
         };
         let cancel = || !transport.requests().is_empty();
@@ -5465,6 +5583,8 @@ mod tests {
                 (first.clone(), "\"p1\"".to_string()),
                 (second.clone(), "\"p2\"".to_string()),
             ]),
+            last_full_scan_at: Some(at("2026-01-02T00:00:00Z")),
+            effective_limit: Some(stream_limit_i32(&stream())),
             ..IssueCursor::default()
         };
         let outcome = poll_github(
@@ -5538,6 +5658,8 @@ mod tests {
         let cursor = IssueCursor {
             fingerprint: Some(stream_fingerprint(&stream())),
             page_etags: snapshot.page_etags,
+            last_full_scan_at: Some(at("2026-01-02T00:00:00Z")),
+            effective_limit: Some(stream_limit_i32(&stream())),
             ..IssueCursor::default()
         };
         let replay = ScriptedTransport::new(vec![not_modified(), not_modified()]);
@@ -5730,6 +5852,8 @@ mod tests {
                 (first, "\"p1\"".to_string()),
                 (second, "\"p2\"".to_string()),
             ]),
+            last_full_scan_at: Some(at("2026-01-02T00:00:00Z")),
+            effective_limit: Some(stream_limit_i32(&stream())),
             ..IssueCursor::default()
         };
         let outcome = poll_github(
@@ -5781,6 +5905,8 @@ mod tests {
             fingerprint: Some(stream_fingerprint(&stream())),
             page_count: 1,
             page_etags: BTreeMap::from([(first.clone(), "\"p1\"".to_string())]),
+            last_full_scan_at: Some(at("2026-01-02T00:00:00Z")),
+            effective_limit: Some(stream_limit_i32(&stream())),
             ..IssueCursor::default()
         };
         let outcome = poll_github(
@@ -6229,6 +6355,8 @@ mod tests {
                 "https://api.github.com/repos/org/repo/issues?state=all&per_page=1&sort=created&direction=desc".to_string(),
                 "\"v1\"".to_string(),
             )]),
+            last_full_scan_at: Some(at("2026-01-02T00:00:00Z")),
+            effective_limit: Some(stream_limit_i32(&limited)),
             ..IssueCursor::default()
         };
         let error = poll_github(
@@ -7050,6 +7178,54 @@ mod tests {
     }
 
     #[test]
+    fn version_only_full_walk_keeps_the_previous_watermark() {
+        let now = at("2026-01-02T01:00:00Z");
+        let mut cursor = cursor_for(&stream(), "2026-01-02T00:00:00Z", 10);
+        cursor.last_full_scan_at = None;
+        let mut first = response(200, json!([github_item(1, "2026-01-02T00:10:00Z")]));
+        first.headers.insert(
+            "link".to_string(),
+            "<https://api.github.com/repos/org/repo/issues?state=all&per_page=100&sort=created&direction=desc&page=2>; rel=\"next\"".to_string(),
+        );
+        let mut first_again = response(200, json!([github_item(1, "2026-01-02T00:15:00Z")]));
+        first_again.headers.insert(
+            "link".to_string(),
+            "<https://api.github.com/repos/org/repo/issues?state=all&per_page=100&sort=created&direction=desc&page=2>; rel=\"next\"".to_string(),
+        );
+        let transport = ScriptedTransport::new(vec![
+            first,
+            response(200, json!([github_item(2, "2026-01-02T00:20:00Z")])),
+            first_again,
+            response(200, json!([github_item(2, "2026-01-02T00:20:00Z")])),
+        ]);
+        let IssuePollOutcome::Snapshot(snapshot) = poll_github_with_cancel_at(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            Some(&cursor),
+            &|| false,
+            now,
+        )
+        .unwrap() else {
+            panic!("expected a full snapshot");
+        };
+        assert!(
+            snapshot.deletions_allowed,
+            "membership is stable even when a version changed"
+        );
+        assert_eq!(
+            snapshot.last_updated.as_deref(),
+            Some("2026-01-02T00:00:00Z"),
+            "an edit seen only by the verification walk must not advance the watermark"
+        );
+        assert!(
+            snapshot.page_etags.is_empty(),
+            "a version-unstable walk must not seed a replay cache"
+        );
+    }
+
+    #[test]
     fn escalation_full_does_not_advance_over_an_unstable_walk() {
         let now = at("2026-01-02T01:00:00Z");
         let mut stream = stream();
@@ -7130,15 +7306,64 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_with_null_effective_limit_keeps_page_etag_eligibility() {
+    fn full_pass_keeps_a_valid_timestamp_beside_a_future_one() {
+        let now = at("2026-01-02T12:00:00Z");
+        let mut cursor = cursor_for(&stream(), "2026-01-02T00:00:00Z", 2);
+        cursor.last_updated = None;
+        cursor.last_full_scan_at = Some(now - chrono::Duration::hours(1));
+        let transport = ScriptedTransport::new(vec![response(
+            200,
+            json!([
+                github_item(1, "2026-01-02T11:59:00Z"),
+                github_item(2, "2026-01-02T12:02:00Z")
+            ]),
+        )]);
+        let IssuePollOutcome::Snapshot(snapshot) = poll_github_with_cancel_at(
+            &transport,
+            "token",
+            "https://api.github.com",
+            &stream(),
+            Some(&cursor),
+            &|| false,
+            now,
+        )
+        .unwrap() else {
+            panic!("expected a full snapshot");
+        };
+        assert_eq!(
+            snapshot.last_updated.as_deref(),
+            Some("2026-01-02T11:59:00Z"),
+            "a future timestamp must not discard the valid past observation"
+        );
+    }
+
+    #[test]
+    fn upgrade_with_null_effective_limit_fetches_bodies() {
         let now = at("2026-01-03T00:00:00Z");
         let mut cursor = cursor_for(&stream(), "2026-01-02T00:00:00Z", 2);
         cursor.last_full_scan_at = Some(now - chrono::Duration::hours(1));
         cursor.effective_limit = None;
         let decision = github_poll_decision(&stream(), Some(&cursor), now);
         assert_eq!(decision.mode, PollMode::Full);
-        assert!(decision.allow_page_etags);
+        assert!(
+            !decision.allow_page_etags,
+            "the post-upgrade bootstrap must fetch list bodies"
+        );
         assert!(!decision.invalidate_watermark);
+    }
+
+    #[test]
+    fn null_full_scan_disables_page_etags() {
+        let now = at("2026-01-03T00:00:00Z");
+        let mut cursor = cursor_for(&stream(), "2026-01-02T00:00:00Z", 2);
+        cursor.last_full_scan_at = None;
+        cursor.page_etags.insert(
+            "https://api.github.com/repos/org/repo/issues?state=all&per_page=100&sort=created&direction=desc".to_string(),
+            "\"list-v1\"".to_string(),
+        );
+        let decision = github_poll_decision(&stream(), Some(&cursor), now);
+        assert_eq!(decision.mode, PollMode::Full);
+        assert!(!decision.allow_page_etags);
     }
 
     #[test]
@@ -7181,6 +7406,17 @@ mod tests {
         let decision = github_poll_decision(&stream(), Some(&cursor), now);
         assert_eq!(decision.mode, PollMode::Full);
         assert!(!decision.allow_page_etags);
+    }
+
+    #[test]
+    fn non_github_streams_always_decide_full() {
+        let now = at("2026-01-02T01:00:00Z");
+        let stream = jira_stream();
+        let cursor = cursor_for(&stream, "2026-01-02T00:00:00Z", 2);
+        let decision = github_poll_decision(&stream, Some(&cursor), now);
+        assert_eq!(decision.mode, PollMode::Full);
+        assert!(decision.allow_page_etags);
+        assert!(!decision.invalidate_watermark);
     }
 
     #[test]

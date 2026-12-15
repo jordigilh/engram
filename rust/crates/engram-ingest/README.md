@@ -197,7 +197,8 @@ transcripts, service switch, and Python/CocoIndex removal (#232).
   keeps the last known row, forces a sweep retry, and never deletes indexed
   comments. Neither fails the stream.
 - **Conditional state is invalidated safely.** `page_etags` is cleared before a
-  snapshot is applied and on a failed/truncated pass. The sweep's cache/row/clock
+  snapshot is applied and on a failed full or truncated pass; a rate-limited
+  delta preserves them. The sweep's cache/row/clock
   write is one transaction guarded by the DB-managed
   `issue_cursors.state_revision`; a full poll that commits during the sweep bumps
   the token and makes the sweep a logged `stale=` skip instead of a failure.
@@ -416,6 +417,7 @@ The crate now builds the `engram-ingest` binary. It reads the deployment
 hindsight_url = "http://localhost:8888"          # HINDSIGHT_URL wins
 pg_dsn = "postgresql://hindsight@localhost/hindsight"  # COCOINDEX_PG_URL wins
 scan_interval_seconds = 300                      # 1..=86400
+full_reconcile_interval_seconds = 86400          # >=900; full-pass eligibility
 comment_revalidate_interval_seconds = 21600      # >=900; GitHub comment sweep
 concurrency = 1                                  # worker slots per bank, 1..=8
 allow_empty_root = false                         # true opts into deleting on an empty root
@@ -669,7 +671,8 @@ path is reused unchanged.
 - Failures are isolated per stream: a provider error is logged, its cursor is
   marked `error` with `last_polled_at`, and the remaining streams continue.
   A rate-limited stream retries on a later scan and never plans deletes from a
-  failed poll; its page-ETag inventory is cleared.
+  failed poll; a failed full pass clears its page-ETag inventory, while a
+  rate-limited delta preserves it.
 - Every GitHub stream checks `comment_sweep_due` after a successful pass. A full
   applied pass resets `last_comment_sweep_at`; an otherwise-idle 304 pass still
   runs the sweep when the interval has elapsed. The per-pass log line reports

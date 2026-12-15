@@ -1,5 +1,5 @@
 {
-  "gatewayUrl": "http://127.0.0.1:8896",
+  "gatewayUrl": "http://127.0.0.1:8898",
   "repositories": {
     "directories": {
       "<checkout-directory>": {

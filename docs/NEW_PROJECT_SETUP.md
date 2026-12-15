@@ -790,7 +790,6 @@ self-healing to fire first. Use the **family** variant instead of generic
 | Each repo's `.serena/project.yml` | Per-repo Serena language-server registration (step 7); cannot be shared/symlinked, keyed by absolute path |
 | `rust/crates/engram-ingest` | Native docs/issues/PDF/transcript ingestion |
 | `~/.engram/runtime/native-instances.toml` | Native registry of project backends (step 8) |
-| `docs/runtime-kubernaut.toml.example` | Kubernaut-only example, including the optional RCA backend; do not use as the generic template |
 | `[instances.*.backends.serena]` supervisor block (step 8a) | Rust gateway spawns one Serena per workspace; no Python multiplex service is installed |
 | `docs/native-instances.toml.example` | Canonical native registry template with the Serena supervisor block |
 | `docs/native-instances.python-rollback.toml.example` | Rollback-only URL relay for the documented soak window |

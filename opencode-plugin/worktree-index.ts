@@ -33,6 +33,13 @@ interface WorktreeUpdatedEvent {
 export interface ZvecGitRevision {
   branch: string | null
   commit: string
+  /**
+   * `HEAD^{tree}`: the content identity that survives a rebase, an amended
+   * message, or any other commit-id-only change. Optional so sidecars written
+   * before it existed keep their commit comparison instead of forcing a
+   * rebuild on upgrade.
+   */
+  tree?: string
   /** Whether tracked or untracked checkout content differed at inspection time. */
   dirty: boolean
 }
@@ -219,13 +226,19 @@ async function readGitValue(directory: string, args: string[]): Promise<string |
 
 /** Read the Git identity that was visible when a worktree was indexed. */
 export async function getZvecGitRevision(directory: string): Promise<ZvecGitRevision | undefined> {
-  const [branch, commit, dirty] = await Promise.all([
+  const [branch, commit, tree, dirty] = await Promise.all([
     readGitValue(directory, ["rev-parse", "--abbrev-ref", "HEAD"]),
     readGitValue(directory, ["rev-parse", "HEAD"]),
+    readGitValue(directory, ["rev-parse", "HEAD^{tree}"]),
     readGitDirty(directory),
   ])
   if (!commit || dirty === undefined) return undefined
-  return { branch: branch && branch !== "HEAD" ? branch : null, commit, dirty }
+  return {
+    branch: branch && branch !== "HEAD" ? branch : null,
+    commit,
+    ...(tree ? { tree } : {}),
+    dirty,
+  }
 }
 
 /** Read Git dirty state after enforcing the repository environment boundary. */
@@ -261,6 +274,7 @@ export async function readZvecProvenance(directory: string): Promise<ZvecIndexPr
       value.root !== path.resolve(directory) ||
       typeof value.commit !== "string" ||
       (value.branch !== null && typeof value.branch !== "string") ||
+      (value.tree !== undefined && typeof value.tree !== "string") ||
       typeof value.dirty !== "boolean"
     ) {
       return undefined
@@ -285,6 +299,7 @@ export async function writeZvecProvenance(
     root: path.resolve(directory),
     branch: revision.branch,
     commit: revision.commit,
+    ...(revision.tree ? { tree: revision.tree } : {}),
     dirty: revision.dirty,
   }
   try {
@@ -297,8 +312,18 @@ export async function writeZvecProvenance(
   }
 }
 
+/**
+ * Whether the indexed revision still describes the checkout.
+ *
+ * Tree-first: `HEAD^{tree}` is the content identity, so a rebase or an amended
+ * commit that leaves the tree untouched is a match even though the commit id
+ * changed. Sidecars written before `tree` existed fall back to the commit
+ * comparison, which is also the only option when Git could not report a tree.
+ */
 function revisionsMatch(left: ZvecGitRevision, right: ZvecIndexProvenance): boolean {
-  return left.branch === right.branch && left.commit === right.commit && left.dirty === right.dirty
+  if (left.dirty !== right.dirty) return false
+  if (left.tree && right.tree) return left.tree === right.tree
+  return left.branch === right.branch && left.commit === right.commit
 }
 
 /** Preserve explicit readiness failures instead of downgrading them to a rebuild attempt. */
@@ -433,6 +458,7 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
   let indexQueue: Promise<void> = Promise.resolve()
   const pendingPromises = new Map<string, Promise<void>>()
   const rebuildAfterRun = new Set<string>()
+  const forcedRebuild = new Set<string>()
 
   /** Rebuild exact authorization from stable configuration and current context. */
   async function refreshAuthorizedRoots(sessionID?: string): Promise<Map<string, string>> {
@@ -562,10 +588,19 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
       log(`could not inspect Engram ZG provenance for ${directory}: ${message}`)
     }
     if (!provenance) {
-      return { shouldIndex: true, rebuild: true, revision, reason: "missing-provenance" }
+      // A manifest without a sidecar is a workspace that some other caller
+      // indexed (MCP, or an implicit first-search build). The storage is not
+      // suspect, so index the delta and record provenance afterwards instead of
+      // throwing the index away.
+      log(`no Engram ZG provenance for ${directory}; indexing the delta and recording it`)
+      return { shouldIndex: true, rebuild: false, revision, reason: "missing-provenance" }
     }
     if (!revisionsMatch(revision, provenance)) {
-      return { shouldIndex: true, rebuild: true, revision, reason: "git-revision-changed" }
+      // Content moved: index the delta. `--rebuild` is reserved for storage
+      // that cannot be trusted (revision unavailable, recovery), because a
+      // rebuild discards the previous generations and the seed adoption that
+      // would have made this pass cheap.
+      return { shouldIndex: true, rebuild: false, revision, reason: "git-revision-changed" }
     }
     return { shouldIndex: false, rebuild: false, revision, reason: "missing" }
   }
@@ -578,16 +613,23 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
       if (rebuild) rebuildAfterRun.add(normalized)
       return existing
     }
+    // An explicit rebuild request is honoured even when the provenance check
+    // would accept the index: the caller knows the publication is uncertain
+    // (a checkout that moved mid-build), and a stale generation must not be
+    // kept.
+    if (rebuild) forcedRebuild.add(normalized)
 
     const task = indexQueue.then(async () => {
       if (disposed) return
+      const forced = forcedRebuild.delete(normalized)
       const decision = await decideIndex(normalized, aggregate)
-      if (!decision.shouldIndex) return
+      if (!decision.shouldIndex && !forced) return
+      const rebuildMode = decision.rebuild || forced
       const revisionBefore = decision.revision
-      const operation = decision.rebuild ? "rebuild" : "index"
+      const operation = rebuildMode ? "rebuild" : "index"
       log(`starting zg ${operation} for worktree ${normalized} (${decision.reason})`)
       try {
-        await runIndex(normalized, decision.rebuild)
+        await runIndex(normalized, rebuildMode)
       } catch (error) {
         if (error && typeof error === "object" && "code" in error) throw error
         const message = error instanceof Error ? error.message : String(error)

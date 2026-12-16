@@ -382,14 +382,15 @@ failure block model requests.
 
 ZG's manifest does not record Git branch, commit, or dirty-worktree provenance.
 After a successful setup, the plugin therefore writes an Engram-owned
-`.zvec-grep/engram-git-provenance.json` sidecar. A missing sidecar, a changed
-branch/commit/dirty state, or a provenance record for another root invokes
-`zvec_grep_index(root, rebuild: true)` before the worktree is considered ready.
-The container scheduler serializes and deduplicates index operations, and a
-checkout that changes during a rebuild gets a follow-up rebuild rather than
-being marked fresh with the old revision.
-Readiness has a finite retry budget and provenance persistence failures reject
-the gate instead of retrying forever.
+`.zvec-grep/engram-git-provenance.json` sidecar recording the branch, the commit,
+`HEAD^{tree}`, and the dirty state. Freshness compares the tree and the dirty
+state, so a rebase, an amended message, or any other commit-id-only change
+indexes nothing. A changed tree, or a missing sidecar, enqueues an ordinary
+incremental `zvec_grep_index` and rewrites the sidecar afterwards; the explicit
+`rebuild` path is reserved for a checkout whose Git revision cannot be read at
+all. A checkout that changes during a build gets a follow-up rebuild rather than
+being marked fresh with the old revision. Readiness has a finite retry budget and
+provenance persistence failures reject the gate instead of retrying forever.
 
 There is no host `zg` executable or host Jieba configuration in this path. The
 container image supplies the matching runtime and dictionary. Persistent

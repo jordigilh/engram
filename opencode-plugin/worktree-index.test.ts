@@ -504,7 +504,7 @@ describe("createWorktreeIndexer", () => {
     await indexer.refresh()
     await indexer.waitForIdle()
 
-    expect(calls).toEqual([{ directory: "/worktrees/dirty", rebuild: true }])
+    expect(calls).toEqual([{ directory: "/worktrees/dirty", rebuild: false }])
     indexer.dispose()
   })
 
@@ -604,7 +604,7 @@ describe("createWorktreeIndexer", () => {
     indexer.dispose()
   })
 
-  test("rebuilds an existing manifest when its Engram Git provenance is stale", async () => {
+  test("indexes the delta when its Engram Git provenance is stale", async () => {
     const revision: ZvecGitRevision = { branch: "fix/new-route", commit: "new-commit", dirty: false }
     const previous: ZvecIndexProvenance = {
       version: 2,
@@ -632,7 +632,7 @@ describe("createWorktreeIndexer", () => {
     await indexer.refresh()
     await indexer.waitForIdle()
 
-    expect(calls).toEqual([{ directory: "/worktrees/stale-branch", rebuild: true }])
+    expect(calls).toEqual([{ directory: "/worktrees/stale-branch", rebuild: false }])
     expect(saved).toEqual({ version: 2, root: "/worktrees/stale-branch", ...revision })
     indexer.dispose()
   })
@@ -709,10 +709,116 @@ describe("createWorktreeIndexer", () => {
     await indexer.waitForIdle()
 
     expect(calls).toEqual([
-      { directory: "/worktrees/branch-race", rebuild: true },
+      { directory: "/worktrees/branch-race", rebuild: false },
+      // The checkout moved while the delta was building, so the follow-up is an
+      // explicit rebuild of the now-uncertain publication.
       { directory: "/worktrees/branch-race", rebuild: true },
     ])
     expect(saved).toEqual([{ version: 2, root: "/worktrees/branch-race", ...revisions[2] }])
+    indexer.dispose()
+  })
+
+  test("does not index when only the commit id changed but the tree did not", async () => {
+    const revision: ZvecGitRevision = {
+      branch: "fix/rebase",
+      commit: "rebased-commit",
+      tree: "same-tree",
+      dirty: false,
+    }
+    const previous: ZvecIndexProvenance = {
+      version: 2,
+      root: "/worktrees/rebase",
+      branch: "fix/rebase",
+      commit: "original-commit",
+      tree: "same-tree",
+      dirty: false,
+    }
+    const calls: Array<{ directory: string; rebuild: boolean }> = []
+    const indexer = createWorktreeIndexer({
+      projectID: "project-service-api",
+      canonicalDirectory: "/repos/service-api",
+      listWorktrees: async () => [{ directory: "/worktrees/rebase" }],
+      hasManifest: async () => true,
+      getRevision: async () => revision,
+      readProvenance: async () => previous,
+      writeProvenance: async () => {},
+      runIndex: async (directory, rebuild) => calls.push({ directory, rebuild }),
+      log: () => {},
+    })
+
+    await indexer.refresh()
+    await indexer.waitForIdle()
+
+    expect(calls).toEqual([])
+    indexer.dispose()
+  })
+
+  test("indexes the delta when the tree changed", async () => {
+    const revision: ZvecGitRevision = {
+      branch: "main",
+      commit: "next-commit",
+      tree: "next-tree",
+      dirty: false,
+    }
+    const previous: ZvecIndexProvenance = {
+      version: 2,
+      root: "/worktrees/tree-changed",
+      branch: "main",
+      commit: "previous-commit",
+      tree: "previous-tree",
+      dirty: false,
+    }
+    const calls: Array<{ directory: string; rebuild: boolean }> = []
+    const indexer = createWorktreeIndexer({
+      projectID: "project-service-api",
+      canonicalDirectory: "/repos/service-api",
+      listWorktrees: async () => [{ directory: "/worktrees/tree-changed" }],
+      hasManifest: async () => true,
+      getRevision: async () => revision,
+      readProvenance: async () => previous,
+      writeProvenance: async () => {},
+      runIndex: async (directory, rebuild) => calls.push({ directory, rebuild }),
+      log: () => {},
+    })
+
+    await indexer.refresh()
+    await indexer.waitForIdle()
+
+    expect(calls).toEqual([{ directory: "/worktrees/tree-changed", rebuild: false }])
+    indexer.dispose()
+  })
+
+  test("compares commits for a sidecar written before tree ids existed", async () => {
+    const revision: ZvecGitRevision = {
+      branch: "main",
+      commit: "next-commit",
+      tree: "next-tree",
+      dirty: false,
+    }
+    const previous: ZvecIndexProvenance = {
+      version: 2,
+      root: "/worktrees/legacy",
+      branch: "main",
+      commit: "previous-commit",
+      dirty: false,
+    }
+    const calls: Array<{ directory: string; rebuild: boolean }> = []
+    const indexer = createWorktreeIndexer({
+      projectID: "project-service-api",
+      canonicalDirectory: "/repos/service-api",
+      listWorktrees: async () => [{ directory: "/worktrees/legacy" }],
+      hasManifest: async () => true,
+      getRevision: async () => revision,
+      readProvenance: async () => previous,
+      writeProvenance: async () => {},
+      runIndex: async (directory, rebuild) => calls.push({ directory, rebuild }),
+      log: () => {},
+    })
+
+    await indexer.refresh()
+    await indexer.waitForIdle()
+
+    expect(calls).toEqual([{ directory: "/worktrees/legacy", rebuild: false }])
     indexer.dispose()
   })
 })

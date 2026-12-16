@@ -402,11 +402,13 @@ this build does not know - cannot be trusted as freshness evidence, so that
 workspace is rebuilt rather than indexed as a delta.
 
 A clean checkout whose tree moves during a build, or a dirty checkout whose commit
-moves, gets a follow-up rebuild, including on the first index. Unstaged edits that
-land during a pass are not detected, because `HEAD` cannot see them. An explicit
-rebuild is otherwise used only when a checkout's Git revision cannot be read at
-all, and in that case the workspace is not marked fresh; a Git root listed in
-`aggregateRoots` is the one exception, since its own manifest is its readiness
+moves, gets a follow-up rebuild, including on the first index. The sidecar is
+first marked unverified, so a restart before the follow-up finishes still
+rebuilds, and the recovery obligation survives a failed follow-up. Unstaged edits
+that land during a pass are not detected, because `HEAD` cannot see them. An
+explicit rebuild is otherwise used only when a checkout's Git revision cannot be
+read at all, and in that case the workspace is not marked fresh; a Git root listed
+in `aggregateRoots` is the one exception, since its own manifest is its readiness
 contract. Readiness has a finite retry budget and provenance persistence failures
 reject the gate instead of retrying forever.
 

@@ -714,7 +714,8 @@ describe("createWorktreeIndexer", () => {
       hasManifest: async () => true,
       getRevision: async () => revisions[Math.min(getRevisionCall++, revisions.length - 1)],
       readProvenance: async () => previous,
-      writeProvenance: async (directory, revision) => saved.push({ version: 2, root: directory, ...revision }),
+      writeProvenance: async (directory, revision, pending) =>
+        saved.push({ version: 2, root: directory, ...revision, ...(pending ? { pending: true } : {}) }),
       runIndex: async (directory, rebuild) => {
         calls.push({ directory, rebuild })
         if (calls.length === 1) {
@@ -738,7 +739,10 @@ describe("createWorktreeIndexer", () => {
       // follow-up is an explicit rebuild of the now-uncertain publication.
       { directory: "/worktrees/branch-race", rebuild: true },
     ])
-    expect(saved).toEqual([{ version: 2, root: "/worktrees/branch-race", ...revisions[2] }])
+    expect(saved).toEqual([
+      { version: 2, root: "/worktrees/branch-race", ...revisions[0], pending: true },
+      { version: 2, root: "/worktrees/branch-race", ...revisions[2] },
+    ])
     indexer.dispose()
   })
 
@@ -966,7 +970,8 @@ describe("createWorktreeIndexer", () => {
       hasManifest: async () => indexed,
       getRevision: async () => revisions[Math.min(getRevisionCall++, revisions.length - 1)],
       readProvenance: async () => undefined,
-      writeProvenance: async (directory, revision) => saved.push({ version: 2, root: directory, ...revision }),
+      writeProvenance: async (directory, revision, pending) =>
+        saved.push({ version: 2, root: directory, ...revision, ...(pending ? { pending: true } : {}) }),
       runIndex: async (directory, rebuild) => {
         calls.push({ directory, rebuild })
         indexed = true
@@ -981,7 +986,10 @@ describe("createWorktreeIndexer", () => {
       { directory: "/worktrees/first-index-race", rebuild: false },
       { directory: "/worktrees/first-index-race", rebuild: true },
     ])
-    expect(saved).toEqual([{ version: 2, root: "/worktrees/first-index-race", ...revisions[1] }])
+    expect(saved).toEqual([
+      { version: 2, root: "/worktrees/first-index-race", ...revisions[0], pending: true },
+      { version: 2, root: "/worktrees/first-index-race", ...revisions[1] },
+    ])
     expect(getRevisionCall).toBe(4)
     indexer.dispose()
   })
@@ -998,7 +1006,8 @@ describe("createWorktreeIndexer", () => {
       getRevision: async () => undefined,
       isGitWorktree: async () => true,
       readProvenance: async () => undefined,
-      writeProvenance: async (directory, revision) => saved.push({ version: 2, root: directory, ...revision }),
+      writeProvenance: async (directory, revision, pending) =>
+        saved.push({ version: 2, root: directory, ...revision, ...(pending ? { pending: true } : {}) }),
       runIndex: async (directory, rebuild) => {
         calls.push({ directory, rebuild })
         indexed = true
@@ -1029,7 +1038,8 @@ describe("createWorktreeIndexer", () => {
       getRevision: async () => undefined,
       isGitWorktree: async () => true,
       readProvenance: async () => undefined,
-      writeProvenance: async (directory, revision) => saved.push({ version: 2, root: directory, ...revision }),
+      writeProvenance: async (directory, revision, pending) =>
+        saved.push({ version: 2, root: directory, ...revision, ...(pending ? { pending: true } : {}) }),
       runIndex: async (directory, rebuild) => calls.push({ directory, rebuild }),
       log: () => {},
     })
@@ -1089,6 +1099,106 @@ describe("createWorktreeIndexer", () => {
       })
 
       await indexer.ensureIndexed(fixture)
+
+      expect(calls.map((call) => call.rebuild)).toEqual([true])
+      indexer.dispose()
+    } finally {
+      await rm(fixture, { recursive: true, force: true })
+    }
+  })
+
+  test("rebuilds when the sidecar is marked unverified", async () => {
+    const revision: ZvecGitRevision = { branch: "main", commit: "c1", tree: "T1", dirty: false }
+    const calls: Array<{ directory: string; rebuild: boolean }> = []
+    const indexer = createWorktreeIndexer({
+      projectID: "project-service-api",
+      canonicalDirectory: "/repos/service-api",
+      listWorktrees: async () => [{ directory: "/worktrees/unverified" }],
+      hasManifest: async () => true,
+      getRevision: async () => revision,
+      readProvenance: async () => ({
+        version: 2,
+        root: "/worktrees/unverified",
+        branch: "main",
+        commit: "c1",
+        tree: "T1",
+        dirty: false,
+        pending: true,
+      }),
+      runIndex: async (directory, rebuild) => calls.push({ directory, rebuild }),
+      writeProvenance: async () => {},
+      log: () => {},
+    })
+
+    await indexer.refresh()
+    await indexer.waitForIdle()
+
+    expect(calls.map((call) => call.rebuild)).toEqual([true])
+    indexer.dispose()
+  })
+
+  test("keeps the recovery obligation when the follow-up rebuild fails", async () => {
+    const revisions: ZvecGitRevision[] = [
+      { branch: "main", commit: "c1", tree: "T1", dirty: true },
+      { branch: "main", commit: "c1", tree: "T1", dirty: true },
+      { branch: "main", commit: "c2", tree: "T1", dirty: true },
+      { branch: "main", commit: "c2", tree: "T1", dirty: true },
+      { branch: "main", commit: "c2", tree: "T1", dirty: true },
+    ]
+    const calls: Array<{ directory: string; rebuild: boolean }> = []
+    let getRevisionCall = 0
+    const indexer = createWorktreeIndexer({
+      projectID: "project-service-api",
+      canonicalDirectory: "/repos/service-api",
+      listWorktrees: async () => [{ directory: "/worktrees/recovery-retained" }],
+      hasManifest: async () => true,
+      getRevision: async () => revisions[Math.min(getRevisionCall++, revisions.length - 1)],
+      readProvenance: async () => ({
+        version: 2,
+        root: "/worktrees/recovery-retained",
+        branch: "main",
+        commit: "c0",
+        tree: "T1",
+        dirty: true,
+      }),
+      runIndex: async (directory, rebuild) => {
+        calls.push({ directory, rebuild })
+        if (calls.length === 2) throw new Error("index failed")
+      },
+      writeProvenance: async () => {},
+      log: () => {},
+    })
+
+    await indexer.refresh()
+    await indexer.waitForIdle()
+    await indexer.refresh()
+    await indexer.waitForIdle()
+
+    expect(calls.map((call) => call.rebuild)).toEqual([false, true, true])
+    indexer.dispose()
+  })
+
+  test("rebuilds when the sidecar directory cannot be resolved", async () => {
+    const fixture = await mkdtemp(path.join(tmpdir(), "engram-zvec-dangling-dir-"))
+    try {
+      // `.zvec-grep` is a dangling link: the sidecar path cannot resolve even
+      // though the manifest was readable, so the pair is unverified.
+      await symlink(path.join(fixture, "missing-zvec-dir"), path.join(fixture, ".zvec-grep"))
+      const revision: ZvecGitRevision = { branch: "main", commit: "c1", tree: "T1", dirty: false }
+      const calls: Array<{ directory: string; rebuild: boolean }> = []
+      const indexer = createWorktreeIndexer({
+        projectID: "project-service-api",
+        canonicalDirectory: "/repos/service-api",
+        listWorktrees: async () => [{ directory: fixture }],
+        hasManifest: async () => true,
+        getRevision: async () => revision,
+        runIndex: async (directory, rebuild) => calls.push({ directory, rebuild }),
+        log: () => {},
+      })
+
+      await expect(indexer.ensureIndexed(fixture)).rejects.toMatchObject({
+        code: "ZVEC_FRESHNESS_UNPROVEN",
+      })
 
       expect(calls.map((call) => call.rebuild)).toEqual([true])
       indexer.dispose()
@@ -1193,7 +1303,8 @@ describe("createWorktreeIndexer", () => {
       hasManifest: async () => true,
       getRevision: async () => revisions[Math.min(getRevisionCall++, revisions.length - 1)],
       readProvenance: async () => previous,
-      writeProvenance: async (directory, revision) => saved.push({ version: 2, root: directory, ...revision }),
+      writeProvenance: async (directory, revision, pending) =>
+        saved.push({ version: 2, root: directory, ...revision, ...(pending ? { pending: true } : {}) }),
       runIndex: async () => {},
       log: () => {},
     })

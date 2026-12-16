@@ -1598,6 +1598,30 @@ describe("createWorktreeIndexer", () => {
     }
   })
 
+  test("keeps both sides of a tracked rename in the dirty digest", async () => {
+    const fixture = await mkdtemp(path.join(tmpdir(), "engram-zvec-rename-digest-"))
+    const checkout = path.join(fixture, "checkout")
+    try {
+      await initializeGitRepository(checkout)
+      await writeFile(path.join(checkout, "old.ts"), "same bytes\n")
+      runGit(checkout, ["add", "old.ts"])
+      runGit(checkout, ["commit", "-m", "add old"])
+      runGit(checkout, ["mv", "old.ts", "new.ts"])
+      const renamed = await getZvecGitRevision(checkout)
+
+      // Restoring the source with its original bytes is invisible to a
+      // rename-collapsed name list; it must still change the digest.
+      await writeFile(path.join(checkout, "old.ts"), "same bytes\n")
+      runGit(checkout, ["add", "old.ts"])
+      const restored = await getZvecGitRevision(checkout)
+
+      expect(renamed?.digest).toBeString()
+      expect(restored?.digest).not.toBe(renamed?.digest)
+    } finally {
+      await rm(fixture, { recursive: true, force: true })
+    }
+  })
+
   test("re-indexes when the dirty content digest changes and stays idle when it does not", async () => {
     const revision: ZvecGitRevision = {
       branch: "main",
@@ -1736,13 +1760,14 @@ describe("createWorktreeIndexer", () => {
       return { branch: "main", commit: `c${revisionCount}`, tree: `T${revisionCount}`, dirty: false }
     }
     let current: ZvecIndexProvenance | undefined
+    let manifestPresent = true
     const calls: Array<{ directory: string; rebuild: boolean }> = []
     const logs: string[] = []
     const indexer = createWorktreeIndexer({
       projectID: "project-service-api",
       canonicalDirectory: "/repos/service-api",
       listWorktrees: async () => [{ directory: "/worktrees/moving" }],
-      hasManifest: async () => true,
+      hasManifest: async () => manifestPresent,
       getRevision: async () => settled ?? nextRevision(),
       readProvenance: async () => current,
       writeProvenance: async (directory, revision, pending) => {
@@ -1783,11 +1808,27 @@ describe("createWorktreeIndexer", () => {
     await indexer.refresh()
     await indexer.waitForIdle()
     expect(calls).toHaveLength(9)
+
+    // An unsettled root whose manifest disappeared still reads Git: two
+    // agreeing observations release the latch so the missing manifest can be
+    // recreated by the background path.
+    manifestPresent = false
+    settled = { branch: "main", commit: "settled-again", tree: "settled-tree-2", dirty: false }
+    await indexer.refresh()
+    await indexer.waitForIdle()
+    expect(calls).toHaveLength(9)
+    await indexer.refresh()
+    await indexer.waitForIdle()
+    expect(calls).toHaveLength(10)
     indexer.dispose()
   })
 
   test("upgrades a queued index to one rebuild instead of running a delta and a rebuild", async () => {
     let releaseHead: (() => void) | undefined
+    let signalHeadStarted: (() => void) | undefined
+    const headStarted = new Promise<void>((resolve) => {
+      signalHeadStarted = resolve
+    })
     let headBlocked = false
     let queuedManifest = true
     let queuedReads = 0
@@ -1819,6 +1860,7 @@ describe("createWorktreeIndexer", () => {
             headBlocked = true
             await new Promise<void>((resolve) => {
               releaseHead = resolve
+              signalHeadStarted?.()
             })
           }
           return
@@ -1829,10 +1871,10 @@ describe("createWorktreeIndexer", () => {
     })
 
     await indexer.refresh()
-    while (!releaseHead) await Promise.resolve()
+    await headStarted
     // The queued root now requests a rebuild while it is still behind the head.
     await indexer.refresh()
-    releaseHead()
+    releaseHead?.()
     await indexer.waitForIdle()
 
     expect(queuedCalls).toEqual([{ directory: "/worktrees/queued-rebuild", rebuild: true }])

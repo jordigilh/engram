@@ -344,7 +344,9 @@ async function updateDigestEntry(hash: ReturnType<typeof createHash>, directory:
  * blob of an unstaged working-tree change, so different edits hash identically.
  * Instead, enumerate the changed paths with NUL-safe names and hash the
  * working-tree entry itself. Tracked changes (staged and unstaged) come from
- * `git diff HEAD --name-only`; non-ignored untracked entries from `ls-files`.
+ * `git diff HEAD --name-only --no-renames`, which keeps both the source and the
+ * destination of a rename so restoring a moved-away file changes the digest;
+ * non-ignored untracked entries come from `ls-files`.
  * Symlinks are hashed by target and non-regular files by type, so a FIFO or a
  * link outside the workspace can never block or exhaust the index queue.
  * `.zvec-grep` is excluded so writing the index cannot invalidate its own
@@ -356,7 +358,7 @@ async function updateDigestEntry(hash: ReturnType<typeof createHash>, directory:
  */
 async function readGitDirtyDigest(directory: string): Promise<string> {
   const hash = createHash("sha256")
-  const changed = await readGitOutput(directory, ["diff", "HEAD", "--name-only", "-z", "--no-color", "--no-ext-diff"])
+  const changed = await readGitOutput(directory, ["diff", "HEAD", "--name-only", "-z", "--no-renames", "--no-color", "--no-ext-diff"])
   if (changed === undefined) hash.update("changed:unavailable\0")
   const tracked = (changed ?? "")
     .split("\0")
@@ -1093,7 +1095,14 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
           revisionUnavailable.delete(normalized)
         }
         if (!decision.shouldIndex && !forcedRebuild.has(normalized)) continue
-        if (!forcedRebuild.has(normalized) && suppressUnsettled(normalized, decision.revision)) {
+        // An unsettled root whose manifest disappeared has no decision revision.
+        // Read Git anyway, so two agreeing observations can release the latch
+        // and the missing-manifest decision can recreate the index.
+        const observedRevision = decision.revision
+          ?? (unsettledRoots.has(normalized)
+            ? await getRevision(normalized).catch(() => undefined)
+            : undefined)
+        if (!forcedRebuild.has(normalized) && suppressUnsettled(normalized, observedRevision)) {
           log(`worktree ${normalized} is still moving; waiting for it to settle before the next background index`)
           continue
         }

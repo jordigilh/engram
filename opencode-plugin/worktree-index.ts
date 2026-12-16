@@ -908,6 +908,11 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
               "zg --index completed without creating .zvec-grep/manifest.json",
             )
           }
+          // The manifest pass discharged any forced recovery for this
+          // manifest-authorized root; keep the revision latch for background
+          // suppression.
+          forcedRebuild.delete(normalized)
+          clearSettled(normalized)
           return
         }
         throw new ZvecReadinessError(
@@ -1024,14 +1029,23 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
         if (!current) {
           // An aggregate root's readiness contract is its regular manifest, not
           // a Git revision. Keep the latch for background suppression, but do
-          // not turn it into a readiness failure while that manifest is valid.
-          if (authorization.aggregate && (await hasManifest(normalized))) return
-          throw new ZvecReadinessError(
-            "ZVEC_FRESHNESS_UNPROVEN",
-            `could not prove Git freshness for ${normalized}; refusing to mark zvec ready`,
-          )
+          // not turn it into a readiness failure while that manifest is valid
+          // and no recovery is still owed. A missing manifest falls through to
+          // the index decision so the background path can recreate it.
+          if (
+            authorization.aggregate
+            && !forcedRebuild.has(normalized)
+            && (await hasManifest(normalized))
+          ) return
+          if (!authorization.aggregate) {
+            throw new ZvecReadinessError(
+              "ZVEC_FRESHNESS_UNPROVEN",
+              `could not prove Git freshness for ${normalized}; refusing to mark zvec ready`,
+            )
+          }
+        } else {
+          revisionUnavailable.delete(normalized)
         }
-        revisionUnavailable.delete(normalized)
       }
 
       const decision = await decideIndex(normalized, authorization.aggregate)

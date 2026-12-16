@@ -1131,18 +1131,22 @@ describe("createWorktreeIndexer", () => {
   test("treats an unreadable-revision aggregate root's manifest as its readiness contract", async () => {
     const saved: ZvecIndexProvenance[] = []
     const calls: Array<{ directory: string; rebuild: boolean }> = []
+    let manifestPresent = true
     const indexer = createWorktreeIndexer({
       projectID: "project-service-api",
       canonicalDirectory: "/repos/service-api",
       aggregateRoots: ["/worktrees/aggregate-no-revision"],
       listWorktrees: async () => [],
-      hasManifest: async () => true,
+      hasManifest: async () => manifestPresent,
       getRevision: async () => undefined,
       isGitWorktree: async () => true,
       readProvenance: async () => undefined,
       writeProvenance: async (directory, revision, pending) =>
         saved.push({ version: 2, root: directory, ...revision, ...(pending ? { pending: true } : {}) }),
-      runIndex: async (directory, rebuild) => calls.push({ directory, rebuild }),
+      runIndex: async (directory, rebuild) => {
+        calls.push({ directory, rebuild })
+        manifestPresent = true
+      },
       log: () => {},
     })
 
@@ -1152,8 +1156,15 @@ describe("createWorktreeIndexer", () => {
     await indexer.waitForIdle()
     // A later gated request must still admit the root on its manifest.
     await indexer.ensureIndexed("/worktrees/aggregate-no-revision")
-
     expect(calls).toHaveLength(1)
+
+    // If the manifest disappears, a gated request must recreate it instead of
+    // throwing on the latch.
+    manifestPresent = false
+    await indexer.ensureIndexed("/worktrees/aggregate-no-revision")
+    expect(calls).toHaveLength(2)
+    expect(manifestPresent).toBe(true)
+
     expect(saved).toEqual([])
     indexer.dispose()
   })

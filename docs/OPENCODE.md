@@ -287,9 +287,11 @@ project receives automatic indexing implicitly; list each route explicitly:
 
 For every configured route, the plugin watches OpenCode's
 `worktree.updated` events and calls the loopback zvec-grep MCP endpoint's
-`zvec_grep_index` tool for each sibling worktree that does not have a usable
-local index. It also reconciles the worktree inventory when the plugin starts,
-so a worktree created while the event stream was disconnected is not missed.
+`zvec_grep_index` tool for each sibling worktree whose committed tree,
+branch/commit, or dirty state differs from its recorded provenance, or whose
+provenance is missing. It also reconciles the worktree inventory when the plugin
+starts, so a worktree created while the event stream was disconnected is not
+missed.
 The canonical checkout is left unchanged. The container mounts the authorized
 host roots and writes each sibling's `.zvec-grep` index in place; source and
 embedding execution stay inside the container.
@@ -382,14 +384,33 @@ failure block model requests.
 
 ZG's manifest does not record Git branch, commit, or dirty-worktree provenance.
 After a successful setup, the plugin therefore writes an Engram-owned
-`.zvec-grep/engram-git-provenance.json` sidecar. A missing sidecar, a changed
-branch/commit/dirty state, or a provenance record for another root invokes
-`zvec_grep_index(root, rebuild: true)` before the worktree is considered ready.
-The container scheduler serializes and deduplicates index operations, and a
-checkout that changes during a rebuild gets a follow-up rebuild rather than
-being marked fresh with the old revision.
-Readiness has a finite retry budget and provenance persistence failures reject
-the gate instead of retrying forever.
+`.zvec-grep/engram-git-provenance.json` sidecar recording the branch, the commit,
+the dirty state, and `HEAD^{tree}` when Git reports one.
+
+When both the checkout and the sidecar are clean and both report a tree id,
+freshness is decided by that tree id: a rebase or an amended message that leaves
+the tree untouched indexes nothing. Otherwise the check falls back to branch and
+commit. A dirty checkout is compared that way, so a message-only amend on a dirty
+checkout re-indexes while unstaged edits alone do not, because `HEAD` cannot see
+them. A dirty-state change in either direction enqueues an incremental pass.
+
+A sidecar without a tree id keeps the branch and commit comparison. A pass
+records whatever the post-build read returns, so the tree comparison starts only
+once a pass has recorded a tree on a clean checkout. A sidecar that is present
+but unreadable - truncated, copied in from another root, or written by a version
+this build does not know - cannot be trusted as freshness evidence, so that
+workspace is rebuilt rather than indexed as a delta.
+
+A clean checkout whose tree moves during a build, or a dirty checkout whose commit
+moves, gets a follow-up rebuild, including on the first index. The sidecar is
+first marked unverified, so a restart before the follow-up finishes still
+rebuilds, and the recovery obligation survives a failed follow-up. Unstaged edits
+that land during a pass are not detected, because `HEAD` cannot see them. An
+explicit rebuild is otherwise used only when a checkout's Git revision cannot be
+read at all, and in that case the workspace is not marked fresh; a Git root listed
+in `aggregateRoots` is the one exception, since its own manifest is its readiness
+contract. Readiness has a finite retry budget and provenance persistence failures
+reject the gate instead of retrying forever.
 
 There is no host `zg` executable or host Jieba configuration in this path. The
 container image supplies the matching runtime and dictionary. Persistent

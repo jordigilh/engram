@@ -302,32 +302,49 @@ function digestEntry(directory: string, entry: string): Promise<string> {
         return `unreadable-link:${(error as NodeJS.ErrnoException).code ?? "error"}`
       }
     }
-    if (!info.isFile()) return `special:${info.mode}`
-    if (info.size > MAX_DIGEST_FILE_BYTES) return `large:${info.size}:${info.mtimeMs}`
 
     // A lexical prefix check is not enough: an ancestor directory can be a
-    // symlink to an external tree. Resolve both sides before opening so an
-    // entry reached through such a link is never read or reported fresh.
+    // symlink to an external tree. Resolve the root and the entry before doing
+    // anything with the entry's type or size, so an external large file cannot
+    // influence the digest either.
+    let realRoot: string
+    let realTarget: string
     try {
-      const [realRoot, realTarget] = await Promise.all([realpath(root), realpath(target)])
-      if (realTarget !== realRoot && !realTarget.startsWith(`${realRoot}${path.sep}`)) {
-        return `outside-link:${entry}`
-      }
+      [realRoot, realTarget] = await Promise.all([realpath(root), realpath(target)])
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
       if (code === "ENOENT") return "missing"
       return `unreadable:${info.size}:${info.mtimeMs}:${code ?? "error"}`
     }
+    if (realTarget !== realRoot && !realTarget.startsWith(`${realRoot}${path.sep}`)) {
+      return `outside-link:${entry}`
+    }
 
-    // Re-check the object actually opened: a writer can swap the entry between
-    // lstat and open. O_NOFOLLOW refuses a final-component symlink, O_NONBLOCK
-    // prevents a FIFO with no writer from blocking before fstat runs, and the
-    // bounded read uses the opened descriptor's own size rather than the
-    // pre-check.
+    if (!info.isFile()) return `special:${info.mode}`
+    if (info.size > MAX_DIGEST_FILE_BYTES) return `large:${info.size}:${info.mtimeMs}`
+
+    // Re-check the object actually opened: a writer can swap an ancestor or the
+    // final entry between the pre-check and open. O_NOFOLLOW refuses a
+    // final-component symlink, O_NONBLOCK prevents a FIFO with no writer from
+    // blocking before fstat runs, and the post-open realpath + inode comparison
+    // rejects an entry that resolved through a changed ancestor.
     try {
       const handle = await open(target, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK)
       try {
         const opened = await handle.stat()
+        let openedReal: string
+        try {
+          openedReal = await realpath(target)
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code
+          if (code === "ENOENT") return "missing"
+          return `unreadable:${opened.size}:${opened.mtimeMs}:${code ?? "error"}`
+        }
+        if (openedReal !== realRoot && !openedReal.startsWith(`${realRoot}${path.sep}`)) {
+          return `outside-link:${entry}`
+        }
+        const settled = await lstat(openedReal)
+        if (settled.dev !== opened.dev || settled.ino !== opened.ino) return `outside-link:${entry}`
         if (!opened.isFile()) return `special:${opened.mode}`
         if (opened.size > MAX_DIGEST_FILE_BYTES) return `large:${opened.size}:${opened.mtimeMs}`
         const buffer = Buffer.alloc(opened.size)
@@ -1071,7 +1088,20 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
             authorization.aggregate
             && !forcedRebuild.has(normalized)
             && (await hasManifest(normalized))
-          ) return
+          ) {
+            // Eligibility still applies: a path that became a bare repository
+            // cannot supply the worktree state freshness requires, even when an
+            // old manifest and latch are present.
+            let bare = false
+            try {
+              bare = await isBareRepository(normalized)
+            } catch (error) {
+              rethrowReadinessError(error)
+              const message = error instanceof Error ? error.message : String(error)
+              log(`could not determine whether ${normalized} is a bare Git repository: ${message}`)
+            }
+            if (!bare) return
+          }
           if (!authorization.aggregate) {
             throw new ZvecReadinessError(
               "ZVEC_FRESHNESS_UNPROVEN",

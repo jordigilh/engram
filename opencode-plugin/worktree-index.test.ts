@@ -1132,6 +1132,7 @@ describe("createWorktreeIndexer", () => {
     const saved: ZvecIndexProvenance[] = []
     const calls: Array<{ directory: string; rebuild: boolean }> = []
     let manifestPresent = true
+    let bareRepository = false
     const indexer = createWorktreeIndexer({
       projectID: "project-service-api",
       canonicalDirectory: "/repos/service-api",
@@ -1140,6 +1141,7 @@ describe("createWorktreeIndexer", () => {
       hasManifest: async () => manifestPresent,
       getRevision: async () => undefined,
       isGitWorktree: async () => true,
+      isBareRepository: async () => bareRepository,
       readProvenance: async () => undefined,
       writeProvenance: async (directory, revision, pending) =>
         saved.push({ version: 2, root: directory, ...revision, ...(pending ? { pending: true } : {}) }),
@@ -1164,6 +1166,13 @@ describe("createWorktreeIndexer", () => {
     await indexer.ensureIndexed("/worktrees/aggregate-no-revision")
     expect(calls).toHaveLength(2)
     expect(manifestPresent).toBe(true)
+
+    // A latched aggregate that becomes a bare repository must not pass the
+    // manifest shortcut; eligibility is checked before readiness.
+    bareRepository = true
+    await expect(indexer.ensureIndexed("/worktrees/aggregate-no-revision")).rejects.toMatchObject({
+      code: "ZVEC_ROOT_NOT_AUTHORIZED",
+    })
 
     expect(saved).toEqual([])
     indexer.dispose()
@@ -1689,11 +1698,13 @@ describe("createWorktreeIndexer", () => {
       await rm(path.join(checkout, "dir"), { recursive: true, force: true })
       await mkdir(external)
       const externalFile = path.join(external, "a.txt")
-      await writeFile(externalFile, "outside\n")
+      // Larger than the digest read cap: its metadata must not be fingerprinted
+      // before the containment check either.
+      await writeFile(externalFile, "x".repeat(1_048_577))
       await symlink(external, path.join(checkout, "dir"))
 
       const before = await getZvecGitRevision(checkout)
-      await writeFile(externalFile, "outside changed\n")
+      await writeFile(externalFile, "y".repeat(1_048_577))
       const after = await getZvecGitRevision(checkout)
 
       expect(before?.dirty).toBe(true)

@@ -1603,6 +1603,10 @@ describe("createWorktreeIndexer", () => {
       const restricted = await getZvecGitRevision(checkout)
       expect(restricted?.digest).toBeString()
       expect(restricted?.dirty).toBe(true)
+      // A FIFO entry must be classified without blocking on open.
+      execFileSync("mkfifo", [path.join(checkout, "pipe")])
+      const withFifo = await getZvecGitRevision(checkout)
+      expect(withFifo?.digest).toBeString()
     } finally {
       await chmod(unreadable, 0o600).catch(() => {})
       await rm(fixture, { recursive: true, force: true })
@@ -1631,6 +1635,41 @@ describe("createWorktreeIndexer", () => {
     } finally {
       await rm(fixture, { recursive: true, force: true })
     }
+  })
+
+  test("re-indexes a dirty checkout whose commit changed when tree ids are unavailable", async () => {
+    const revision: ZvecGitRevision = {
+      branch: "main",
+      commit: "next-commit",
+      dirty: true,
+      digest: "D",
+    }
+    const previous: ZvecIndexProvenance = {
+      version: 2,
+      root: "/worktrees/dirty-no-tree",
+      branch: "main",
+      commit: "previous-commit",
+      dirty: true,
+      digest: "D",
+    }
+    const calls: Array<{ directory: string; rebuild: boolean }> = []
+    const indexer = createWorktreeIndexer({
+      projectID: "project-service-api",
+      canonicalDirectory: "/repos/service-api",
+      listWorktrees: async () => [{ directory: "/worktrees/dirty-no-tree" }],
+      hasManifest: async () => true,
+      getRevision: async () => revision,
+      readProvenance: async () => previous,
+      writeProvenance: async () => {},
+      runIndex: async (directory, rebuild) => calls.push({ directory, rebuild }),
+      log: () => {},
+    })
+
+    await indexer.refresh()
+    await indexer.waitForIdle()
+
+    expect(calls).toEqual([{ directory: "/worktrees/dirty-no-tree", rebuild: false }])
+    indexer.dispose()
   })
 
   test("re-indexes when the dirty content digest changes and stays idle when it does not", async () => {

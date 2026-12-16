@@ -306,9 +306,10 @@ function digestEntry(directory: string, entry: string): Promise<string> {
     if (info.size > MAX_DIGEST_FILE_BYTES) return `large:${info.size}:${info.mtimeMs}`
 
     // Re-check the object actually opened: a writer can swap the entry between
-    // lstat and open. O_NOFOLLOW refuses a symlink, and the bounded read uses
+    // lstat and open. O_NOFOLLOW refuses a symlink, O_NONBLOCK prevents a FIFO
+    // with no writer from blocking before fstat runs, and the bounded read uses
     // the opened descriptor's own size rather than the pre-check.
-    const handle = await open(target, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW)
+    const handle = await open(target, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK)
     try {
       const opened = await handle.stat()
       if (!opened.isFile()) return `special:${opened.mode}`
@@ -481,9 +482,17 @@ export async function writeZvecProvenance(
 function revisionsMatch(left: ZvecGitRevision, right: ZvecIndexProvenance): boolean {
   if (left.dirty !== right.dirty) return false
   if (left.dirty) {
-    if (left.tree && right.tree && left.tree !== right.tree) return false
-    if (left.digest && right.digest) return left.digest === right.digest
-    if (!left.tree || !right.tree) return left.branch === right.branch && left.commit === right.commit
+    if (left.digest && right.digest) {
+      if (left.digest !== right.digest) return false
+      // The digest is only the HEAD-relative overlay. Bind it to the committed
+      // content too: by tree id when both records have one, otherwise by commit
+      // identity, so a commit change cannot hide behind an unchanged overlay.
+      if (left.tree && right.tree) return left.tree === right.tree
+      return left.branch === right.branch && left.commit === right.commit
+    }
+    // One side lacks a digest (a legacy sidecar): mismatch so one delta pass
+    // records the digest. Neither side can then silently trust an overlay it
+    // never measured.
     return false
   }
   if (left.tree && right.tree) return left.tree === right.tree

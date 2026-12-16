@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { execFileSync } from "node:child_process"
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import * as path from "node:path"
 import {
@@ -1039,6 +1039,62 @@ describe("createWorktreeIndexer", () => {
     expect(calls).toHaveLength(1)
     expect(saved).toEqual([])
     indexer.dispose()
+  })
+
+  test("rebuilds when the sidecar entry is a self-referencing symlink", async () => {
+    const fixture = await mkdtemp(path.join(tmpdir(), "engram-zvec-loop-provenance-"))
+    try {
+      await mkdir(path.join(fixture, ".zvec-grep"), { recursive: true })
+      const sidecar = path.join(fixture, ".zvec-grep", "engram-git-provenance.json")
+      await symlink(sidecar, sidecar)
+      const revision: ZvecGitRevision = { branch: "main", commit: "c1", tree: "T1", dirty: false }
+      const calls: Array<{ directory: string; rebuild: boolean }> = []
+      const indexer = createWorktreeIndexer({
+        projectID: "project-service-api",
+        canonicalDirectory: "/repos/service-api",
+        listWorktrees: async () => [{ directory: fixture }],
+        hasManifest: async () => true,
+        getRevision: async () => revision,
+        runIndex: async (directory, rebuild) => calls.push({ directory, rebuild }),
+        log: () => {},
+      })
+
+      await indexer.ensureIndexed(fixture)
+
+      expect(calls.map((call) => call.rebuild)).toEqual([true])
+      indexer.dispose()
+    } finally {
+      await rm(fixture, { recursive: true, force: true })
+    }
+  })
+
+  test("rebuilds when the sidecar entry is a dangling symlink", async () => {
+    // A dangling link is a directory entry that exists but cannot be read.
+    // Rebuilding is the safe direction: the index cannot be tied to a revision.
+    const fixture = await mkdtemp(path.join(tmpdir(), "engram-zvec-dangling-provenance-"))
+    try {
+      await mkdir(path.join(fixture, ".zvec-grep"), { recursive: true })
+      const sidecar = path.join(fixture, ".zvec-grep", "engram-git-provenance.json")
+      await symlink(path.join(fixture, "missing-target"), sidecar)
+      const revision: ZvecGitRevision = { branch: "main", commit: "c1", tree: "T1", dirty: false }
+      const calls: Array<{ directory: string; rebuild: boolean }> = []
+      const indexer = createWorktreeIndexer({
+        projectID: "project-service-api",
+        canonicalDirectory: "/repos/service-api",
+        listWorktrees: async () => [{ directory: fixture }],
+        hasManifest: async () => true,
+        getRevision: async () => revision,
+        runIndex: async (directory, rebuild) => calls.push({ directory, rebuild }),
+        log: () => {},
+      })
+
+      await indexer.ensureIndexed(fixture)
+
+      expect(calls.map((call) => call.rebuild)).toEqual([true])
+      indexer.dispose()
+    } finally {
+      await rm(fixture, { recursive: true, force: true })
+    }
   })
 
   test("keeps the commit comparison for a clean sidecar without a tree", async () => {

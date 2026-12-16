@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process"
-import { access, mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises"
+import { access, lstat, mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises"
 import * as path from "node:path"
 import {
   ZvecMcpClient,
@@ -262,10 +262,13 @@ function provenancePath(directory: string): string {
 /** Whether a sidecar exists at all, distinguishing "absent" from "unreadable". */
 async function provenanceFilePresent(directory: string): Promise<boolean> {
   try {
-    await access(provenancePath(directory))
+    // lstat inspects the directory entry rather than following it, so a
+    // self-referencing symlink counts as present (it then fails to parse and
+    // takes the rebuild path). Only a missing entry means "no sidecar".
+    await lstat(provenancePath(directory))
     return true
-  } catch {
-    return false
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ENOENT"
   }
 }
 
@@ -294,9 +297,10 @@ export async function readZvecProvenance(directory: string): Promise<ZvecIndexPr
     }
     return value as ZvecIndexProvenance
   } catch {
-    // A truncated or hand-edited sidecar must never be trusted as freshness
-    // evidence. The workspace is indexed as one with no sidecar, which is a
-    // delta pass, not a rebuild.
+    // A truncated, symlinked or hand-edited sidecar must never be trusted as
+    // freshness evidence. Returning undefined makes the caller inspect the
+    // directory entry: a missing entry is a delta pass, while a present but
+    // unparseable one rebuilds.
     return undefined
   }
 }

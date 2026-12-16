@@ -1091,7 +1091,44 @@ describe("createWorktreeIndexer", () => {
     indexer.dispose()
   })
 
-  test("returns without provenance for an unreadable aggregate root", async () => {
+  test("re-indexes a dirty checkout whose committed tree changed but whose dirty digest did not", async () => {
+    const revision: ZvecGitRevision = {
+      branch: "feature/next",
+      commit: "next-commit",
+      tree: "next-tree",
+      dirty: true,
+      digest: "D",
+    }
+    const previous: ZvecIndexProvenance = {
+      version: 2,
+      root: "/worktrees/dirty-branch-switch",
+      branch: "main",
+      commit: "original-commit",
+      tree: "original-tree",
+      dirty: true,
+      digest: "D",
+    }
+    const calls: Array<{ directory: string; rebuild: boolean }> = []
+    const indexer = createWorktreeIndexer({
+      projectID: "project-service-api",
+      canonicalDirectory: "/repos/service-api",
+      listWorktrees: async () => [{ directory: "/worktrees/dirty-branch-switch" }],
+      hasManifest: async () => true,
+      getRevision: async () => revision,
+      readProvenance: async () => previous,
+      writeProvenance: async () => {},
+      runIndex: async (directory, rebuild) => calls.push({ directory, rebuild }),
+      log: () => {},
+    })
+
+    await indexer.refresh()
+    await indexer.waitForIdle()
+
+    expect(calls).toEqual([{ directory: "/worktrees/dirty-branch-switch", rebuild: false }])
+    indexer.dispose()
+  })
+
+  test("treats an unreadable-revision aggregate root's manifest as its readiness contract", async () => {
     const saved: ZvecIndexProvenance[] = []
     const calls: Array<{ directory: string; rebuild: boolean }> = []
     const indexer = createWorktreeIndexer({
@@ -1109,6 +1146,11 @@ describe("createWorktreeIndexer", () => {
       log: () => {},
     })
 
+    await indexer.ensureIndexed("/worktrees/aggregate-no-revision")
+    // The pass latches the unreadable revision for background suppression.
+    await indexer.refresh()
+    await indexer.waitForIdle()
+    // A later gated request must still admit the root on its manifest.
     await indexer.ensureIndexed("/worktrees/aggregate-no-revision")
 
     expect(calls).toHaveLength(1)
@@ -1535,10 +1577,16 @@ describe("createWorktreeIndexer", () => {
     const unreadable = path.join(checkout, "restricted.txt")
     try {
       await initializeGitRepository(checkout)
-      await writeFile(path.join(checkout, "target.txt"), "target\n")
-      await symlink("target.txt", path.join(checkout, "link.txt"))
+      const outside = path.join(fixture, "outside.txt")
+      await writeFile(outside, "outside\n")
+      await symlink(outside, path.join(checkout, "link.txt"))
       const linked = await getZvecGitRevision(checkout)
       expect(linked?.digest).toBeString()
+      // Changing the link target's content must not change the digest: the
+      // target is outside the workspace and is never followed.
+      await writeFile(outside, "outside changed\n")
+      const linkedAfter = await getZvecGitRevision(checkout)
+      expect(linkedAfter?.digest).toBe(linked?.digest)
       await writeFile(path.join(checkout, "restricted.txt"), "secret\n")
       await chmod(unreadable, 0o000)
       const restricted = await getZvecGitRevision(checkout)

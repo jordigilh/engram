@@ -480,11 +480,12 @@ prove branch and commit identity. Freshness is content-based, not label-based:
 - a clean checkout is compared by `HEAD^{tree}`. A branch switch, rebase, or
   amended message that leaves the tree identical is fresh, because the indexed
   content did not change;
-- a dirty checkout is compared by a content digest covering staged and unstaged
-  tracked changes plus non-ignored untracked entries. Symlinks are digested by
-  target and non-regular or oversized entries by type/size metadata so the
-  digest read cannot block the index queue or follow a link outside the
-  workspace;
+- a dirty checkout is compared by both the committed tree and a content digest
+  covering staged and unstaged tracked changes plus non-ignored untracked
+  entries. Symlinks are digested by target and non-regular or oversized entries
+  by type/size metadata so the digest read cannot block the index queue, follow
+  a link outside the workspace, or read an object that changed after its type
+  check;
 - a sidecar written before tree or digest support falls back to branch and
   commit for a clean checkout and costs one delta pass to be upgraded while
   dirty.
@@ -499,7 +500,9 @@ not re-indexed on every event; it recovers as soon as Git reports a revision.
 Mid-build moves get a bounded number of follow-up rebuilds. After that bound the
 root is latched until two consecutive observations agree, so a checkout that
 moves on every event does not re-index at event cadence while a settled one gets
-exactly one reconciliation.
+exactly one reconciliation. An explicit non-Git aggregate root remains
+manifest-authorized: the revision latch suppresses background work but does not
+turn a valid manifest into a readiness failure.
 
 
 ## 8. Gateway and MCP contract

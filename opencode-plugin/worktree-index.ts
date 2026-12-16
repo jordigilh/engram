@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process"
 import { createHash } from "node:crypto"
-import { lstat, mkdir, readFile, readlink, realpath, rename, stat, unlink, writeFile } from "node:fs/promises"
+import { constants as fsConstants } from "node:fs"
+import { lstat, mkdir, open, readFile, readlink, realpath, rename, stat, unlink, writeFile } from "node:fs/promises"
 import * as path from "node:path"
 import {
   ZvecMcpClient,
@@ -286,7 +287,11 @@ async function readGitDirty(directory: string): Promise<boolean | undefined> {
 }
 
 function digestEntry(directory: string, entry: string): Promise<string> {
-  const target = path.join(directory, entry)
+  const root = path.resolve(directory)
+  const target = path.resolve(directory, entry)
+  // Git names are relative, but never let a crafted name escape the root.
+  if (target !== root && !target.startsWith(`${root}${path.sep}`)) return Promise.resolve(`outside:${entry}`)
+
   return lstat(target).then(async (info) => {
     if (info.isSymbolicLink()) {
       // Hash the link target, never follow it: a link can point outside the
@@ -299,19 +304,24 @@ function digestEntry(directory: string, entry: string): Promise<string> {
     }
     if (!info.isFile()) return `special:${info.mode}`
     if (info.size > MAX_DIGEST_FILE_BYTES) return `large:${info.size}:${info.mtimeMs}`
+
+    // Re-check the object actually opened: a writer can swap the entry between
+    // lstat and open. O_NOFOLLOW refuses a symlink, and the bounded read uses
+    // the opened descriptor's own size rather than the pre-check.
+    const handle = await open(target, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW)
     try {
-      return `file:${(await readFile(target)).toString("base64")}`
-    } catch (error) {
-      // A restricted file must not make the whole checkout unprovable and
-      // latch it out of indexing. Its metadata still changes with edits that
-      // alter size or mtime.
-      const code = (error as NodeJS.ErrnoException).code
-      if (code === "ENOENT") return "missing"
-      return `unreadable:${info.size}:${info.mtimeMs}`
+      const opened = await handle.stat()
+      if (!opened.isFile()) return `special:${opened.mode}`
+      if (opened.size > MAX_DIGEST_FILE_BYTES) return `large:${opened.size}:${opened.mtimeMs}`
+      const buffer = Buffer.alloc(opened.size)
+      const { bytesRead } = await handle.read(buffer, 0, opened.size, 0)
+      return `file:${buffer.subarray(0, bytesRead).toString("base64")}`
+    } finally {
+      await handle.close().catch(() => {})
     }
   }).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return "missing"
-    // lstat can fail for the same reasons readFile can; keep the digest
+    // lstat/open can fail for the same reasons readFile can; keep the digest
     // deterministic instead of turning it into an unreadable Git revision.
     return `unreadable-entry:${error.code ?? "error"}`
   })
@@ -458,16 +468,20 @@ export async function writeZvecProvenance(
  *
  * Clean checkouts compare `HEAD^{tree}`, the content identity: a rebase or an
  * amended message that leaves the tree untouched is a match even though the
- * commit id changed. A dirty checkout compares its content digest, because the
- * working tree can change without moving `HEAD`. A sidecar written before
+ * commit id changed. A dirty checkout compares its content digest, but the
+ * digest only covers the working-tree overlay over `HEAD`; the committed tree
+ * must match too, or a branch switch that leaves the same untracked note would
+ * look fresh even though committed files changed. A sidecar written before
  * digests existed has none: a dirty pair with a digest on only one side is a
  * mismatch, so the upgrade costs one delta pass and then compares digests. The
- * branch/commit fallback is retained only for clean sidecars without a tree id.
+ * branch/commit fallback is retained only when a tree id is unavailable.
  */
 function revisionsMatch(left: ZvecGitRevision, right: ZvecIndexProvenance): boolean {
   if (left.dirty !== right.dirty) return false
   if (left.dirty) {
+    if (left.tree && right.tree && left.tree !== right.tree) return false
     if (left.digest && right.digest) return left.digest === right.digest
+    if (!left.tree || !right.tree) return left.branch === right.branch && left.commit === right.commit
     return false
   }
   if (left.tree && right.tree) return left.tree === right.tree
@@ -936,7 +950,10 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
         if (attempts > MAX_FOLLOW_UP_REBUILDS) {
           // Stop the background chain. The durable `pending` marker still makes
           // the next external pass reconcile, and the latch keeps a checkout
-          // that moves on every event from doing so at event cadence.
+          // that moves on every event from doing so at event cadence. Drop a
+          // duplicate follow-up requested by a concurrent scan so the cap is
+          // not bypassed by the finalizer.
+          rebuildAfterRun.delete(normalized)
           unsettledRoots.set(normalized, revisionFingerprint(revisionAfter))
           log(
             `Git revision changed during zg ${operation} for ${normalized} more than ${MAX_FOLLOW_UP_REBUILDS} times; leaving provenance unverified until the checkout settles`,
@@ -1003,6 +1020,10 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
       if (revisionUnavailable.has(normalized)) {
         const current = await getRevision(normalized).catch(() => undefined)
         if (!current) {
+          // An aggregate root's readiness contract is its regular manifest, not
+          // a Git revision. Keep the latch for background suppression, but do
+          // not turn it into a readiness failure while that manifest is valid.
+          if (authorization.aggregate && (await hasManifest(normalized))) return
           throw new ZvecReadinessError(
             "ZVEC_FRESHNESS_UNPROVEN",
             `could not prove Git freshness for ${normalized}; refusing to mark zvec ready`,

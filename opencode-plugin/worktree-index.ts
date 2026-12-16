@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process"
-import { access, lstat, mkdir, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises"
+import { createHash } from "node:crypto"
+import { lstat, mkdir, readFile, readlink, realpath, rename, stat, unlink, writeFile } from "node:fs/promises"
 import * as path from "node:path"
 import {
   ZvecMcpClient,
@@ -12,6 +13,10 @@ export const DEFAULT_ZVEC_EMBEDDING = "local/potion-code-16m-v2"
 const ZVEC_PROVENANCE_FILE = "engram-git-provenance.json"
 const ZVEC_PROVENANCE_VERSION = 2
 const MAX_READINESS_ATTEMPTS = 3
+/** Bound on mid-build follow-up rebuilds before a root is latched as unsettled. */
+const MAX_FOLLOW_UP_REBUILDS = 3
+/** Untracked files above this size are fingerprinted by metadata, not content. */
+const MAX_DIGEST_FILE_BYTES = 1024 * 1024
 const GIT_REPOSITORY_ENVIRONMENT = [
   "GIT_DIR",
   "GIT_WORK_TREE",
@@ -42,6 +47,13 @@ export interface ZvecGitRevision {
   tree?: string
   /** Whether tracked or untracked checkout content differed at inspection time. */
   dirty: boolean
+  /**
+   * Content digest of a dirty checkout: `HEAD`-relative tracked changes plus the
+   * names and contents of non-ignored untracked files. A clean checkout uses the
+   * tree id instead, so this is absent unless the checkout is dirty. A sidecar
+   * written before digests existed has none and is upgraded by one delta pass.
+   */
+  digest?: string
 }
 
 export interface ZvecIndexProvenance extends ZvecGitRevision {
@@ -178,13 +190,24 @@ export function isZvecWorkspaceReadTool(tool: string): boolean {
   )
 }
 
-export function hasZvecManifest(directory: string): Promise<boolean> {
-  return access(path.join(directory, ".zvec-grep", "manifest.json"))
-    .then(() => true)
-    .catch((error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT") return false
-      throw error
-    })
+/**
+ * Whether a usable ZG manifest exists.
+ *
+ * `lstat` inspects the directory entry itself, matching the sidecar check. A
+ * symlink (including a self-referencing or dangling one) is not accepted as a
+ * manifest even when it resolves to a file, a non-file entry is not accepted,
+ * and a missing parent is just absent. Permission failures fail closed rather
+ * than pretending the workspace is ready.
+ */
+export async function hasZvecManifest(directory: string): Promise<boolean> {
+  const manifest = path.join(directory, ".zvec-grep", "manifest.json")
+  try {
+    return (await lstat(manifest)).isFile()
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") return false
+    throw error
+  }
 }
 
 function safeGitEnvironment(): NodeJS.ProcessEnv {
@@ -247,6 +270,7 @@ export async function getZvecGitRevision(directory: string): Promise<ZvecGitRevi
     commit,
     ...(tree ? { tree } : {}),
     dirty,
+    ...(dirty ? { digest: await readGitDirtyDigest(directory) } : {}),
   }
 }
 
@@ -259,6 +283,84 @@ async function readGitDirty(directory: string): Promise<boolean | undefined> {
     .map((line) => line.slice(3).trim().split(" -> ").pop() || "")
     .filter((value) => value && value !== ".zvec-grep" && !value.startsWith(".zvec-grep/"))
   return dirtyPaths.length > 0
+}
+
+function digestEntry(directory: string, entry: string): Promise<string> {
+  const target = path.join(directory, entry)
+  return lstat(target).then(async (info) => {
+    if (info.isSymbolicLink()) {
+      // Hash the link target, never follow it: a link can point outside the
+      // workspace or at a blocking device.
+      try {
+        return `link:${await readlink(target)}`
+      } catch (error) {
+        return `unreadable-link:${(error as NodeJS.ErrnoException).code ?? "error"}`
+      }
+    }
+    if (!info.isFile()) return `special:${info.mode}`
+    if (info.size > MAX_DIGEST_FILE_BYTES) return `large:${info.size}:${info.mtimeMs}`
+    try {
+      return `file:${(await readFile(target)).toString("base64")}`
+    } catch (error) {
+      // A restricted file must not make the whole checkout unprovable and
+      // latch it out of indexing. Its metadata still changes with edits that
+      // alter size or mtime.
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === "ENOENT") return "missing"
+      return `unreadable:${info.size}:${info.mtimeMs}`
+    }
+  }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return "missing"
+    // lstat can fail for the same reasons readFile can; keep the digest
+    // deterministic instead of turning it into an unreadable Git revision.
+    return `unreadable-entry:${error.code ?? "error"}`
+  })
+}
+
+async function updateDigestEntry(hash: ReturnType<typeof createHash>, directory: string, entry: string): Promise<void> {
+  try {
+    hash.update(`${entry}\0${await digestEntry(directory, entry)}\0`)
+  } catch (error) {
+    // Raced deletion is not a reason to lose the whole digest.
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+    hash.update(`${entry}\0missing\0`)
+  }
+}
+
+/**
+ * Digest a dirty checkout's content.
+ *
+ * `git diff HEAD --raw` cannot be used: Git reports `0000000` for the "new"
+ * blob of an unstaged working-tree change, so different edits hash identically.
+ * Instead, enumerate the changed paths with NUL-safe names and hash the
+ * working-tree entry itself. Tracked changes (staged and unstaged) come from
+ * `git diff HEAD --name-only`; non-ignored untracked entries from `ls-files`.
+ * Symlinks are hashed by target and non-regular files by type, so a FIFO or a
+ * link outside the workspace can never block or exhaust the index queue.
+ * `.zvec-grep` is excluded so writing the index cannot invalidate its own
+ * provenance and trigger a rebuild loop.
+ *
+ * The result is deterministic even when a Git read fails: the failure marker is
+ * hashed instead of returning no digest, which prevents a dirty checkout from
+ * looping through "unprovable" rebuilds.
+ */
+async function readGitDirtyDigest(directory: string): Promise<string> {
+  const hash = createHash("sha256")
+  const changed = await readGitOutput(directory, ["diff", "HEAD", "--name-only", "-z", "--no-color", "--no-ext-diff"])
+  if (changed === undefined) hash.update("changed:unavailable\0")
+  const tracked = (changed ?? "")
+    .split("\0")
+    .filter((entry) => entry && entry !== ".zvec-grep" && !entry.startsWith(".zvec-grep/"))
+
+  const untracked = await readGitOutput(directory, ["ls-files", "--others", "--exclude-standard", "-z"])
+  if (untracked === undefined) hash.update("untracked:unavailable\0")
+  const untrackedEntries = (untracked ?? "")
+    .split("\0")
+    .filter((entry) => entry && entry !== ".zvec-grep" && !entry.startsWith(".zvec-grep/"))
+
+  const entries = [...new Set([...tracked, ...untrackedEntries])].sort()
+  for (const entry of entries) await updateDigestEntry(hash, directory, entry)
+  return hash.digest("hex")
 }
 
 function provenancePath(directory: string): string {
@@ -307,6 +409,7 @@ export async function readZvecProvenance(directory: string): Promise<ZvecIndexPr
       typeof value.commit !== "string" ||
       (value.branch !== null && typeof value.branch !== "string") ||
       (value.tree !== undefined && typeof value.tree !== "string") ||
+      (value.digest !== undefined && typeof value.digest !== "string") ||
       (value.pending !== undefined && typeof value.pending !== "boolean") ||
       typeof value.dirty !== "boolean"
     ) {
@@ -336,6 +439,7 @@ export async function writeZvecProvenance(
     branch: revision.branch,
     commit: revision.commit,
     ...(revision.tree ? { tree: revision.tree } : {}),
+    ...(revision.digest ? { digest: revision.digest } : {}),
     ...(pending ? { pending: true } : {}),
     dirty: revision.dirty,
   }
@@ -354,14 +458,19 @@ export async function writeZvecProvenance(
  *
  * Clean checkouts compare `HEAD^{tree}`, the content identity: a rebase or an
  * amended message that leaves the tree untouched is a match even though the
- * commit id changed. A dirty checkout does not get that shortcut, because the
- * working tree can change without moving `HEAD`; it compares branch and commit,
- * as does any pair where a tree id is missing (a sidecar written before tree
- * ids were recorded).
+ * commit id changed. A dirty checkout compares its content digest, because the
+ * working tree can change without moving `HEAD`. A sidecar written before
+ * digests existed has none: a dirty pair with a digest on only one side is a
+ * mismatch, so the upgrade costs one delta pass and then compares digests. The
+ * branch/commit fallback is retained only for clean sidecars without a tree id.
  */
 function revisionsMatch(left: ZvecGitRevision, right: ZvecIndexProvenance): boolean {
   if (left.dirty !== right.dirty) return false
-  if (!left.dirty && left.tree && right.tree) return left.tree === right.tree
+  if (left.dirty) {
+    if (left.digest && right.digest) return left.digest === right.digest
+    return false
+  }
+  if (left.tree && right.tree) return left.tree === right.tree
   return left.branch === right.branch && left.commit === right.commit
 }
 
@@ -501,6 +610,50 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
   const pendingPromises = new Map<string, Promise<void>>()
   const rebuildAfterRun = new Set<string>()
   const forcedRebuild = new Set<string>()
+  const runningIndexes = new Set<string>()
+  /** Roots whose revision stayed unreadable across a completed pass. */
+  const revisionUnavailable = new Set<string>()
+  /** Consecutive mid-build moves in the current reconciliation chain. */
+  const followUpRebuilds = new Map<string, number>()
+  /**
+   * Roots latched after the follow-up bound. The value is the last revision
+   * observed after a build. Background scans only release the latch once two
+   * consecutive observations agree, so a checkout that keeps moving is not
+   * re-indexed on every event, while a settled one gets exactly one rebuild.
+   */
+  const unsettledRoots = new Map<string, string>()
+
+  function revisionFingerprint(revision: ZvecGitRevision): string {
+    return [
+      revision.branch ?? "",
+      revision.commit,
+      revision.tree ?? "",
+      revision.digest ?? "",
+      revision.dirty ? "dirty" : "clean",
+    ].join("\0")
+  }
+
+  /** True when a background scan must skip this root instead of re-indexing it. */
+  function suppressUnsettled(normalized: string, revision: ZvecGitRevision | undefined): boolean {
+    const latch = unsettledRoots.get(normalized)
+    if (latch === undefined) return false
+    if (!revision) return true
+    const fingerprint = revisionFingerprint(revision)
+    if (fingerprint !== latch) {
+      // Still moving: remember the new position and wait for it to settle.
+      unsettledRoots.set(normalized, fingerprint)
+      return true
+    }
+    // Two observations agree: the checkout settled. Grant a fresh budget.
+    unsettledRoots.delete(normalized)
+    followUpRebuilds.delete(normalized)
+    return false
+  }
+
+  function clearSettled(normalized: string): void {
+    unsettledRoots.delete(normalized)
+    followUpRebuilds.delete(normalized)
+  }
 
   /** Rebuild exact authorization from stable configuration and current context. */
   async function refreshAuthorizedRoots(sessionID?: string): Promise<Map<string, string>> {
@@ -568,12 +721,13 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
     rebuild: boolean
     revision?: ZvecGitRevision
     reason:
-      | "missing"
+      | "missing-manifest"
       | "missing-provenance"
       | "invalid-provenance"
       | "git-revision-changed"
       | "git-revision-unavailable"
       | "non-git-manifest"
+      | "fresh"
   }
 
   async function decideIndex(directory: string, aggregate = false): Promise<IndexDecision> {
@@ -593,7 +747,7 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
     }
 
     if (!(await hasManifest(directory))) {
-      return { shouldIndex: true, rebuild: false, reason: "missing" }
+      return { shouldIndex: true, rebuild: false, reason: "missing-manifest" }
     }
 
     let revision: ZvecGitRevision | undefined
@@ -663,28 +817,37 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
       // would have made this pass cheap.
       return { shouldIndex: true, rebuild: false, revision, reason: "git-revision-changed" }
     }
-    return { shouldIndex: false, rebuild: false, revision, reason: "missing" }
+    return { shouldIndex: false, rebuild: false, revision, reason: "fresh" }
   }
 
   function enqueueIndex(directory: string, rebuild = false, aggregate = false): Promise<void> {
     const normalized = path.resolve(directory)
     if (disposed) return Promise.resolve()
     const existing = pendingPromises.get(normalized)
-    if (existing) {
-      if (rebuild) rebuildAfterRun.add(normalized)
-      return existing
+    if (rebuild) {
+      // A queued-but-not-started task can still be upgraded to a rebuild, so it
+      // does not run a delta immediately followed by a rebuild (double work). A
+      // task already running cannot change mode, so it needs a follow-up.
+      if (existing && runningIndexes.has(normalized)) rebuildAfterRun.add(normalized)
+      else forcedRebuild.add(normalized)
     }
-    // An explicit rebuild request is honoured even when the provenance check
-    // would accept the index: the caller knows the publication is uncertain
-    // (a checkout that moved mid-build), and a stale generation must not be
-    // kept.
-    if (rebuild) forcedRebuild.add(normalized)
+    if (existing) return existing
 
     const task = indexQueue.then(async () => {
       if (disposed) return
-      const forced = forcedRebuild.has(normalized)
+      // Record that this root is running before any await, so a concurrent
+      // rebuild request is classified as a follow-up rather than a queued-task
+      // upgrade that this task would never observe.
+      runningIndexes.add(normalized)
       const decision = await decideIndex(normalized, aggregate)
-      if (!decision.shouldIndex && !forced) return
+      // Re-read after the await: a concurrent enqueue may have upgraded this
+      // queued task to a forced rebuild while decideIndex was in flight.
+      const forced = forcedRebuild.has(normalized)
+      if (decision.revision) revisionUnavailable.delete(normalized)
+      if (!decision.shouldIndex && !forced) {
+        clearSettled(normalized)
+        return
+      }
       const rebuildMode = decision.rebuild || forced
       // The first index of a workspace has no recorded revision, so the
       // post-build comparison below would have nothing to compare against.
@@ -692,7 +855,8 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
       // first index runs is still detected afterwards.
       const revisionBefore = decision.revision ?? (await getRevision(normalized).catch(() => undefined))
       const operation = rebuildMode ? "rebuild" : "index"
-      log(`starting zg ${operation} for worktree ${normalized} (${decision.reason})`)
+      const reason = forced && !decision.shouldIndex ? "forced-recovery" : decision.reason
+      log(`starting zg ${operation} for worktree ${normalized} (${reason})`)
       try {
         await runIndex(normalized, rebuildMode)
       } catch (error) {
@@ -704,6 +868,38 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
           { cause: error },
         )
       }
+
+      // A checkout can change while a long local embedding run is in
+      // progress. Never record the old revision as fresh in that case; schedule
+      // a second explicit rebuild after this serialized operation. The dirty
+      // digest closes the previous blind spot, where unstaged edits that landed
+      // during the pass were not detected. A revision that cannot be read on
+      // either side is terminal instead: re-enqueueing would loop forever for a
+      // checkout that never gains one (an empty Git checkout), and a Git root
+      // listed in `aggregateRoots` is the one exception, because its own
+      // manifest is its readiness contract.
+      const revisionAfter = await getRevision(normalized).catch(() => undefined)
+      if (!revisionBefore || !revisionAfter) {
+        // Latch before any throw: this is a checkout whose revision genuinely
+        // cannot be read, so the next event must not force another full rebuild.
+        revisionUnavailable.add(normalized)
+        clearSettled(normalized)
+        log(`no readable Git revision for ${normalized}; pausing background reindex until one appears`)
+        if (aggregate) {
+          if (!(await hasManifest(normalized))) {
+            throw new ZvecReadinessError(
+              "ZVEC_INDEX_FAILED",
+              "zg --index completed without creating .zvec-grep/manifest.json",
+            )
+          }
+          return
+        }
+        throw new ZvecReadinessError(
+          "ZVEC_FRESHNESS_UNPROVEN",
+          `could not prove Git freshness for ${normalized}; refusing to mark zvec ready`,
+        )
+      }
+      revisionUnavailable.delete(normalized)
       if (!(await hasManifest(normalized))) {
         throw new ZvecReadinessError(
           "ZVEC_INDEX_FAILED",
@@ -711,24 +907,6 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
         )
       }
 
-      // A checkout can change while a long local embedding run is in
-      // progress. Never record the old revision as fresh in that case; schedule
-      // a second explicit rebuild after this serialized operation. The check has
-      // the same blind spot as the decision above: a dirty checkout is compared
-      // by branch and commit, so unstaged edits that land during the pass are
-      // not detected. A revision that cannot be read on either side is terminal
-      // instead: re-enqueueing would loop forever for a checkout that never
-      // gains one (an empty Git checkout), and a Git root listed in
-      // `aggregateRoots` is the one exception, because its own manifest is its
-      // readiness contract.
-      const revisionAfter = await getRevision(normalized).catch(() => undefined)
-      if (!revisionBefore || !revisionAfter) {
-        if (aggregate) return
-        throw new ZvecReadinessError(
-          "ZVEC_FRESHNESS_UNPROVEN",
-          `could not prove Git freshness for ${normalized}; refusing to mark zvec ready`,
-        )
-      }
       if (!revisionsMatch(revisionBefore, {
         version: ZVEC_PROVENANCE_VERSION,
         root: normalized,
@@ -742,9 +920,32 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error)
           log(`could not mark Engram ZG provenance unverified for ${normalized}: ${message}`)
+          // Keep the obligation in memory as well: the durable marker is the
+          // recovery contract, and if it cannot be written, the next pass must
+          // still rebuild even when the sidecar appears to match.
+          forcedRebuild.add(normalized)
+          // Fail closed rather than schedule a rebuild the next process may
+          // never perform.
+          throw new ZvecReadinessError(
+            "ZVEC_FRESHNESS_UNPROVEN",
+            `could not mark Engram ZG provenance unverified for ${normalized}: ${message}`,
+            { cause: error },
+          )
         }
-        rebuildAfterRun.add(normalized)
-        log(`Git revision changed during zg ${operation} for ${normalized}; scheduling a fresh rebuild`)
+        const attempts = (followUpRebuilds.get(normalized) ?? 0) + 1
+        if (attempts > MAX_FOLLOW_UP_REBUILDS) {
+          // Stop the background chain. The durable `pending` marker still makes
+          // the next external pass reconcile, and the latch keeps a checkout
+          // that moves on every event from doing so at event cadence.
+          unsettledRoots.set(normalized, revisionFingerprint(revisionAfter))
+          log(
+            `Git revision changed during zg ${operation} for ${normalized} more than ${MAX_FOLLOW_UP_REBUILDS} times; leaving provenance unverified until the checkout settles`,
+          )
+        } else {
+          followUpRebuilds.set(normalized, attempts)
+          rebuildAfterRun.add(normalized)
+          log(`Git revision changed during zg ${operation} for ${normalized}; scheduling a fresh rebuild`)
+        }
       } else {
         try {
           await writeProvenance(normalized, revisionAfter)
@@ -757,6 +958,7 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
             { cause: error },
           )
         }
+        clearSettled(normalized)
       }
       // The recovery obligation is only discharged once the pass finished and
       // its freshness checks succeeded; a failure above leaves the flag set so
@@ -773,6 +975,7 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
     }).then(() => undefined)
 
     const result = task.finally(() => {
+      runningIndexes.delete(normalized)
       pendingPromises.delete(normalized)
       if (!disposed && rebuildAfterRun.delete(normalized)) void enqueueIndex(normalized, true, aggregate)
     })
@@ -794,8 +997,22 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
       const pendingIndex = pendingPromises.get(normalized)
       if (pendingIndex) await pendingIndex
 
+      // A latched checkout pays no repeated full index on every gated prompt.
+      // Fail closed until a readable revision appears; a fresh read also clears
+      // the latch so a checkout that gained its first commit recovers.
+      if (revisionUnavailable.has(normalized)) {
+        const current = await getRevision(normalized).catch(() => undefined)
+        if (!current) {
+          throw new ZvecReadinessError(
+            "ZVEC_FRESHNESS_UNPROVEN",
+            `could not prove Git freshness for ${normalized}; refusing to mark zvec ready`,
+          )
+        }
+        revisionUnavailable.delete(normalized)
+      }
+
       const decision = await decideIndex(normalized, authorization.aggregate)
-      if (!decision.shouldIndex) {
+      if (!decision.shouldIndex && !forcedRebuild.has(normalized)) {
         // An event can enqueue a rebuild between decideIndex and this return.
         // Observe it before declaring the session ready.
         const concurrent = pendingPromises.get(normalized)
@@ -844,9 +1061,22 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
       let decision: IndexDecision
       try {
         const authorization = await authorizeRoot(directory)
-        decision = await decideIndex(authorization.normalized, authorization.aggregate)
-        if (!decision.shouldIndex) continue
-        enqueueIndex(authorization.normalized, decision.rebuild, authorization.aggregate)
+        const normalized = authorization.normalized
+        decision = await decideIndex(normalized, authorization.aggregate)
+        // Always decide first, so a root latched with no readable revision is
+        // probed again and recovers as soon as Git reports one. Only enqueueing
+        // is suppressed.
+        if (revisionUnavailable.has(normalized)) {
+          const current = decision.revision ?? (await getRevision(normalized).catch(() => undefined))
+          if (!current) continue
+          revisionUnavailable.delete(normalized)
+        }
+        if (!decision.shouldIndex && !forcedRebuild.has(normalized)) continue
+        if (!forcedRebuild.has(normalized) && suppressUnsettled(normalized, decision.revision)) {
+          log(`worktree ${normalized} is still moving; waiting for it to settle before the next background index`)
+          continue
+        }
+        enqueueIndex(normalized, decision.rebuild, authorization.aggregate)
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         log(`could not inspect ZG setup for ${directory}: ${message}`)

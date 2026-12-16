@@ -475,10 +475,32 @@ answers under the same tool name or make CocoIndex a synchronous fallback.
 
 Each linked worktree has an independent active index. Engram owns the Git
 provenance sidecar/record because a zvec manifest alone is not sufficient to
-prove branch and commit identity. A changed branch, commit, root, index
-version, or dirty-file digest must produce `stale_or_warning` and trigger an
-asynchronous rebuild/reconciliation; it must not silently serve another
-worktree's index as current.
+prove branch and commit identity. Freshness is content-based, not label-based:
+
+- a clean checkout is compared by `HEAD^{tree}`. A branch switch, rebase, or
+  amended message that leaves the tree identical is fresh, because the indexed
+  content did not change;
+- a dirty checkout is compared by a content digest covering staged and unstaged
+  tracked changes plus non-ignored untracked entries. Symlinks are digested by
+  target and non-regular or oversized entries by type/size metadata so the
+  digest read cannot block the index queue or follow a link outside the
+  workspace;
+- a sidecar written before tree or digest support falls back to branch and
+  commit for a clean checkout and costs one delta pass to be upgraded while
+  dirty.
+
+A changed tree, a changed dirty digest, a changed root, or an unknown index
+version must produce `stale_or_warning` and trigger an asynchronous
+rebuild/reconciliation; it must not silently serve another worktree's index as
+current. A sidecar marked unverified, unreadable provenance, or an unreadable
+manifest entry is treated the same way. A checkout whose Git revision cannot be
+read at all (for example an empty repository) is latched after one pass and is
+not re-indexed on every event; it recovers as soon as Git reports a revision.
+Mid-build moves get a bounded number of follow-up rebuilds. After that bound the
+root is latched until two consecutive observations agree, so a checkout that
+moves on every event does not re-index at event cadence while a settled one gets
+exactly one reconciliation.
+
 
 ## 8. Gateway and MCP contract
 

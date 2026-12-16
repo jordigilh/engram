@@ -305,25 +305,48 @@ function digestEntry(directory: string, entry: string): Promise<string> {
     if (!info.isFile()) return `special:${info.mode}`
     if (info.size > MAX_DIGEST_FILE_BYTES) return `large:${info.size}:${info.mtimeMs}`
 
-    // Re-check the object actually opened: a writer can swap the entry between
-    // lstat and open. O_NOFOLLOW refuses a symlink, O_NONBLOCK prevents a FIFO
-    // with no writer from blocking before fstat runs, and the bounded read uses
-    // the opened descriptor's own size rather than the pre-check.
-    const handle = await open(target, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK)
+    // A lexical prefix check is not enough: an ancestor directory can be a
+    // symlink to an external tree. Resolve both sides before opening so an
+    // entry reached through such a link is never read or reported fresh.
     try {
-      const opened = await handle.stat()
-      if (!opened.isFile()) return `special:${opened.mode}`
-      if (opened.size > MAX_DIGEST_FILE_BYTES) return `large:${opened.size}:${opened.mtimeMs}`
-      const buffer = Buffer.alloc(opened.size)
-      const { bytesRead } = await handle.read(buffer, 0, opened.size, 0)
-      return `file:${buffer.subarray(0, bytesRead).toString("base64")}`
-    } finally {
-      await handle.close().catch(() => {})
+      const [realRoot, realTarget] = await Promise.all([realpath(root), realpath(target)])
+      if (realTarget !== realRoot && !realTarget.startsWith(`${realRoot}${path.sep}`)) {
+        return `outside-link:${entry}`
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === "ENOENT") return "missing"
+      return `unreadable:${info.size}:${info.mtimeMs}:${code ?? "error"}`
+    }
+
+    // Re-check the object actually opened: a writer can swap the entry between
+    // lstat and open. O_NOFOLLOW refuses a final-component symlink, O_NONBLOCK
+    // prevents a FIFO with no writer from blocking before fstat runs, and the
+    // bounded read uses the opened descriptor's own size rather than the
+    // pre-check.
+    try {
+      const handle = await open(target, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK)
+      try {
+        const opened = await handle.stat()
+        if (!opened.isFile()) return `special:${opened.mode}`
+        if (opened.size > MAX_DIGEST_FILE_BYTES) return `large:${opened.size}:${opened.mtimeMs}`
+        const buffer = Buffer.alloc(opened.size)
+        const { bytesRead } = await handle.read(buffer, 0, opened.size, 0)
+        return `file:${buffer.subarray(0, bytesRead).toString("base64")}`
+      } finally {
+        await handle.close().catch(() => {})
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === "ENOENT") return "missing"
+      // Keep the lstat metadata in the fallback so a size or mtime change to an
+      // unreadable entry still moves the digest.
+      return `unreadable:${info.size}:${info.mtimeMs}:${code ?? "error"}`
     }
   }).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return "missing"
-    // lstat/open can fail for the same reasons readFile can; keep the digest
-    // deterministic instead of turning it into an unreadable Git revision.
+    // lstat itself failed: no metadata is available, but the digest must stay
+    // deterministic instead of becoming an unreadable Git revision.
     return `unreadable-entry:${error.code ?? "error"}`
   })
 }
@@ -908,6 +931,9 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
         // Latch before any throw: this is a checkout whose revision genuinely
         // cannot be read, so the next event must not force another full rebuild.
         revisionUnavailable.add(normalized)
+        // Drop a duplicate follow-up queued by a concurrent scan: the latch is
+        // the recovery path now, so the finalizer must not run a second build.
+        rebuildAfterRun.delete(normalized)
         clearSettled(normalized)
         log(`no readable Git revision for ${normalized}; pausing background reindex until one appears`)
         if (aggregate) {

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { execFileSync } from "node:child_process"
-import { chmod, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises"
+import { chmod, mkdtemp, mkdir, readFile, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import * as path from "node:path"
 import {
@@ -1603,6 +1603,10 @@ describe("createWorktreeIndexer", () => {
       const restricted = await getZvecGitRevision(checkout)
       expect(restricted?.digest).toBeString()
       expect(restricted?.dirty).toBe(true)
+      // A metadata-only change to the unreadable entry still moves the digest.
+      await utimes(unreadable, new Date(1_000), new Date(2_000))
+      const retimed = await getZvecGitRevision(checkout)
+      expect(retimed?.digest).not.toBe(restricted?.digest)
       // A FIFO entry must be classified without blocking on open.
       execFileSync("mkfifo", [path.join(checkout, "pipe")])
       const withFifo = await getZvecGitRevision(checkout)
@@ -1670,6 +1674,33 @@ describe("createWorktreeIndexer", () => {
 
     expect(calls).toEqual([{ directory: "/worktrees/dirty-no-tree", rebuild: false }])
     indexer.dispose()
+  })
+
+  test("does not follow an ancestor symlink out of the checkout when digesting", async () => {
+    const fixture = await mkdtemp(path.join(tmpdir(), "engram-zvec-ancestor-link-"))
+    const checkout = path.join(fixture, "checkout")
+    const external = path.join(fixture, "external")
+    try {
+      await initializeGitRepository(checkout)
+      await mkdir(path.join(checkout, "dir"))
+      await writeFile(path.join(checkout, "dir", "a.txt"), "inside\n")
+      runGit(checkout, ["add", "dir/a.txt"])
+      runGit(checkout, ["commit", "-m", "add dir file"])
+      await rm(path.join(checkout, "dir"), { recursive: true, force: true })
+      await mkdir(external)
+      const externalFile = path.join(external, "a.txt")
+      await writeFile(externalFile, "outside\n")
+      await symlink(external, path.join(checkout, "dir"))
+
+      const before = await getZvecGitRevision(checkout)
+      await writeFile(externalFile, "outside changed\n")
+      const after = await getZvecGitRevision(checkout)
+
+      expect(before?.dirty).toBe(true)
+      expect(after?.digest).toBe(before?.digest)
+    } finally {
+      await rm(fixture, { recursive: true, force: true })
+    }
   })
 
   test("re-indexes when the dirty content digest changes and stays idle when it does not", async () => {

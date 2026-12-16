@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { execFileSync } from "node:child_process"
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import * as path from "node:path"
 import {
@@ -97,10 +97,29 @@ describe("worktree indexing policy", () => {
     }
   })
 
-  test("gets Git provenance including dirty state", async () => {
-    const revision = await getZvecGitRevision(process.cwd())
-    expect(revision?.commit).toMatch(/^[0-9a-f]+$/)
-    expect(typeof revision?.dirty).toBe("boolean")
+  test("gets Git provenance including the tree id and dirty state", async () => {
+    const fixture = await mkdtemp(path.join(tmpdir(), "engram-zvec-git-revision-"))
+    try {
+      const git = (args: string[]) =>
+        execFileSync("git", args, { cwd: fixture, encoding: "utf8" }).trim()
+      git(["init", "--quiet"])
+      await writeFile(path.join(fixture, "README.md"), "fixture\n")
+      git(["-c", "user.email=test@example.com", "-c", "user.name=Test", "add", "-A"])
+      git(["-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "--quiet", "-m", "init"])
+
+      const revision = await getZvecGitRevision(fixture)
+      expect(revision?.commit).toBe(git(["rev-parse", "HEAD"]))
+      expect(revision?.tree).toBe(git(["rev-parse", "HEAD^{tree}"]))
+      expect(typeof revision?.dirty).toBe("boolean")
+
+      // A message-only amend keeps the tree id: the case the freshness check relies on.
+      git(["-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "--quiet", "--amend", "-m", "init amended"])
+      const amended = await getZvecGitRevision(fixture)
+      expect(amended?.commit).not.toBe(revision?.commit)
+      expect(amended?.tree).toBe(revision?.tree)
+    } finally {
+      await rm(fixture, { recursive: true, force: true })
+    }
   })
 
   test("rejects Git environment overrides before reading checkout state", async () => {
@@ -479,7 +498,7 @@ describe("createWorktreeIndexer", () => {
     indexer.dispose()
   })
 
-  test("rebuilds when dirty state changes even if branch and commit stay the same", async () => {
+  test("indexes the delta when dirty state changes even if branch and commit stay the same", async () => {
     const revision: ZvecGitRevision = { branch: "main", commit: "same-commit", dirty: true }
     const previous: ZvecIndexProvenance = {
       version: 2,
@@ -664,20 +683,25 @@ describe("createWorktreeIndexer", () => {
     indexer.dispose()
   })
 
-  test("serializes a branch refresh and preserves a follow-up when Git changes during a build", async () => {
+  test("serializes a refresh and preserves a follow-up when a dirty checkout's commit moves during a build", async () => {
+    // Dirty throughout: the clean tree shortcut does not apply, so the tree id
+    // is held constant and only the commit varies. Five reads are consumed in
+    // order: the scan decision, the task decision, the post-build read, the
+    // follow-up decision, and the follow-up post-build read.
     const revisions: ZvecGitRevision[] = [
-      { branch: "fix/new-route", commit: "new-commit", dirty: false },
-      { branch: "fix/new-route", commit: "new-commit", dirty: false },
-      { branch: "fix/new-route", commit: "newer-commit", dirty: false },
-      { branch: "fix/new-route", commit: "newer-commit", dirty: false },
-      { branch: "fix/new-route", commit: "newer-commit", dirty: false },
+      { branch: "fix/new-route", commit: "c1", tree: "T", dirty: true },
+      { branch: "fix/new-route", commit: "c1", tree: "T", dirty: true },
+      { branch: "fix/new-route", commit: "c2", tree: "T", dirty: true },
+      { branch: "fix/new-route", commit: "c2", tree: "T", dirty: true },
+      { branch: "fix/new-route", commit: "c2", tree: "T", dirty: true },
     ]
     const previous: ZvecIndexProvenance = {
       version: 2,
       root: "/worktrees/branch-race",
-      branch: "main",
-      commit: "old-commit",
-      dirty: false,
+      branch: "fix/new-route",
+      commit: "c0",
+      tree: "T",
+      dirty: true,
     }
     const calls: Array<{ directory: string; rebuild: boolean }> = []
     const saved: ZvecIndexProvenance[] = []
@@ -710,8 +734,8 @@ describe("createWorktreeIndexer", () => {
 
     expect(calls).toEqual([
       { directory: "/worktrees/branch-race", rebuild: false },
-      // The checkout moved while the delta was building, so the follow-up is an
-      // explicit rebuild of the now-uncertain publication.
+      // The dirty checkout's commit moved while the delta was building, so the
+      // follow-up is an explicit rebuild of the now-uncertain publication.
       { directory: "/worktrees/branch-race", rebuild: true },
     ])
     expect(saved).toEqual([{ version: 2, root: "/worktrees/branch-race", ...revisions[2] }])
@@ -821,4 +845,375 @@ describe("createWorktreeIndexer", () => {
     expect(calls).toEqual([{ directory: "/worktrees/legacy", rebuild: false }])
     indexer.dispose()
   })
+
+  test("does not index a dirty checkout whose tree and commit are unchanged", async () => {
+    const revision: ZvecGitRevision = {
+      branch: "main",
+      commit: "same-commit",
+      tree: "same-tree",
+      dirty: true,
+    }
+    const previous: ZvecIndexProvenance = {
+      version: 2,
+      root: "/worktrees/dirty-stable",
+      branch: "main",
+      commit: "same-commit",
+      tree: "same-tree",
+      dirty: true,
+    }
+    const calls: Array<{ directory: string; rebuild: boolean }> = []
+    const saved: ZvecIndexProvenance[] = []
+    const indexer = createWorktreeIndexer({
+      projectID: "project-service-api",
+      canonicalDirectory: "/repos/service-api",
+      listWorktrees: async () => [{ directory: "/worktrees/dirty-stable" }],
+      hasManifest: async () => true,
+      getRevision: async () => revision,
+      readProvenance: async () => previous,
+      writeProvenance: async (directory, value) => saved.push({ version: 2, root: directory, ...value }),
+      runIndex: async (directory, rebuild) => calls.push({ directory, rebuild }),
+      log: () => {},
+    })
+
+    await indexer.refresh()
+    await indexer.waitForIdle()
+
+    expect(calls).toEqual([])
+    expect(saved).toEqual([])
+    indexer.dispose()
+  })
+
+  test("indexes a dirty checkout whose commit moved even when its tree did not", async () => {
+    const revision: ZvecGitRevision = {
+      branch: "main",
+      commit: "amended-commit",
+      tree: "same-tree",
+      dirty: true,
+    }
+    const previous: ZvecIndexProvenance = {
+      version: 2,
+      root: "/worktrees/dirty-amend",
+      branch: "main",
+      commit: "original-commit",
+      tree: "same-tree",
+      dirty: true,
+    }
+    const calls: Array<{ directory: string; rebuild: boolean }> = []
+    const indexer = createWorktreeIndexer({
+      projectID: "project-service-api",
+      canonicalDirectory: "/repos/service-api",
+      listWorktrees: async () => [{ directory: "/worktrees/dirty-amend" }],
+      hasManifest: async () => true,
+      getRevision: async () => revision,
+      readProvenance: async () => previous,
+      writeProvenance: async () => {},
+      runIndex: async (directory, rebuild) => calls.push({ directory, rebuild }),
+      log: () => {},
+    })
+
+    await indexer.refresh()
+    await indexer.waitForIdle()
+
+    expect(calls).toEqual([{ directory: "/worktrees/dirty-amend", rebuild: false }])
+    indexer.dispose()
+  })
+
+  test("indexes when a dirty checkout becomes clean", async () => {
+    const revision: ZvecGitRevision = { branch: "main", commit: "same-commit", tree: "same-tree", dirty: false }
+    const previous: ZvecIndexProvenance = {
+      version: 2,
+      root: "/worktrees/was-dirty",
+      branch: "main",
+      commit: "same-commit",
+      tree: "same-tree",
+      dirty: true,
+    }
+    const calls: Array<{ directory: string; rebuild: boolean }> = []
+    const indexer = createWorktreeIndexer({
+      projectID: "project-service-api",
+      canonicalDirectory: "/repos/service-api",
+      listWorktrees: async () => [{ directory: "/worktrees/was-dirty" }],
+      hasManifest: async () => true,
+      getRevision: async () => revision,
+      readProvenance: async () => previous,
+      writeProvenance: async () => {},
+      runIndex: async (directory, rebuild) => calls.push({ directory, rebuild }),
+      log: () => {},
+    })
+
+    await indexer.refresh()
+    await indexer.waitForIdle()
+
+    expect(calls).toEqual([{ directory: "/worktrees/was-dirty", rebuild: false }])
+    indexer.dispose()
+  })
+
+  test("detects a checkout that moves during its first index", async () => {
+    const revisions: ZvecGitRevision[] = [
+      { branch: "main", commit: "c1", tree: "T1", dirty: false },
+      { branch: "main", commit: "c2", tree: "T2", dirty: false },
+      { branch: "main", commit: "c2", tree: "T2", dirty: false },
+      { branch: "main", commit: "c2", tree: "T2", dirty: false },
+    ]
+    const calls: Array<{ directory: string; rebuild: boolean }> = []
+    const saved: ZvecIndexProvenance[] = []
+    let getRevisionCall = 0
+    let indexed = false
+    const indexer = createWorktreeIndexer({
+      projectID: "project-service-api",
+      canonicalDirectory: "/repos/service-api",
+      listWorktrees: async () => [{ directory: "/worktrees/first-index-race" }],
+      hasManifest: async () => indexed,
+      getRevision: async () => revisions[Math.min(getRevisionCall++, revisions.length - 1)],
+      readProvenance: async () => undefined,
+      writeProvenance: async (directory, revision) => saved.push({ version: 2, root: directory, ...revision }),
+      runIndex: async (directory, rebuild) => {
+        calls.push({ directory, rebuild })
+        indexed = true
+      },
+      log: () => {},
+    })
+
+    await indexer.refresh()
+    await indexer.waitForIdle()
+
+    expect(calls).toEqual([
+      { directory: "/worktrees/first-index-race", rebuild: false },
+      { directory: "/worktrees/first-index-race", rebuild: true },
+    ])
+    expect(saved).toEqual([{ version: 2, root: "/worktrees/first-index-race", ...revisions[1] }])
+    expect(getRevisionCall).toBe(4)
+    indexer.dispose()
+  })
+
+  test("stops instead of looping when a first index has no readable revision", async () => {
+    const calls: Array<{ directory: string; rebuild: boolean }> = []
+    const saved: ZvecIndexProvenance[] = []
+    let indexed = false
+    const indexer = createWorktreeIndexer({
+      projectID: "project-service-api",
+      canonicalDirectory: "/repos/service-api",
+      listWorktrees: async () => [{ directory: "/worktrees/no-revision" }],
+      hasManifest: async () => indexed,
+      getRevision: async () => undefined,
+      isGitWorktree: async () => true,
+      readProvenance: async () => undefined,
+      writeProvenance: async (directory, revision) => saved.push({ version: 2, root: directory, ...revision }),
+      runIndex: async (directory, rebuild) => {
+        calls.push({ directory, rebuild })
+        indexed = true
+      },
+      log: () => {},
+    })
+
+    await indexer.refresh()
+    await indexer.waitForIdle()
+
+    expect(calls).toHaveLength(1)
+    expect(saved).toEqual([])
+    await expect(indexer.ensureIndexed("/worktrees/no-revision")).rejects.toMatchObject({
+      code: "ZVEC_FRESHNESS_UNPROVEN",
+    })
+    indexer.dispose()
+  })
+
+  test("returns without provenance for an unreadable aggregate root", async () => {
+    const saved: ZvecIndexProvenance[] = []
+    const calls: Array<{ directory: string; rebuild: boolean }> = []
+    const indexer = createWorktreeIndexer({
+      projectID: "project-service-api",
+      canonicalDirectory: "/repos/service-api",
+      aggregateRoots: ["/worktrees/aggregate-no-revision"],
+      listWorktrees: async () => [],
+      hasManifest: async () => true,
+      getRevision: async () => undefined,
+      isGitWorktree: async () => true,
+      readProvenance: async () => undefined,
+      writeProvenance: async (directory, revision) => saved.push({ version: 2, root: directory, ...revision }),
+      runIndex: async (directory, rebuild) => calls.push({ directory, rebuild }),
+      log: () => {},
+    })
+
+    await indexer.ensureIndexed("/worktrees/aggregate-no-revision")
+
+    expect(calls).toHaveLength(1)
+    expect(saved).toEqual([])
+    indexer.dispose()
+  })
+
+  test("keeps the commit comparison for a clean sidecar without a tree", async () => {
+    const revision: ZvecGitRevision = {
+      branch: "main",
+      commit: "same-commit",
+      tree: "same-tree",
+      dirty: false,
+    }
+    const previous: ZvecIndexProvenance = {
+      version: 2,
+      root: "/worktrees/legacy-idle",
+      branch: "main",
+      commit: "same-commit",
+      dirty: false,
+    }
+    const calls: Array<{ directory: string; rebuild: boolean }> = []
+    const saved: ZvecIndexProvenance[] = []
+    const indexer = createWorktreeIndexer({
+      projectID: "project-service-api",
+      canonicalDirectory: "/repos/service-api",
+      listWorktrees: async () => [{ directory: "/worktrees/legacy-idle" }],
+      hasManifest: async () => true,
+      getRevision: async () => revision,
+      readProvenance: async () => previous,
+      writeProvenance: async (directory, value) => saved.push({ version: 2, root: directory, ...value }),
+      runIndex: async (directory, rebuild) => calls.push({ directory, rebuild }),
+      log: () => {},
+    })
+
+    await indexer.refresh()
+    await indexer.waitForIdle()
+
+    expect(calls).toEqual([])
+    expect(saved).toEqual([])
+    indexer.dispose()
+  })
+
+  test("does not index a clean branch switch that keeps the tree", async () => {
+    const revision: ZvecGitRevision = {
+      branch: "feature/next",
+      commit: "rebased-commit",
+      tree: "same-tree",
+      dirty: false,
+    }
+    const previous: ZvecIndexProvenance = {
+      version: 2,
+      root: "/worktrees/branch-switch",
+      branch: "main",
+      commit: "original-commit",
+      tree: "same-tree",
+      dirty: false,
+    }
+    const calls: Array<{ directory: string; rebuild: boolean }> = []
+    const indexer = createWorktreeIndexer({
+      projectID: "project-service-api",
+      canonicalDirectory: "/repos/service-api",
+      listWorktrees: async () => [{ directory: "/worktrees/branch-switch" }],
+      hasManifest: async () => true,
+      getRevision: async () => revision,
+      readProvenance: async () => previous,
+      writeProvenance: async () => {},
+      runIndex: async (directory, rebuild) => calls.push({ directory, rebuild }),
+      log: () => {},
+    })
+
+    await indexer.refresh()
+    await indexer.waitForIdle()
+
+    expect(calls).toEqual([])
+    indexer.dispose()
+  })
+
+  test("writes provenance without a tree when the post-build read has none", async () => {
+    // A transient `HEAD^{tree}` failure with an unchanged commit: the sidecar is
+    // saved as read rather than carrying the pre-build tree forward.
+    const revisions: ZvecGitRevision[] = [
+      { branch: "main", commit: "c1", tree: "T", dirty: false },
+      { branch: "main", commit: "c1", tree: "T", dirty: false },
+      { branch: "main", commit: "c1", dirty: false },
+    ]
+    const previous: ZvecIndexProvenance = {
+      version: 2,
+      root: "/worktrees/tree-loss",
+      branch: "main",
+      commit: "c0",
+      tree: "T0",
+      dirty: false,
+    }
+    const saved: ZvecIndexProvenance[] = []
+    let getRevisionCall = 0
+    const indexer = createWorktreeIndexer({
+      projectID: "project-service-api",
+      canonicalDirectory: "/repos/service-api",
+      listWorktrees: async () => [{ directory: "/worktrees/tree-loss" }],
+      hasManifest: async () => true,
+      getRevision: async () => revisions[Math.min(getRevisionCall++, revisions.length - 1)],
+      readProvenance: async () => previous,
+      writeProvenance: async (directory, revision) => saved.push({ version: 2, root: directory, ...revision }),
+      runIndex: async () => {},
+      log: () => {},
+    })
+
+    await indexer.refresh()
+    await indexer.waitForIdle()
+
+    expect(saved).toEqual([
+      { version: 2, root: "/worktrees/tree-loss", branch: "main", commit: "c1", dirty: false },
+    ])
+    expect(getRevisionCall).toBe(3)
+    indexer.dispose()
+  })
+
+  test("indexes the delta and records provenance when a manifest has no sidecar", async () => {
+    const fixture = await mkdtemp(path.join(tmpdir(), "engram-zvec-missing-provenance-"))
+    try {
+      await mkdir(path.join(fixture, ".zvec-grep"), { recursive: true })
+      const revision: ZvecGitRevision = { branch: "main", commit: "c1", tree: "T1", dirty: false }
+      const calls: Array<{ directory: string; rebuild: boolean }> = []
+      const indexer = createWorktreeIndexer({
+        projectID: "project-service-api",
+        canonicalDirectory: "/repos/service-api",
+        listWorktrees: async () => [{ directory: fixture }],
+        hasManifest: async () => true,
+        getRevision: async () => revision,
+        runIndex: async (directory, rebuild) => calls.push({ directory, rebuild }),
+        log: () => {},
+      })
+
+      await indexer.ensureIndexed(fixture)
+
+      expect(calls.map((call) => call.rebuild)).toEqual([false])
+      const written = JSON.parse(
+        await readFile(path.join(fixture, ".zvec-grep", "engram-git-provenance.json"), "utf8"),
+      )
+      expect(written).toMatchObject({ version: 2, commit: "c1", tree: "T1" })
+      indexer.dispose()
+    } finally {
+      await rm(fixture, { recursive: true, force: true })
+    }
+  })
+
+  test("rebuilds when the sidecar exists but belongs to another root", async () => {
+    const fixture = await mkdtemp(path.join(tmpdir(), "engram-zvec-foreign-provenance-"))
+    try {
+      await mkdir(path.join(fixture, ".zvec-grep"), { recursive: true })
+      await writeFile(
+        path.join(fixture, ".zvec-grep", "engram-git-provenance.json"),
+        JSON.stringify({
+          version: 2,
+          root: "/somewhere/else",
+          branch: "main",
+          commit: "c1",
+          dirty: false,
+        }),
+      )
+      const revision: ZvecGitRevision = { branch: "main", commit: "c1", tree: "T1", dirty: false }
+      const calls: Array<{ directory: string; rebuild: boolean }> = []
+      const indexer = createWorktreeIndexer({
+        projectID: "project-service-api",
+        canonicalDirectory: "/repos/service-api",
+        listWorktrees: async () => [{ directory: fixture }],
+        hasManifest: async () => true,
+        getRevision: async () => revision,
+        runIndex: async (directory, rebuild) => calls.push({ directory, rebuild }),
+        log: () => {},
+      })
+
+      await indexer.ensureIndexed(fixture)
+
+      expect(calls.map((call) => call.rebuild)).toEqual([true])
+      indexer.dispose()
+    } finally {
+      await rm(fixture, { recursive: true, force: true })
+    }
+  })
+
 })

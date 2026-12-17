@@ -595,6 +595,9 @@ describe("createWorktreeIndexer", () => {
       code: "ZVEC_FRESHNESS_UNPROVEN",
     })
     expect(calls).toHaveLength(1)
+    // The failed pass must not queue another build from its own settlement.
+    await indexer.waitForIdle()
+    expect(calls).toHaveLength(1)
 
     // The checkout reverts, so the on-disk sidecar matches again and decideIndex
     // reports fresh. The retained obligation must still force one rebuild.
@@ -1133,15 +1136,22 @@ describe("createWorktreeIndexer", () => {
     const calls: Array<{ directory: string; rebuild: boolean }> = []
     let manifestPresent = true
     let bareRepository = false
+    let dropManifestDuringBareProbe = false
     const indexer = createWorktreeIndexer({
       projectID: "project-service-api",
       canonicalDirectory: "/repos/service-api",
       aggregateRoots: ["/worktrees/aggregate-no-revision"],
-      listWorktrees: async () => [],
+      listWorktrees: async () => [{ directory: "/worktrees/aggregate-no-revision" }],
       hasManifest: async () => manifestPresent,
       getRevision: async () => undefined,
       isGitWorktree: async () => true,
-      isBareRepository: async () => bareRepository,
+      isBareRepository: async () => {
+        if (dropManifestDuringBareProbe) {
+          dropManifestDuringBareProbe = false
+          manifestPresent = false
+        }
+        return bareRepository
+      },
       readProvenance: async () => undefined,
       writeProvenance: async (directory, revision, pending) =>
         saved.push({ version: 2, root: directory, ...revision, ...(pending ? { pending: true } : {}) }),
@@ -1165,6 +1175,21 @@ describe("createWorktreeIndexer", () => {
     manifestPresent = false
     await indexer.ensureIndexed("/worktrees/aggregate-no-revision")
     expect(calls).toHaveLength(2)
+    expect(manifestPresent).toBe(true)
+
+    // A manifest removed inside the bare-repository probe must not be accepted
+    // by the earlier check; the gated path recreates it.
+    dropManifestDuringBareProbe = true
+    await indexer.ensureIndexed("/worktrees/aggregate-no-revision")
+    expect(calls).toHaveLength(3)
+    expect(manifestPresent).toBe(true)
+
+    // The background scan can repair an authorized aggregate's missing manifest
+    // even while the unreadable-revision latch is set.
+    manifestPresent = false
+    await indexer.refresh()
+    await indexer.waitForIdle()
+    expect(calls).toHaveLength(4)
     expect(manifestPresent).toBe(true)
 
     // A latched aggregate that becomes a bare repository must not pass the
@@ -1591,10 +1616,9 @@ describe("createWorktreeIndexer", () => {
     }
   })
 
-  test("digests symlinks by target and keeps metadata for unreadable files", async () => {
+  test("digests symlinks by target and classifies a FIFO without blocking", async () => {
     const fixture = await mkdtemp(path.join(tmpdir(), "engram-zvec-entry-digest-"))
     const checkout = path.join(fixture, "checkout")
-    const unreadable = path.join(checkout, "restricted.txt")
     try {
       await initializeGitRepository(checkout)
       const outside = path.join(fixture, "outside.txt")
@@ -1607,19 +1631,50 @@ describe("createWorktreeIndexer", () => {
       await writeFile(outside, "outside changed\n")
       const linkedAfter = await getZvecGitRevision(checkout)
       expect(linkedAfter?.digest).toBe(linked?.digest)
-      await writeFile(path.join(checkout, "restricted.txt"), "secret\n")
+      // A tracked regular file replaced by a FIFO must be classified without
+      // blocking on open and without reading bytes. Git omits an untracked FIFO,
+      // so make it tracked first.
+      await writeFile(path.join(checkout, "pipe"), "regular\n")
+      runGit(checkout, ["add", "pipe"])
+      runGit(checkout, ["commit", "-m", "track pipe"])
+      await writeFile(path.join(checkout, "README.md"), "dirty\n")
+      const regular = await getZvecGitRevision(checkout)
+      await rm(path.join(checkout, "pipe"), { force: true })
+      execFileSync("mkfifo", [path.join(checkout, "pipe")])
+      const withFifo = await getZvecGitRevision(checkout)
+      expect(withFifo?.digest).not.toBe(regular?.digest)
+      const withFifoAgain = await getZvecGitRevision(checkout)
+      expect(withFifoAgain?.digest).toBe(withFifo?.digest)
+    } finally {
+      await rm(fixture, { recursive: true, force: true })
+    }
+  })
+
+  test.skipIf(process.getuid?.() === 0)("keeps metadata for an unreadable file when the environment enforces it", async () => {
+    const fixture = await mkdtemp(path.join(tmpdir(), "engram-zvec-unreadable-digest-"))
+    const checkout = path.join(fixture, "checkout")
+    const unreadable = path.join(checkout, "restricted.txt")
+    try {
+      await initializeGitRepository(checkout)
+      await writeFile(unreadable, "secret\n")
       await chmod(unreadable, 0o000)
+      // Mode 000 is not a guarantee under CAP_DAC_OVERRIDE. Fail visibly rather
+      // than passing without exercising the metadata fallback.
+      let enforceable = false
+      try {
+        await readFile(unreadable)
+      } catch {
+        enforceable = true
+      }
+      if (!enforceable) {
+        throw new Error("environment can read a mode-000 fixture; cannot assert the unreadable metadata fallback")
+      }
       const restricted = await getZvecGitRevision(checkout)
       expect(restricted?.digest).toBeString()
       expect(restricted?.dirty).toBe(true)
-      // A metadata-only change to the unreadable entry still moves the digest.
       await utimes(unreadable, new Date(1_000), new Date(2_000))
       const retimed = await getZvecGitRevision(checkout)
       expect(retimed?.digest).not.toBe(restricted?.digest)
-      // A FIFO entry must be classified without blocking on open.
-      execFileSync("mkfifo", [path.join(checkout, "pipe")])
-      const withFifo = await getZvecGitRevision(checkout)
-      expect(withFifo?.digest).toBeString()
     } finally {
       await chmod(unreadable, 0o600).catch(() => {})
       await rm(fixture, { recursive: true, force: true })
@@ -1697,18 +1752,109 @@ describe("createWorktreeIndexer", () => {
       runGit(checkout, ["commit", "-m", "add dir file"])
       await rm(path.join(checkout, "dir"), { recursive: true, force: true })
       await mkdir(external)
-      const externalFile = path.join(external, "a.txt")
-      // Larger than the digest read cap: its metadata must not be fingerprinted
-      // before the containment check either.
-      await writeFile(externalFile, "x".repeat(1_048_577))
+      const externalA = path.join(fixture, "external-a.txt")
+      const externalB = path.join(fixture, "external-b.txt")
+      await writeFile(externalA, "a".repeat(1_048_577))
+      await writeFile(externalB, "b".repeat(1_048_577))
+      // The leaf is itself a symlink under the external ancestor. Retargeting it
+      // changes only the link string; the digest must not contain it.
+      await symlink(externalA, path.join(external, "a.txt"))
       await symlink(external, path.join(checkout, "dir"))
 
       const before = await getZvecGitRevision(checkout)
-      await writeFile(externalFile, "y".repeat(1_048_577))
+      await rm(path.join(external, "a.txt"), { force: true })
+      await symlink(externalB, path.join(external, "a.txt"))
       const after = await getZvecGitRevision(checkout)
 
       expect(before?.dirty).toBe(true)
       expect(after?.digest).toBe(before?.digest)
+    } finally {
+      await rm(fixture, { recursive: true, force: true })
+    }
+  })
+
+  test("digests unstaged edits when a tracked file is named HEAD", async () => {
+    const fixture = await mkdtemp(path.join(tmpdir(), "engram-zvec-head-file-"))
+    const checkout = path.join(fixture, "checkout")
+    try {
+      await initializeGitRepository(checkout)
+      await writeFile(path.join(checkout, "HEAD"), "revision\n")
+      runGit(checkout, ["add", "HEAD"])
+      runGit(checkout, ["commit", "-m", "add HEAD file"])
+      await writeFile(path.join(checkout, "README.md"), "first edit\n")
+      const first = await getZvecGitRevision(checkout)
+      await writeFile(path.join(checkout, "README.md"), "second edit\n")
+      const second = await getZvecGitRevision(checkout)
+
+      expect(first?.digest).toBeString()
+      expect(second?.digest).not.toBe(first?.digest)
+    } finally {
+      await rm(fixture, { recursive: true, force: true })
+    }
+  })
+
+  test("settles the background but rejects gated readiness when a dirty digest is unproven", async () => {
+    const revision: ZvecGitRevision = { branch: "main", commit: "c1", tree: "T1", dirty: true }
+    const calls: Array<{ directory: string; rebuild: boolean }> = []
+    const indexer = createWorktreeIndexer({
+      projectID: "project-service-api",
+      canonicalDirectory: "/repos/service-api",
+      allowedRoots: ["/worktrees/no-digest"],
+      listWorktrees: async () => [{ directory: "/worktrees/no-digest" }],
+      hasManifest: async () => true,
+      getRevision: async () => revision,
+      readProvenance: async (directory) => ({ version: 2, root: directory, ...revision }),
+      writeProvenance: async () => {},
+      runIndex: async (directory, rebuild) => calls.push({ directory, rebuild }),
+      log: () => {},
+    })
+
+    await indexer.refresh()
+    await indexer.waitForIdle()
+    expect(calls).toEqual([])
+    await expect(indexer.ensureIndexed("/worktrees/no-digest")).rejects.toMatchObject({
+      code: "ZVEC_FRESHNESS_UNPROVEN",
+    })
+    indexer.dispose()
+  })
+
+  test("digests edits from a workspace root below the Git top level", async () => {
+    const fixture = await mkdtemp(path.join(tmpdir(), "engram-zvec-nested-root-"))
+    const checkout = path.join(fixture, "checkout")
+    const workspace = path.join(checkout, "sub")
+    try {
+      await initializeGitRepository(checkout)
+      await mkdir(workspace)
+      await writeFile(path.join(workspace, "a.txt"), "base\n")
+      await writeFile(path.join(checkout, "top.txt"), "top\n")
+      runGit(checkout, ["add", "sub/a.txt", "top.txt"])
+      runGit(checkout, ["commit", "-m", "nested"])
+      await writeFile(path.join(workspace, "a.txt"), "first edit\n")
+      const first = await getZvecGitRevision(workspace)
+      await writeFile(path.join(workspace, "a.txt"), "second edit\n")
+      const second = await getZvecGitRevision(workspace)
+      await writeFile(path.join(checkout, "top.txt"), "top changed\n")
+      const outside = await getZvecGitRevision(workspace)
+
+      expect(first?.dirty).toBe(true)
+      expect(second?.digest).not.toBe(first?.digest)
+      expect(outside?.digest).toBe(second?.digest)
+    } finally {
+      await rm(fixture, { recursive: true, force: true })
+    }
+  })
+
+  test("changes the dirty digest for a mode-only tracked change", async () => {
+    const fixture = await mkdtemp(path.join(tmpdir(), "engram-zvec-mode-digest-"))
+    const checkout = path.join(fixture, "checkout")
+    try {
+      await initializeGitRepository(checkout)
+      const before = await getZvecGitRevision(checkout)
+      await chmod(path.join(checkout, "README.md"), 0o755)
+      const after = await getZvecGitRevision(checkout)
+
+      expect(after?.dirty).toBe(true)
+      expect(after?.digest).not.toBe(before?.digest)
     } finally {
       await rm(fixture, { recursive: true, force: true })
     }
@@ -1941,9 +2087,13 @@ describe("createWorktreeIndexer", () => {
           return { version: 2, root: directory, branch: "main", commit: "same", tree: "T", dirty: false }
         }
         queuedReads += 1
-        return queuedReads === 1
-          ? undefined
-          : { version: 2, root: directory, branch: "main", commit: "same", tree: "T", dirty: false, pending: true }
+        if (queuedReads === 1) return undefined
+        if (queuedReads === 2) {
+          return { version: 2, root: directory, branch: "main", commit: "same", tree: "T", dirty: false, pending: true }
+        }
+        // The queued task itself must see a delta decision; otherwise it would
+        // rebuild even if the queued upgrade were dropped.
+        return { version: 2, root: directory, branch: "main", commit: "stale", tree: "T", dirty: false }
       },
       writeProvenance: async () => {},
       runIndex: async (directory, rebuild) => {

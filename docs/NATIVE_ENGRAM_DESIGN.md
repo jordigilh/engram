@@ -482,10 +482,13 @@ prove branch and commit identity. Freshness is content-based, not label-based:
   content did not change;
 - a dirty checkout is compared by both the committed tree and a content digest
   covering staged and unstaged tracked changes plus non-ignored untracked
-  entries. Symlinks are digested by target and non-regular or oversized entries
-  by type/size metadata so the digest read cannot block the index queue, follow
-  a link outside the workspace, or read an object that changed after its type
-  check;
+  entries. Workspace-internal symlinks are digested by target; an entry whose
+  ancestor resolves outside the workspace is rejected rather than followed, and
+  non-regular or oversized entries use type/size metadata so the digest read
+  cannot block the index queue or read an object that changed after its type
+  check. If Git cannot enumerate the checkout, the digest is unproven: the
+  background falls back to the committed identity to avoid a rebuild loop, while
+  a gated request fails closed;
 - a sidecar written before tree or digest support falls back to branch and
   commit for a clean checkout and costs one delta pass to be upgraded while
   dirty.
@@ -494,7 +497,10 @@ A changed tree, a changed dirty digest, a changed root, or an unknown index
 version must produce `stale_or_warning` and trigger an asynchronous
 rebuild/reconciliation; it must not silently serve another worktree's index as
 current. A sidecar marked unverified, unreadable provenance, or an unreadable
-manifest entry is treated the same way. A checkout whose Git revision cannot be
+manifest entry is treated the same way. A manifest permission failure is
+fail-closed: a background scan logs the error and skips the root without
+scheduling a rebuild, while a gated request rejects; operators must fix the
+manifest path or its permissions. A checkout whose Git revision cannot be
 read at all (for example an empty repository) is latched after one pass and is
 not re-indexed on every event; it recovers as soon as Git reports a revision.
 Mid-build moves get a bounded number of follow-up rebuilds. After that bound the

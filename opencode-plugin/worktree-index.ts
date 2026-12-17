@@ -51,8 +51,10 @@ export interface ZvecGitRevision {
   /**
    * Content digest of a dirty checkout: `HEAD`-relative tracked changes plus the
    * names and contents of non-ignored untracked files. A clean checkout uses the
-   * tree id instead, so this is absent unless the checkout is dirty. A sidecar
-   * written before digests existed has none and is upgraded by one delta pass.
+   * tree id instead, so this is absent unless the checkout is dirty. It is also
+   * absent when a dirty checkout's Git enumeration fails; a dirty pair with a
+   * digest on only one side never matches. A sidecar written before digests
+   * existed has none and is upgraded by one delta pass.
    */
   digest?: string
 }
@@ -223,7 +225,7 @@ function safeGitEnvironment(): NodeJS.ProcessEnv {
 }
 
 /** Run Git without allowing inherited repository-selection state to influence authorization. */
-function readGitOutput(directory: string, args: string[]): Promise<string | undefined> {
+function readGitOutput(directory: string, args: string[], timeout = 5000): Promise<string | undefined> {
   return new Promise((resolve, reject) => {
     let env: NodeJS.ProcessEnv
     try {
@@ -235,7 +237,7 @@ function readGitOutput(directory: string, args: string[]): Promise<string | unde
     execFile(
       "git",
       args,
-      { cwd: directory, timeout: 5000, encoding: "utf8", env },
+      { cwd: directory, timeout, encoding: "utf8", env },
       (error, stdout) => {
         if (error) {
           resolve(undefined)
@@ -266,12 +268,13 @@ export async function getZvecGitRevision(directory: string): Promise<ZvecGitRevi
     readGitDirty(directory),
   ])
   if (dirty === undefined) return undefined
+  const digest = dirty ? await readGitDirtyDigest(directory) : undefined
   return {
     branch: branch && branch !== "HEAD" ? branch : null,
     commit,
     ...(tree ? { tree } : {}),
     dirty,
-    ...(dirty ? { digest: await readGitDirtyDigest(directory) } : {}),
+    ...(digest ? { digest } : {}),
   }
 }
 
@@ -293,6 +296,23 @@ function digestEntry(directory: string, entry: string): Promise<string> {
   if (target !== root && !target.startsWith(`${root}${path.sep}`)) return Promise.resolve(`outside:${entry}`)
 
   return lstat(target).then(async (info) => {
+    // A lexical prefix check is not enough: an ancestor directory can be a
+    // symlink to an external tree. Resolve the root and the entry's parent
+    // before hashing anything, including a leaf symlink's target string.
+    let realRoot: string
+    let realParent: string
+    try {
+      [realRoot, realParent] = await Promise.all([realpath(root), realpath(path.dirname(target))])
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === "ENOENT") return "missing"
+      // Containment is unknown, so emit no size/mtime from the entry.
+      return `unreadable-entry:${code ?? "error"}`
+    }
+    if (realParent !== realRoot && !realParent.startsWith(`${realRoot}${path.sep}`)) {
+      return `outside-link:${entry}`
+    }
+
     if (info.isSymbolicLink()) {
       // Hash the link target, never follow it: a link can point outside the
       // workspace or at a blocking device.
@@ -303,14 +323,9 @@ function digestEntry(directory: string, entry: string): Promise<string> {
       }
     }
 
-    // A lexical prefix check is not enough: an ancestor directory can be a
-    // symlink to an external tree. Resolve the root and the entry before doing
-    // anything with the entry's type or size, so an external large file cannot
-    // influence the digest either.
-    let realRoot: string
     let realTarget: string
     try {
-      [realRoot, realTarget] = await Promise.all([realpath(root), realpath(target)])
+      realTarget = await realpath(target)
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
       if (code === "ENOENT") return "missing"
@@ -349,7 +364,7 @@ function digestEntry(directory: string, entry: string): Promise<string> {
         if (opened.size > MAX_DIGEST_FILE_BYTES) return `large:${opened.size}:${opened.mtimeMs}`
         const buffer = Buffer.alloc(opened.size)
         const { bytesRead } = await handle.read(buffer, 0, opened.size, 0)
-        return `file:${buffer.subarray(0, bytesRead).toString("base64")}`
+        return `file:${opened.mode}:${buffer.subarray(0, bytesRead).toString("base64")}`
       } finally {
         await handle.close().catch(() => {})
       }
@@ -393,21 +408,46 @@ async function updateDigestEntry(hash: ReturnType<typeof createHash>, directory:
  * `.zvec-grep` is excluded so writing the index cannot invalidate its own
  * provenance and trigger a rebuild loop.
  *
- * The result is deterministic even when a Git read fails: the failure marker is
- * hashed instead of returning no digest, which prevents a dirty checkout from
- * looping through "unprovable" rebuilds.
+ * The result is undefined when Git cannot enumerate the checkout: an
+ * unprovable digest must never establish freshness, even if it forces a delta
+ * pass until the repository is readable again.
  */
-async function readGitDirtyDigest(directory: string): Promise<string> {
+async function readGitDirtyDigest(directory: string): Promise<string | undefined> {
   const hash = createHash("sha256")
-  const changed = await readGitOutput(directory, ["diff", "HEAD", "--name-only", "-z", "--no-renames", "--no-color", "--no-ext-diff"])
-  if (changed === undefined) hash.update("changed:unavailable\0")
-  const tracked = (changed ?? "")
+  // The trailing `--` disambiguates the revision from a tracked file named
+  // `HEAD`; `--relative` keeps paths relative to an authorized workspace root
+  // below the Git top level. Without it, `sub/a.txt` would be looked up as
+  // `sub/sub/a.txt` and different edits could hash identically. The exclude
+  // pathspec keeps `.zvec-grep` out even when it was force-added.
+  const changed = await readGitOutput(directory, ["diff", "HEAD", "--name-only", "-z", "--no-renames", "--relative", "--no-color", "--no-ext-diff", "--", ":(exclude).zvec-grep"], 15_000)
+  if (changed === undefined) return undefined
+  const tracked = changed
     .split("\0")
     .filter((entry) => entry && entry !== ".zvec-grep" && !entry.startsWith(".zvec-grep/"))
 
-  const untracked = await readGitOutput(directory, ["ls-files", "--others", "--exclude-standard", "-z"])
-  if (untracked === undefined) hash.update("untracked:unavailable\0")
-  const untrackedEntries = (untracked ?? "")
+  // Raw metadata carries mode changes and gitlink ids that file content alone
+  // does not: an unstaged submodule advance or `chmod +x` moves this component.
+  // `--no-abbrev` keeps object ids stable across repository config.
+  const metadata = await readGitOutput(directory, ["diff", "HEAD", "--raw", "-z", "--no-renames", "--relative", "--no-abbrev", "--submodule=log", "--no-color", "--no-ext-diff", "--", ":(exclude).zvec-grep"], 15_000)
+  if (metadata === undefined) return undefined
+  hash.update(`metadata:${metadata}\0`)
+
+  // `--raw` reports `0000000` for an unstaged gitlink, so read the submodule's
+  // own HEAD for the entries whose post-image mode is 160000.
+  const metadataTokens = metadata.split("\0")
+  for (let index = 0; index + 1 < metadataTokens.length; index += 2) {
+    const record = metadataTokens[index]
+    const entry = metadataTokens[index + 1]
+    if (!record?.startsWith(":") || !entry) continue
+    if (entry === ".zvec-grep" || entry.startsWith(".zvec-grep/")) continue
+    if (record.slice(1).split(" ")[1] !== "160000") continue
+    const head = await readGitValue(path.join(directory, entry), ["rev-parse", "HEAD"])
+    hash.update(`gitlink:${entry}:${head ?? "unavailable"}\0`)
+  }
+
+  const untracked = await readGitOutput(directory, ["ls-files", "--others", "--exclude-standard", "-z", "--", ":(exclude).zvec-grep"], 15_000)
+  if (untracked === undefined) return undefined
+  const untrackedEntries = untracked
     .split("\0")
     .filter((entry) => entry && entry !== ".zvec-grep" && !entry.startsWith(".zvec-grep/"))
 
@@ -516,8 +556,11 @@ export async function writeZvecProvenance(
  * must match too, or a branch switch that leaves the same untracked note would
  * look fresh even though committed files changed. A sidecar written before
  * digests existed has none: a dirty pair with a digest on only one side is a
- * mismatch, so the upgrade costs one delta pass and then compares digests. The
- * branch/commit fallback is retained only when a tree id is unavailable.
+ * mismatch, so the upgrade costs one delta pass and then compares digests. When
+ * neither side has a digest (Git could not enumerate), the committed identity is
+ * the fallback so the background does not rebuild forever; gated readiness
+ * still rejects a dirty revision whose digest is unproven. The branch/commit
+ * fallback is retained only when a tree id is unavailable.
  */
 function revisionsMatch(left: ZvecGitRevision, right: ZvecIndexProvenance): boolean {
   if (left.dirty !== right.dirty) return false
@@ -530,9 +573,15 @@ function revisionsMatch(left: ZvecGitRevision, right: ZvecIndexProvenance): bool
       if (left.tree && right.tree) return left.tree === right.tree
       return left.branch === right.branch && left.commit === right.commit
     }
-    // One side lacks a digest (a legacy sidecar): mismatch so one delta pass
-    // records the digest. Neither side can then silently trust an overlay it
-    // never measured.
+    // A digest on only one side is a legacy sidecar: mismatch so one delta pass
+    // records the digest. When neither side has one (for example Git could not
+    // enumerate the checkout), fall back to the committed identity instead of
+    // rebuilding forever; gated readiness still fails closed for a dirty
+    // revision with no digest.
+    if (!left.digest && !right.digest) {
+      if (left.tree && right.tree) return left.tree === right.tree
+      return left.branch === right.branch && left.commit === right.commit
+    }
     return false
   }
   if (left.tree && right.tree) return left.tree === right.tree
@@ -997,6 +1046,9 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
           // recovery contract, and if it cannot be written, the next pass must
           // still rebuild even when the sidecar appears to match.
           forcedRebuild.add(normalized)
+          // Do not let a duplicate request from this failed pass start another
+          // build at settlement; the next external scan or gate owns recovery.
+          rebuildAfterRun.delete(normalized)
           // Fail closed rather than schedule a rebuild the next process may
           // never perform.
           throw new ZvecReadinessError(
@@ -1084,11 +1136,7 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
           // not turn it into a readiness failure while that manifest is valid
           // and no recovery is still owed. A missing manifest falls through to
           // the index decision so the background path can recreate it.
-          if (
-            authorization.aggregate
-            && !forcedRebuild.has(normalized)
-            && (await hasManifest(normalized))
-          ) {
+          if (authorization.aggregate && !forcedRebuild.has(normalized)) {
             // Eligibility still applies: a path that became a bare repository
             // cannot supply the worktree state freshness requires, even when an
             // old manifest and latch are present.
@@ -1100,7 +1148,14 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
               const message = error instanceof Error ? error.message : String(error)
               log(`could not determine whether ${normalized} is a bare Git repository: ${message}`)
             }
-            if (!bare) return
+            // Recheck after the probe: the manifest can disappear while the
+            // bare test is pending, and a task can start in the same window.
+            if (
+              !bare
+              && !forcedRebuild.has(normalized)
+              && !pendingPromises.has(normalized)
+              && (await hasManifest(normalized))
+            ) return
           }
           if (!authorization.aggregate) {
             throw new ZvecReadinessError(
@@ -1115,6 +1170,15 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
 
       const decision = await decideIndex(normalized, authorization.aggregate)
       if (!decision.shouldIndex && !forcedRebuild.has(normalized)) {
+        // A dirty checkout whose Git enumeration failed has no content digest.
+        // Do not admit a gated request on the committed identity alone; a
+        // non-Git aggregate has no revision here and is unaffected.
+        if (decision.revision?.dirty && !decision.revision.digest) {
+          throw new ZvecReadinessError(
+            "ZVEC_FRESHNESS_UNPROVEN",
+            `could not prove dirty content freshness for ${normalized}; refusing to mark zvec ready`,
+          )
+        }
         // An event can enqueue a rebuild between decideIndex and this return.
         // Observe it before declaring the session ready.
         const concurrent = pendingPromises.get(normalized)
@@ -1170,8 +1234,14 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
         // is suppressed.
         if (revisionUnavailable.has(normalized)) {
           const current = decision.revision ?? (await getRevision(normalized).catch(() => undefined))
-          if (!current) continue
-          revisionUnavailable.delete(normalized)
+          if (!current) {
+            // An authorized aggregate with a missing manifest can still repair
+            // itself in the background; keep the revision latch for suppression
+            // once the manifest is valid again.
+            if (!(authorization.aggregate && decision.reason === "missing-manifest")) continue
+          } else {
+            revisionUnavailable.delete(normalized)
+          }
         }
         if (!decision.shouldIndex && !forcedRebuild.has(normalized)) continue
         // An unsettled root whose manifest disappeared has no decision revision.

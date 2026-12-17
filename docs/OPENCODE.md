@@ -376,24 +376,30 @@ A clean checkout is compared by `HEAD^{tree}`: a rebase, amended message, or
 branch switch that leaves the tree untouched indexes nothing. A dirty checkout is
 compared by both the committed tree and a digest of staged/unstaged tracked
 changes plus non-ignored untracked entries. The digest excludes `.zvec-grep`,
-hashes symlinks by target, and fingerprints non-regular, oversized, or
-unreadable entries by safe metadata, so indexing cannot invalidate itself or
-block on a FIFO. A sidecar written before digests existed costs one delta pass and
-then compares digests. A sidecar that is present but unreadable - truncated,
-copied in from another root, written by a version this build does not know, or
-still marked unverified - cannot be trusted as freshness evidence, so that
-workspace is rebuilt.
+hashes workspace-internal symlinks by target (an ancestor resolving outside the
+workspace is rejected), and fingerprints non-regular, oversized, or unreadable
+entries by safe metadata, so indexing cannot invalidate itself or block on a
+FIFO. If Git cannot enumerate the checkout the digest is unproven: the background
+falls back to the committed identity, while a gated request rejects. A sidecar
+written before digests existed costs one delta pass and then compares digests. A
+sidecar that is present but unreadable - truncated, copied in from another root,
+written by a version this build does not know, or still marked unverified -
+cannot be trusted as freshness evidence, so that workspace is rebuilt.
 
 A checkout whose content moves during a build gets a bounded number of follow-up
-rebuilds. The sidecar is first marked unverified, so a restart before the
-follow-up finishes still rebuilds, and the recovery obligation survives a failed
-follow-up. After the bound the root is latched until two consecutive observations
-agree, so a checkout that moves on every event does not re-index at event
-cadence. A checkout whose Git revision cannot be read at all (an empty
-repository) is latched after one pass and recovers as soon as Git reports a
-revision; a Git root listed in `aggregateRoots` is the exception, because its own
-manifest is its readiness contract. Readiness has a finite retry budget and
-provenance persistence failures reject the gate instead of retrying forever.
+rebuilds. The index is published before the sidecar is marked unverified, so the
+restart guarantee begins only after that marker is written: a crash in the
+interval after publication and before the marker, followed by the checkout
+returning to its prior revision, can leave the old sidecar accepted as fresh.
+Once marked, a restart before the follow-up finishes still rebuilds, and the
+recovery obligation survives a failed follow-up. After the bound the root is
+latched until two consecutive observations agree, so a checkout that moves on
+every event does not re-index at event cadence. A checkout whose Git revision
+cannot be read at all (an empty repository) is latched after one pass and
+recovers as soon as Git reports a revision; a Git root listed in
+`aggregateRoots` is the exception, because its own manifest is its readiness
+contract. Readiness has a finite retry budget and provenance persistence failures
+reject the gate instead of retrying forever.
 
 There is no host dictionary or container image on this path. The native `zg`
 binary resolves its own `libzvec_c_api.dylib` and Jieba dictionaries from its

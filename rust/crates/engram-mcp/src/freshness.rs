@@ -81,9 +81,6 @@ pub fn attach_freshness(result: &mut Value, freshness: &FreshnessEnvelope) {
     let meta = object
         .entry("_meta")
         .or_insert_with(|| Value::Object(serde_json::Map::new()));
-    if !meta.is_object() {
-        *meta = Value::Object(serde_json::Map::new());
-    }
     if let Some(meta) = meta.as_object_mut() {
         meta.insert("engram_freshness".into(), freshness.to_json());
     }

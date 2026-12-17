@@ -1556,8 +1556,17 @@ fn strip_annotation(value: &mut Value) {
     match value {
         Value::Object(object) => {
             object.remove("x-mcp-header");
-            for nested in object.values_mut() {
-                strip_annotation(nested);
+            // Property names are user data, not schema keywords: recurse into
+            // each property's schema instead of the `properties` map keys.
+            if let Some(Value::Object(properties)) = object.get_mut("properties") {
+                for schema in properties.values_mut() {
+                    strip_annotation(schema);
+                }
+            }
+            for (key, nested) in object.iter_mut() {
+                if key != "properties" {
+                    strip_annotation(nested);
+                }
             }
         }
         Value::Array(items) => {
@@ -1975,6 +1984,15 @@ async fn handle_backend_call(
     };
     match outcome {
         Ok(mut result) => {
+            if modern && !result.is_object() {
+                if let Some(metrics) = metrics {
+                    metrics.record_error_with(project, &backend_key, tool_name, &observation);
+                }
+                return sse(internal_error_error(
+                    id,
+                    "backend returned a non-object tool result",
+                ));
+            }
             if raw_name == "recall" || raw_name.ends_with("_recall") {
                 result = normalize_recall_result_with_mode(result, recall_summary_mode);
             }
@@ -2026,6 +2044,14 @@ fn tool_result(
             id,
             "backend returned a non-object tool result",
         ));
+    }
+    if modern {
+        if let Some(object) = result.as_object_mut() {
+            let meta = object.entry("_meta").or_insert_with(|| json!({}));
+            if !meta.is_object() {
+                *meta = json!({});
+            }
+        }
     }
     attach_freshness(&mut result, freshness);
     if modern {

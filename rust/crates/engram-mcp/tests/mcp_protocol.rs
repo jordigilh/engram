@@ -1045,3 +1045,33 @@ async fn malformed_json_is_rejected_before_workspace_authorization() {
         -32700
     );
 }
+
+#[tokio::test]
+async fn legacy_null_meta_passthrough_is_unchanged() {
+    let app = app().await;
+    let (_, headers, _body) = post(
+        &app,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        &[],
+    )
+    .await;
+    let session = headers
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let (status, _, body) = post(
+        &app,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "nullmeta", "arguments": {}}
+        }),
+        &[("mcp-session-id", &session)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(sse_data(&body)["result"]["_meta"].is_null());
+}

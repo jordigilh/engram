@@ -1158,12 +1158,28 @@ describe("createWorktreeIndexer", () => {
     let manifestPresent = true
     let bareRepository = false
     let dropManifestDuringBareProbe = false
+    let startDuringRecheck = false
+    let blockNextBuild = false
+    let signalInnerStarted: (() => void) | undefined
+    let releaseInner: (() => void) | undefined
+    const innerStarted = new Promise<void>((resolve) => {
+      signalInnerStarted = resolve
+    })
     const indexer = createWorktreeIndexer({
       projectID: "project-service-api",
       canonicalDirectory: "/repos/service-api",
       aggregateRoots: ["/worktrees/aggregate-no-revision"],
       listWorktrees: async () => [{ directory: "/worktrees/aggregate-no-revision" }],
-      hasManifest: async () => manifestPresent,
+      hasManifest: async () => {
+        if (startDuringRecheck) {
+          startDuringRecheck = false
+          manifestPresent = false
+          blockNextBuild = true
+          void indexer.ensureIndexed("/worktrees/aggregate-no-revision").catch(() => {})
+          await innerStarted
+        }
+        return manifestPresent
+      },
       getRevision: async () => undefined,
       isGitWorktree: async () => true,
       isBareRepository: async () => {
@@ -1179,6 +1195,13 @@ describe("createWorktreeIndexer", () => {
       runIndex: async (directory, rebuild) => {
         calls.push({ directory, rebuild })
         manifestPresent = true
+        if (blockNextBuild) {
+          blockNextBuild = false
+          signalInnerStarted?.()
+          await new Promise<void>((resolve) => {
+            releaseInner = resolve
+          })
+        }
       },
       log: () => {},
     })
@@ -1212,6 +1235,19 @@ describe("createWorktreeIndexer", () => {
     await indexer.waitForIdle()
     expect(calls).toHaveLength(4)
     expect(manifestPresent).toBe(true)
+
+    // An index task that starts while the post-probe manifest read is awaiting
+    // must keep the shortcut from returning readiness early.
+    startDuringRecheck = true
+    const outer = indexer.ensureIndexed("/worktrees/aggregate-no-revision")
+    await innerStarted
+    let outerSettled = false
+    void outer.then(() => { outerSettled = true }, () => { outerSettled = true })
+    await Promise.resolve()
+    expect(outerSettled).toBe(false)
+    releaseInner?.()
+    await outer
+    expect(calls).toHaveLength(5)
 
     // A latched aggregate that becomes a bare repository must not pass the
     // manifest shortcut; eligibility is checked before readiness.

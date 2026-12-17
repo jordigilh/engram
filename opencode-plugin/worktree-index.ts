@@ -1150,12 +1150,14 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
             }
             // Recheck after the probe: the manifest can disappear while the
             // bare test is pending, and a task can start in the same window.
-            if (
-              !bare
-              && !forcedRebuild.has(normalized)
-              && !pendingPromises.has(normalized)
-              && (await hasManifest(normalized))
-            ) return
+            if (!bare) {
+              const manifestStillPresent = await hasManifest(normalized)
+              if (
+                manifestStillPresent
+                && !forcedRebuild.has(normalized)
+                && !pendingPromises.has(normalized)
+              ) return
+            }
           }
           if (!authorization.aggregate) {
             throw new ZvecReadinessError(

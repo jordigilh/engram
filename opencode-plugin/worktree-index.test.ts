@@ -565,6 +565,11 @@ describe("createWorktreeIndexer", () => {
       dirty: false,
     }
     let pendingWrite = true
+    let releaseBuild: (() => void) | undefined
+    let signalBuildStarted: (() => void) | undefined
+    const buildStarted = new Promise<void>((resolve) => {
+      signalBuildStarted = resolve
+    })
     const calls: number[] = []
     const logs: string[] = []
     const indexer = createWorktreeIndexer({
@@ -581,21 +586,37 @@ describe("createWorktreeIndexer", () => {
       },
       runIndex: async () => {
         calls.push(1)
-        if (movesOnBuild) {
-          movesOnBuild = false
-          current = moved
+        if (calls.length === 1) {
+          signalBuildStarted?.()
+          await new Promise<void>((resolve) => {
+            releaseBuild = resolve
+          })
+          if (movesOnBuild) {
+            movesOnBuild = false
+            current = moved
+          }
         }
       },
       log: (message) => logs.push(message),
     })
 
+    // Let a concurrent refresh request a rebuild while the build is still
+    // running, so the failed pass owns a real rebuildAfterRun entry.
+    const readiness = indexer.ensureIndexed("/worktrees/pending-failure").then(
+      () => undefined,
+      (error: unknown) => error,
+    )
+    await buildStarted
+    provenance = { ...provenance, pending: true }
+    await indexer.refresh()
+    releaseBuild?.()
+
     // The post-build revision moves, so the pending marker is required. The
     // write fails and readiness must fail closed.
-    await expect(indexer.ensureIndexed("/worktrees/pending-failure")).rejects.toMatchObject({
-      code: "ZVEC_FRESHNESS_UNPROVEN",
-    })
+    await expect(readiness).resolves.toMatchObject({ code: "ZVEC_FRESHNESS_UNPROVEN" })
     expect(calls).toHaveLength(1)
-    // The failed pass must not queue another build from its own settlement.
+    // The failed pass must not queue the concurrent follow-up from its own
+    // settlement.
     await indexer.waitForIdle()
     expect(calls).toHaveLength(1)
 

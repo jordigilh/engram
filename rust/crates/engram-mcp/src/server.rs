@@ -29,8 +29,8 @@ use crate::freshness::{
 use crate::metrics::{CallObservation, MetricsLog};
 use crate::protocol::{
     classify_era, decode_mcp_name, discover_result, header_mismatch_error, initialize_result,
-    invalid_params_error, invalid_request_error, method_not_found_error, modernize_payload,
-    modernize_result, parse_error, request_cancelled_error, tools_list_result,
+    internal_error_error, invalid_params_error, invalid_request_error, method_not_found_error,
+    modernize_payload, modernize_result, parse_error, request_cancelled_error, tools_list_result,
     unsupported_protocol_version_error, Era, PROTOCOL_VERSION_META_KEY, SUPPORTED_MODERN_VERSIONS,
 };
 use crate::serena::{WorkspaceAuthError, WorkspaceAuthorizer};
@@ -1133,6 +1133,18 @@ async fn post_endpoint(
     let Some(configured) = state.projects.get(&project) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let Ok(message) = serde_json::from_slice::<Value>(&body) else {
+        return modern_error_response(StatusCode::BAD_REQUEST, parse_error(Value::Null));
+    };
+    let Some(method) = message.get("method").and_then(Value::as_str) else {
+        return modern_error_response(
+            StatusCode::BAD_REQUEST,
+            invalid_request_error(request_error_id(&message), "method is required"),
+        );
+    };
+    // Python parity: an explicit `"id": null` is a notification.
+    let message_id = message.get("id").filter(|value| !value.is_null()).cloned();
+
     // Workspace authorization happens at the HTTP boundary so an unauthorized
     // root keeps the Python contract: 403 for a denial, typed 503 for a
     // timed-out check. Backends without per-workspace routing keep the legacy
@@ -1158,18 +1170,6 @@ async fn post_endpoint(
         backends.evict_idle().await;
     }
 
-    let Ok(message) = serde_json::from_slice::<Value>(&body) else {
-        return modern_error_response(StatusCode::BAD_REQUEST, parse_error(Value::Null));
-    };
-    let Some(method) = message.get("method").and_then(Value::as_str) else {
-        return modern_error_response(
-            StatusCode::BAD_REQUEST,
-            invalid_request_error(request_error_id(&message), "method is required"),
-        );
-    };
-    // Python parity: an explicit `"id": null` is a notification.
-    let message_id = message.get("id").filter(|value| !value.is_null()).cloned();
-
     // Era classification is body-`_meta`-primary. The installed legacy client
     // sends `MCP-Protocol-Version: 2024-11-05` on every post-handshake request
     // with no body `_meta`; a header alone must stay on the legacy path.
@@ -1179,11 +1179,33 @@ async fn post_endpoint(
         Era::Legacy
     } else {
         let header_version = single_header(&headers, MCP_PROTOCOL_VERSION_HEADER);
-        let meta_version = message
-            .get("params")
-            .and_then(|params| params.get("_meta"))
-            .and_then(|meta| meta.get(PROTOCOL_VERSION_META_KEY))
-            .and_then(Value::as_str);
+        let meta = message.get("params").and_then(|params| params.get("_meta"));
+        let version_value = meta.and_then(|meta| meta.get(PROTOCOL_VERSION_META_KEY));
+        let meta_version = version_value.and_then(Value::as_str);
+        let client_capabilities = meta
+            .and_then(|meta| meta.get("io.modelcontextprotocol/clientCapabilities"))
+            .is_some();
+        let method_header = matches!(single_header(&headers, MCP_METHOD_HEADER), Ok(Some(_)));
+        // Do not let malformed modern metadata fall through to the legacy
+        // session path just because a numeric/object version failed as_str().
+        if version_value.is_some() && meta_version.is_none() {
+            return modern_error_response(
+                StatusCode::BAD_REQUEST,
+                invalid_params_error(
+                    request_error_id(&message),
+                    "params._meta.io.modelcontextprotocol/protocolVersion must be a string",
+                ),
+            );
+        }
+        if meta_version.is_none() && (client_capabilities || method_header) {
+            return modern_error_response(
+                StatusCode::BAD_REQUEST,
+                invalid_params_error(
+                    request_error_id(&message),
+                    "params._meta.io.modelcontextprotocol/protocolVersion is required",
+                ),
+            );
+        }
         match (&header_version, meta_version) {
             (Err(()), None) => {
                 return modern_error_response(
@@ -1512,6 +1534,41 @@ fn single_header(headers: &HeaderMap, name: &str) -> Result<Option<String>, ()> 
     Ok(result)
 }
 
+/// Modern Streamable HTTP requires `Mcp-Param-*` headers for every
+/// `x-mcp-header` annotation. Until the gateway mirrors those parameters, do
+/// not advertise annotations it cannot validate. The argument stays.
+fn strip_mcp_header_annotations(payload: &mut Value) {
+    let Some(tools) = payload
+        .get_mut("result")
+        .and_then(|result| result.get_mut("tools"))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for tool in tools {
+        if let Some(schema) = tool.get_mut("inputSchema") {
+            strip_annotation(schema);
+        }
+    }
+}
+
+fn strip_annotation(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            object.remove("x-mcp-header");
+            for nested in object.values_mut() {
+                strip_annotation(nested);
+            }
+        }
+        Value::Array(items) => {
+            for nested in items {
+                strip_annotation(nested);
+            }
+        }
+        _ => {}
+    }
+}
+
 async fn tools_list_payload(configured: &Project, project: &str, id: Value) -> Value {
     if let Some(backends) = configured.backends.clone() {
         let (aggregation, published_state) = backends.refresh().await;
@@ -1703,6 +1760,7 @@ async fn post_modern(
         "server/discover" => sse(discover_result(id)),
         "tools/list" => {
             let mut payload = tools_list_payload(configured, project, id).await;
+            strip_mcp_header_annotations(&mut payload);
             modernize_payload(&mut payload, true);
             sse(payload)
         }
@@ -1724,11 +1782,16 @@ async fn post_modern(
                     invalid_params_error(id, "params.name must be a string"),
                 );
             };
-            let arguments = params
-                .and_then(|params| params.get("arguments"))
-                .filter(|value| !json_falsy(value))
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let arguments = match params.and_then(|params| params.get("arguments")) {
+                None => json!({}),
+                Some(value) if value.is_object() => value.clone(),
+                Some(_) => {
+                    return modern_error_response(
+                        StatusCode::BAD_REQUEST,
+                        invalid_params_error(id, "params.arguments must be an object"),
+                    )
+                }
+            };
             let (route, freshness) = {
                 let catalog = backends.catalog.read().await;
                 let route = catalog.route(tool_name).cloned();
@@ -1958,6 +2021,12 @@ fn tool_result(
     freshness: &FreshnessEnvelope,
     modern: bool,
 ) -> Response {
+    if modern && !result.is_object() {
+        return sse(internal_error_error(
+            id,
+            "backend returned a non-object tool result",
+        ));
+    }
     attach_freshness(&mut result, freshness);
     if modern {
         modernize_result(&mut result, false);

@@ -130,6 +130,9 @@ pub fn modernize_result(result: &mut Value, cacheable: bool) {
     };
     object.insert("resultType".into(), json!("complete"));
     let meta = object.entry("_meta").or_insert_with(|| json!({}));
+    if !meta.is_object() {
+        *meta = json!({});
+    }
     if let Some(meta) = meta.as_object_mut() {
         meta.insert(
             SERVER_INFO_META_KEY.into(),
@@ -211,6 +214,17 @@ pub fn invalid_params_error(id: Value, message: impl Into<String>) -> Value {
         "id": id,
         "error": {
             "code": INVALID_PARAMS,
+            "message": message.into()
+        }
+    })
+}
+
+pub fn internal_error_error(id: Value, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": INTERNAL_ERROR,
             "message": message.into()
         }
     })

@@ -37,8 +37,8 @@ pub use log_rotation::{append_jsonl, RetentionPolicy};
 pub use metrics::{estimate_tokens, extract_result_text, CallObservation, MetricsLog};
 pub use protocol::{
     classify_era, decode_mcp_name, discover_result, header_mismatch_error, initialize_result,
-    invalid_params_error, invalid_request_error, is_legacy_version, method_not_found_error,
-    modernize_payload, modernize_result, parse_error, tools_list_result,
+    internal_error_error, invalid_params_error, invalid_request_error, is_legacy_version,
+    method_not_found_error, modernize_payload, modernize_result, parse_error, tools_list_result,
     unsupported_protocol_version_error, Era, LEGACY_PROTOCOL_VERSION, MODERN_PROTOCOL_VERSION,
     SUPPORTED_MODERN_VERSIONS,
 };

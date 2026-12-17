@@ -22,17 +22,35 @@ impl BackendAdapter for EchoAdapter {
         Ok(vec![
             tool_definition("echo", "Echo"),
             tool_definition("retain", "Retain"),
+            tool_definition("nullmeta", "Null meta"),
+            tool_definition("nullresult", "Null result"),
+            json!({
+                "name": "annotated",
+                "description": "Annotated",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "region": {"type": "string", "x-mcp-header": "Region"}
+                    }
+                }
+            }),
         ])
     }
 
     async fn call_tool(&self, name: &str, _arguments: Value) -> Result<Value, BackendError> {
-        if name == "retain" {
-            return Err(BackendError::transient("write outcome disappeared").uncertain());
+        match name {
+            "retain" => Err(BackendError::transient("write outcome disappeared").uncertain()),
+            "nullmeta" => Ok(json!({
+                "content": [{"type": "text", "text": "echo"}],
+                "isError": false,
+                "_meta": null
+            })),
+            "nullresult" => Ok(Value::Null),
+            _ => Ok(json!({
+                "content": [{"type": "text", "text": "echo"}],
+                "isError": false
+            })),
         }
-        Ok(json!({
-            "content": [{"type": "text", "text": "echo"}],
-            "isError": false
-        }))
     }
 }
 
@@ -850,4 +868,180 @@ async fn modern_missing_tool_name_is_invalid_params() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(json_body(&response)["error"]["code"], -32602);
+}
+
+#[tokio::test]
+async fn modern_null_meta_is_normalized_before_decoration() {
+    let app = app().await;
+    let (status, _, body) = post(
+        &app,
+        modern_request(
+            "tools/call",
+            json!(30),
+            json!({"name": "nullmeta", "arguments": {}}),
+        ),
+        &[
+            ("mcp-protocol-version", "2026-07-28"),
+            ("mcp-method", "tools/call"),
+            ("mcp-name", "nullmeta"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let result = &sse_data(&body)["result"];
+    assert_eq!(
+        result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "engram-gateway"
+    );
+    assert!(result["_meta"]["engram_freshness"].is_object());
+}
+
+#[tokio::test]
+async fn modern_non_object_backend_result_is_a_protocol_error() {
+    let app = app().await;
+    let (status, _, body) = post(
+        &app,
+        modern_request(
+            "tools/call",
+            json!(31),
+            json!({"name": "nullresult", "arguments": {}}),
+        ),
+        &[
+            ("mcp-protocol-version", "2026-07-28"),
+            ("mcp-method", "tools/call"),
+            ("mcp-name", "nullresult"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sse_data(&body)["error"]["code"], -32603);
+}
+
+#[tokio::test]
+async fn modern_tools_list_drops_unenforceable_mcp_header_annotations() {
+    let app = app().await;
+    let (status, _, body) = post(
+        &app,
+        modern_request("tools/list", json!(32), json!({})),
+        &modern_headers("tools/list"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let tools = sse_data(&body)["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let annotated = tools
+        .iter()
+        .find(|tool| tool["name"] == "annotated")
+        .expect("annotated tool");
+    assert!(
+        annotated["inputSchema"]["properties"]["region"]
+            .get("x-mcp-header")
+            .is_none(),
+        "modern listing must not advertise an unvalidated header annotation"
+    );
+
+    // Legacy keeps the relay's schema verbatim.
+    let (_, headers, _body) = post(
+        &app,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        &[],
+    )
+    .await;
+    let session = headers
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let (_, _, body) = post(
+        &app,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        &[("mcp-session-id", &session)],
+    )
+    .await;
+    let tools = sse_data(&body)["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let annotated = tools
+        .iter()
+        .find(|tool| tool["name"] == "annotated")
+        .expect("annotated tool");
+    assert_eq!(
+        annotated["inputSchema"]["properties"]["region"]["x-mcp-header"],
+        "Region"
+    );
+}
+
+#[tokio::test]
+async fn modern_malformed_metadata_does_not_fall_back_to_legacy() {
+    let app = app().await;
+    let mut body = modern_request("tools/list", json!(33), json!({}));
+    body["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] = json!(20260728);
+    let (status, _, response) = post(&app, body, &modern_headers("tools/list")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(&response)["error"]["code"], -32602);
+}
+
+#[tokio::test]
+async fn modern_method_header_without_envelope_is_invalid_params() {
+    let app = app().await;
+    let (status, _, response) = post(
+        &app,
+        json!({"jsonrpc": "2.0", "id": 34, "method": "tools/list"}),
+        &[("mcp-method", "tools/list")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(&response)["error"]["code"], -32602);
+}
+
+#[tokio::test]
+async fn modern_non_object_arguments_are_invalid_params() {
+    let app = app().await;
+    let (status, _, response) = post(
+        &app,
+        modern_request(
+            "tools/call",
+            json!(35),
+            json!({"name": "echo", "arguments": false}),
+        ),
+        &[
+            ("mcp-protocol-version", "2026-07-28"),
+            ("mcp-method", "tools/call"),
+            ("mcp-name", "echo"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(&response)["error"]["code"], -32602);
+}
+
+#[tokio::test]
+async fn malformed_json_is_rejected_before_workspace_authorization() {
+    let project = Project::with_backends(
+        "alpha",
+        vec![("workspace".into(), Arc::new(WorkspaceAdapter))],
+    );
+    project.prewarm().await;
+    let app = router([project]);
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri("/mcp/alpha?workspace=timeout")
+        .header(header::CONTENT_TYPE, "application/json");
+    for (name, value) in modern_headers("tools/list") {
+        builder = builder.header(name, value);
+    }
+    let response = app
+        .oneshot(builder.body(Body::from("{")).expect("request"))
+        .await
+        .expect("router responds");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    assert_eq!(
+        json_body(&String::from_utf8_lossy(&bytes))["error"]["code"],
+        -32700
+    );
 }

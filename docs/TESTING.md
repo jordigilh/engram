@@ -3,10 +3,13 @@
 Engram uses a practical test-pyramid invariant for business-logic changes:
 
 1. **Unit tier:** deterministic policy and routing logic is tested without
-   network, Postgres, containers, or real MCP daemons. The business-logic
-   coverage gate is **at least 90% per module** for the Rust crates, checked by
-   `rust/scripts/check_module_coverage.py` against `cargo llvm-cov`; exceptions
-   must be listed with a reason in `rust/coverage-exceptions.toml`.
+   network, Postgres, containers, or real MCP daemons. Coverage is enforced
+   against `cargo llvm-cov` at **at least 90%**: `rust/scripts/check_module_coverage.py`
+   applies the per-source-module gate to `engram-ingest` (exceptions must be
+   listed with a reason in `rust/coverage-exceptions.toml`), while
+   `rust/scripts/check_engram_mcp_coverage.py` applies a crate-aggregate gate
+   plus production-line gates for `serena.rs` and `serena_freshness.rs` to
+   `engram-mcp`.
 2. **Integration tier:** gateway/backend, Postgres ledger, and issue-provider
    wiring is tested in the dedicated integration jobs. Unit tests must not be
    replaced by integration tests merely to raise coverage.

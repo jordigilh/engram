@@ -28,7 +28,10 @@ use crate::freshness::{
 };
 use crate::metrics::{CallObservation, MetricsLog};
 use crate::protocol::{
-    initialize_result, method_not_found_error, request_cancelled_error, tools_list_result,
+    classify_era, decode_mcp_name, discover_result, header_mismatch_error, initialize_result,
+    internal_error_error, invalid_params_error, invalid_request_error, method_not_found_error,
+    modernize_payload, modernize_result, parse_error, request_cancelled_error, tools_list_result,
+    unsupported_protocol_version_error, Era, PROTOCOL_VERSION_META_KEY, SUPPORTED_MODERN_VERSIONS,
 };
 use crate::serena::{WorkspaceAuthError, WorkspaceAuthorizer};
 use crate::session::{request_id_key, BindWorkspace, SessionStore, MAX_SESSIONS_PER_PROJECT};
@@ -38,6 +41,10 @@ use crate::shaping::{
 };
 
 pub const SESSION_HEADER: &str = "mcp-session-id";
+const MCP_PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
+const MCP_METHOD_HEADER: &str = "mcp-method";
+const MCP_NAME_HEADER: &str = "mcp-name";
+const MAX_MCP_NAME_BYTES: usize = 8_192;
 
 /// Whether a non-`initialize` request must carry a session header.
 ///
@@ -1127,10 +1134,13 @@ async fn post_endpoint(
         return StatusCode::NOT_FOUND.into_response();
     };
     let Ok(message) = serde_json::from_slice::<Value>(&body) else {
-        return StatusCode::BAD_REQUEST.into_response();
+        return modern_error_response(StatusCode::BAD_REQUEST, parse_error(Value::Null));
     };
     let Some(method) = message.get("method").and_then(Value::as_str) else {
-        return StatusCode::BAD_REQUEST.into_response();
+        return modern_error_response(
+            StatusCode::BAD_REQUEST,
+            invalid_request_error(request_error_id(&message), "method is required"),
+        );
     };
     // Python parity: an explicit `"id": null` is a notification.
     let message_id = message.get("id").filter(|value| !value.is_null()).cloned();
@@ -1159,6 +1169,82 @@ async fn post_endpoint(
     if let Some(backends) = &configured.backends {
         backends.evict_idle().await;
     }
+
+    // Era classification is body-`_meta`-primary. The installed legacy client
+    // sends `MCP-Protocol-Version: 2024-11-05` on every post-handshake request
+    // with no body `_meta`; a header alone must stay on the legacy path.
+    let era = if method == "initialize" {
+        // `initialize` is always the legacy handshake, even behind a proxy
+        // that rewrote or duplicated the version header.
+        Era::Legacy
+    } else {
+        let header_version = single_header(&headers, MCP_PROTOCOL_VERSION_HEADER);
+        let meta = message.get("params").and_then(|params| params.get("_meta"));
+        let version_value = meta.and_then(|meta| meta.get(PROTOCOL_VERSION_META_KEY));
+        let meta_version = version_value.and_then(Value::as_str);
+        let client_capabilities = meta
+            .and_then(|meta| meta.get("io.modelcontextprotocol/clientCapabilities"))
+            .is_some();
+        let method_header = matches!(single_header(&headers, MCP_METHOD_HEADER), Ok(Some(_)));
+        // Do not let malformed modern metadata fall through to the legacy
+        // session path just because a numeric/object version failed as_str().
+        if version_value.is_some() && meta_version.is_none() {
+            return modern_error_response(
+                StatusCode::BAD_REQUEST,
+                invalid_params_error(
+                    request_error_id(&message),
+                    "params._meta.io.modelcontextprotocol/protocolVersion must be a string",
+                ),
+            );
+        }
+        if meta_version.is_none() && (client_capabilities || method_header) {
+            return modern_error_response(
+                StatusCode::BAD_REQUEST,
+                invalid_params_error(
+                    request_error_id(&message),
+                    "params._meta.io.modelcontextprotocol/protocolVersion is required",
+                ),
+            );
+        }
+        match (&header_version, meta_version) {
+            (Err(()), None) => {
+                return modern_error_response(
+                    StatusCode::BAD_REQUEST,
+                    header_mismatch_error(
+                        request_error_id(&message),
+                        "MCP-Protocol-Version is malformed or repeated",
+                    ),
+                )
+            }
+            (Err(()), Some(_)) => Era::Modern,
+            (Ok(header), _) => classify_era(method, header.as_deref(), meta_version),
+        }
+    };
+    if era == Era::MissingEnvelope {
+        // The standard header is present but the required body envelope is
+        // missing; the `_meta` rules require Invalid params for that case.
+        return modern_error_response(
+            StatusCode::BAD_REQUEST,
+            invalid_params_error(
+                request_error_id(&message),
+                "params._meta.io.modelcontextprotocol/protocolVersion is required",
+            ),
+        );
+    }
+    if era == Era::Modern {
+        return post_modern(
+            configured,
+            &project,
+            &headers,
+            &message,
+            method,
+            message_id,
+            requested_workspace,
+            state.recall_summary_mode,
+        )
+        .await;
+    }
+
     let mut session_id = match session_header(&headers) {
         Ok(session_id) => session_id,
         Err(()) if state.policy == SessionPolicy::Required => {
@@ -1314,25 +1400,7 @@ async fn post_endpoint(
 
     match method {
         "ping" => sse(json!({"jsonrpc": "2.0", "id": id, "result": {}})),
-        "tools/list" => {
-            if let Some(backends) = configured.backends.clone() {
-                let (aggregation, published_state) = backends.refresh().await;
-                for (backend, error) in &aggregation.errors {
-                    eprintln!(
-                        "engram-mcp: project {project:?} backend {backend:?} unavailable: {error}"
-                    );
-                }
-                let freshness = FreshnessEnvelope::from_state(&project, None, published_state);
-                let mut payload = tools_list_result(id, &aggregation.catalog.tools);
-                attach_to_payload(&mut payload, &freshness);
-                sse(payload)
-            } else {
-                let freshness = freshness_for_static(&project, None);
-                let mut payload = tools_list_result(id, &configured.tools);
-                attach_to_payload(&mut payload, &freshness);
-                sse(payload)
-            }
-        }
+        "tools/list" => sse(tools_list_payload(configured, &project, id).await),
         "tools/call" => {
             if configured.backends.is_none() {
                 let cancelled = session_id
@@ -1409,6 +1477,7 @@ async fn post_endpoint(
                             freshness,
                             recall_summary_mode: state.recall_summary_mode,
                         },
+                        false,
                     ) => result,
                     _ = token.cancelled() => cancelled_response(
                         id.clone(),
@@ -1430,11 +1499,332 @@ async fn post_endpoint(
                         freshness,
                         recall_summary_mode: state.recall_summary_mode,
                     },
+                    false,
                 )
                 .await
             }
         }
         _ => sse(method_not_found_error(id, method)),
+    }
+}
+
+fn request_error_id(message: &Value) -> Value {
+    match message.get("id") {
+        Some(value @ Value::String(_)) => value.clone(),
+        Some(value @ Value::Number(number)) if number.is_i64() || number.is_u64() => value.clone(),
+        _ => Value::Null,
+    }
+}
+
+fn modern_error_response(status: StatusCode, body: Value) -> Response {
+    (status, Json(body)).into_response()
+}
+
+/// Read a header, rejecting malformed values and disagreeing duplicates.
+fn single_header(headers: &HeaderMap, name: &str) -> Result<Option<String>, ()> {
+    let mut result: Option<String> = None;
+    for value in headers.get_all(name).iter() {
+        let value = value.to_str().map_err(|_| ())?;
+        match &result {
+            Some(existing) if existing != value => return Err(()),
+            Some(_) => {}
+            None => result = Some(value.to_string()),
+        }
+    }
+    Ok(result)
+}
+
+/// Modern Streamable HTTP requires `Mcp-Param-*` headers for every
+/// `x-mcp-header` annotation. Until the gateway mirrors those parameters, do
+/// not advertise annotations it cannot validate. The argument stays.
+fn strip_mcp_header_annotations(payload: &mut Value) {
+    let Some(tools) = payload
+        .get_mut("result")
+        .and_then(|result| result.get_mut("tools"))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for tool in tools {
+        if let Some(schema) = tool.get_mut("inputSchema") {
+            strip_annotation(schema);
+        }
+    }
+}
+
+fn strip_annotation(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            object.remove("x-mcp-header");
+            // Property names are user data, not schema keywords: recurse into
+            // each property's schema instead of the `properties` map keys.
+            if let Some(Value::Object(properties)) = object.get_mut("properties") {
+                for schema in properties.values_mut() {
+                    strip_annotation(schema);
+                }
+            }
+            for (key, nested) in object.iter_mut() {
+                if key != "properties" {
+                    strip_annotation(nested);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for nested in items {
+                strip_annotation(nested);
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn tools_list_payload(configured: &Project, project: &str, id: Value) -> Value {
+    if let Some(backends) = configured.backends.clone() {
+        let (aggregation, published_state) = backends.refresh().await;
+        for (backend, error) in &aggregation.errors {
+            eprintln!("engram-mcp: project {project:?} backend {backend:?} unavailable: {error}");
+        }
+        let freshness = FreshnessEnvelope::from_state(project, None, published_state);
+        let mut payload = tools_list_result(id, &aggregation.catalog.tools);
+        attach_to_payload(&mut payload, &freshness);
+        payload
+    } else {
+        let freshness = freshness_for_static(project, None);
+        let mut payload = tools_list_result(id, &configured.tools);
+        attach_to_payload(&mut payload, &freshness);
+        payload
+    }
+}
+
+/// Modern (2026-07-28) per-request path. Stateless: no session is read,
+/// minted, or echoed.
+#[allow(clippy::too_many_arguments)]
+async fn post_modern(
+    configured: &Project,
+    project: &str,
+    headers: &HeaderMap,
+    message: &Value,
+    method: &str,
+    message_id: Option<Value>,
+    requested_workspace: Option<String>,
+    recall_summary_mode: RecallSummaryMode,
+) -> Response {
+    let raw_id = message.get("id");
+    let error_id = match raw_id {
+        Some(Value::String(_)) => raw_id.cloned().unwrap_or(Value::Null),
+        Some(Value::Number(number)) if number.is_i64() || number.is_u64() => {
+            raw_id.cloned().unwrap_or(Value::Null)
+        }
+        _ => Value::Null,
+    };
+
+    if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return modern_error_response(
+            StatusCode::BAD_REQUEST,
+            invalid_request_error(error_id, "jsonrpc must be \"2.0\""),
+        );
+    }
+    if let Some(id) = raw_id {
+        let valid = id.is_string() || id.as_i64().is_some() || id.as_u64().is_some();
+        if !valid {
+            return modern_error_response(
+                StatusCode::BAD_REQUEST,
+                invalid_request_error(Value::Null, "id must be a string or integer"),
+            );
+        }
+    }
+
+    let version = message
+        .get("params")
+        .and_then(|params| params.get("_meta"))
+        .and_then(|meta| meta.get(PROTOCOL_VERSION_META_KEY))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    // Supported-version gate runs before header/capability validation so an
+    // unsupported version always gets the corrective-retry error.
+    if !SUPPORTED_MODERN_VERSIONS.contains(&version) {
+        return modern_error_response(
+            StatusCode::BAD_REQUEST,
+            unsupported_protocol_version_error(error_id, version),
+        );
+    }
+
+    let header_version = match single_header(headers, MCP_PROTOCOL_VERSION_HEADER) {
+        Ok(Some(value)) => value,
+        Ok(None) => {
+            return modern_error_response(
+                StatusCode::BAD_REQUEST,
+                header_mismatch_error(error_id, "MCP-Protocol-Version header is required"),
+            )
+        }
+        Err(()) => {
+            return modern_error_response(
+                StatusCode::BAD_REQUEST,
+                header_mismatch_error(error_id, "MCP-Protocol-Version is malformed or repeated"),
+            )
+        }
+    };
+    if header_version != version {
+        return modern_error_response(
+            StatusCode::BAD_REQUEST,
+            header_mismatch_error(
+                error_id,
+                format!(
+                    "MCP-Protocol-Version header value {header_version:?} does not match body value {version:?}"
+                ),
+            ),
+        );
+    }
+
+    let capabilities_present = message
+        .get("params")
+        .and_then(|params| params.get("_meta"))
+        .and_then(|meta| meta.get("io.modelcontextprotocol/clientCapabilities"))
+        .is_some_and(Value::is_object);
+    if !capabilities_present {
+        return modern_error_response(
+            StatusCode::BAD_REQUEST,
+            invalid_params_error(
+                error_id,
+                "params._meta.io.modelcontextprotocol/clientCapabilities is required",
+            ),
+        );
+    }
+
+    // Header requirements for notifications are undefined by this revision;
+    // accept a modern notification after the envelope/version checks.
+    let Some(id) = message_id else {
+        return StatusCode::ACCEPTED.into_response();
+    };
+
+    match single_header(headers, MCP_METHOD_HEADER) {
+        Ok(Some(value)) if value == method => {}
+        _ => {
+            return modern_error_response(
+                StatusCode::BAD_REQUEST,
+                header_mismatch_error(
+                    id,
+                    "Mcp-Method header is missing or does not match the request method",
+                ),
+            )
+        }
+    }
+
+    if method == "tools/call" {
+        let Some(body_name) = message
+            .get("params")
+            .and_then(|params| params.get("name"))
+            .and_then(Value::as_str)
+        else {
+            return modern_error_response(
+                StatusCode::BAD_REQUEST,
+                invalid_params_error(id, "params.name must be a string"),
+            );
+        };
+        let header_name = match single_header(headers, MCP_NAME_HEADER) {
+            Ok(Some(value)) if value.len() <= MAX_MCP_NAME_BYTES => value,
+            Ok(Some(_)) => {
+                return modern_error_response(
+                    StatusCode::BAD_REQUEST,
+                    header_mismatch_error(id, "Mcp-Name header is too large"),
+                )
+            }
+            Ok(None) => {
+                return modern_error_response(
+                    StatusCode::BAD_REQUEST,
+                    header_mismatch_error(id, "Mcp-Name header is missing"),
+                )
+            }
+            Err(()) => {
+                return modern_error_response(
+                    StatusCode::BAD_REQUEST,
+                    header_mismatch_error(id, "Mcp-Name is malformed or repeated"),
+                )
+            }
+        };
+        let decoded = match decode_mcp_name(&header_name) {
+            Ok(decoded) if decoded.len() <= MAX_MCP_NAME_BYTES => decoded,
+            _ => {
+                return modern_error_response(
+                    StatusCode::BAD_REQUEST,
+                    header_mismatch_error(id, "Mcp-Name header is malformed or too large"),
+                )
+            }
+        };
+        if decoded != body_name {
+            return modern_error_response(
+                StatusCode::BAD_REQUEST,
+                header_mismatch_error(
+                    id,
+                    format!(
+                        "Mcp-Name header value {decoded:?} does not match body value {body_name:?}"
+                    ),
+                ),
+            );
+        }
+    }
+
+    match method {
+        "server/discover" => sse(discover_result(id)),
+        "tools/list" => {
+            let mut payload = tools_list_payload(configured, project, id).await;
+            strip_mcp_header_annotations(&mut payload);
+            modernize_payload(&mut payload, true);
+            sse(payload)
+        }
+        "tools/call" => {
+            let Some(backends) = configured.backends.clone() else {
+                return modern_error_response(
+                    StatusCode::BAD_REQUEST,
+                    invalid_params_error(id, "tools/call is not available for static projects"),
+                );
+            };
+            let workspace = requested_workspace.as_deref();
+            let params = message.get("params");
+            let Some(tool_name) = params
+                .and_then(|params| params.get("name"))
+                .and_then(Value::as_str)
+            else {
+                return modern_error_response(
+                    StatusCode::BAD_REQUEST,
+                    invalid_params_error(id, "params.name must be a string"),
+                );
+            };
+            let arguments = match params.and_then(|params| params.get("arguments")) {
+                None => json!({}),
+                Some(value) if value.is_object() => value.clone(),
+                Some(_) => {
+                    return modern_error_response(
+                        StatusCode::BAD_REQUEST,
+                        invalid_params_error(id, "params.arguments must be an object"),
+                    )
+                }
+            };
+            let (route, freshness) = {
+                let catalog = backends.catalog.read().await;
+                let route = catalog.route(tool_name).cloned();
+                let freshness = backends.freshness(project, workspace);
+                (route, freshness)
+            };
+            handle_backend_call(
+                &backends,
+                id,
+                BackendCall {
+                    project,
+                    metrics: configured.metrics.as_deref(),
+                    tool_name,
+                    arguments,
+                    workspace,
+                    route,
+                    freshness,
+                    recall_summary_mode,
+                },
+                true,
+            )
+            .await
+        }
+        _ => modern_error_response(StatusCode::NOT_FOUND, method_not_found_error(id, method)),
     }
 }
 
@@ -1449,7 +1839,12 @@ struct BackendCall<'a> {
     recall_summary_mode: RecallSummaryMode,
 }
 
-async fn handle_backend_call(backends: &BackendSet, id: Value, call: BackendCall<'_>) -> Response {
+async fn handle_backend_call(
+    backends: &BackendSet,
+    id: Value,
+    call: BackendCall<'_>,
+    modern: bool,
+) -> Response {
     let BackendCall {
         project,
         metrics,
@@ -1461,12 +1856,24 @@ async fn handle_backend_call(backends: &BackendSet, id: Value, call: BackendCall
         recall_summary_mode,
     } = call;
     let Some((backend_key, raw_name)) = route else {
+        if modern {
+            return modern_error_response(
+                StatusCode::BAD_REQUEST,
+                invalid_params_error(
+                    id,
+                    format!(
+                        "Unknown tool: {tool_name:?} (never existed, or its backend is currently down)"
+                    ),
+                ),
+            );
+        }
         return tool_result(
             id,
             tool_error(format!(
                 "Unknown tool: {tool_name:?} (never existed, or its backend is currently down)"
             )),
             &freshness,
+            modern,
         );
     };
     let Some((_, adapter)) = backends
@@ -1474,12 +1881,22 @@ async fn handle_backend_call(backends: &BackendSet, id: Value, call: BackendCall
         .iter()
         .find(|(key, _)| key == &backend_key)
     else {
+        if modern {
+            return modern_error_response(
+                StatusCode::BAD_REQUEST,
+                invalid_params_error(
+                    id,
+                    format!("Backend {backend_key:?} for tool {tool_name:?} is not wired up"),
+                ),
+            );
+        }
         return tool_result(
             id,
             tool_error(format!(
                 "Backend {backend_key:?} for tool {tool_name:?} is not wired up"
             )),
             &freshness,
+            modern,
         );
     };
 
@@ -1529,6 +1946,7 @@ async fn handle_backend_call(backends: &BackendSet, id: Value, call: BackendCall
                     id,
                     tool_error(format!("search_for_pattern failed: {error}")),
                     &freshness,
+                    modern,
                 );
             }
         }
@@ -1566,45 +1984,79 @@ async fn handle_backend_call(backends: &BackendSet, id: Value, call: BackendCall
     };
     match outcome {
         Ok(mut result) => {
+            if modern && !result.is_object() {
+                if let Some(metrics) = metrics {
+                    metrics.record_error_with(project, &backend_key, tool_name, &observation);
+                }
+                return sse(internal_error_error(
+                    id,
+                    "backend returned a non-object tool result",
+                ));
+            }
             if raw_name == "recall" || raw_name.ends_with("_recall") {
                 result = normalize_recall_result_with_mode(result, recall_summary_mode);
             }
             if let Some(metrics) = metrics {
                 metrics.record_result_with(project, &backend_key, tool_name, &result, &observation);
             }
-            tool_result(id, result, &freshness)
+            tool_result(id, result, &freshness, modern)
         }
         Err(error) => {
             if let Some(metrics) = metrics {
                 metrics.record_error_with(project, &backend_key, tool_name, &observation);
             }
             if let Some(typed) = error.typed {
-                typed_response(id, typed)
+                typed_response(id, typed, modern)
             } else if pattern_alias {
                 tool_result(
                     id,
                     tool_error(format!("search_for_pattern failed: {}", error.message)),
                     &freshness,
+                    modern,
                 )
             } else if error.uncertain && is_write_tool(&raw_name) {
                 typed_response(
                     id,
                     TypedError::outcome_unknown(workspace.map(str::to_string))
                         .with_epoch(freshness.generation),
+                    modern,
                 )
             } else {
                 tool_result(
                     id,
                     tool_error(format!("backend '{backend_key}' failed: {}", error.message)),
                     &freshness,
+                    modern,
                 )
             }
         }
     }
 }
 
-fn tool_result(id: Value, mut result: Value, freshness: &FreshnessEnvelope) -> Response {
+fn tool_result(
+    id: Value,
+    mut result: Value,
+    freshness: &FreshnessEnvelope,
+    modern: bool,
+) -> Response {
+    if modern && !result.is_object() {
+        return sse(internal_error_error(
+            id,
+            "backend returned a non-object tool result",
+        ));
+    }
+    if modern {
+        if let Some(object) = result.as_object_mut() {
+            let meta = object.entry("_meta").or_insert_with(|| json!({}));
+            if !meta.is_object() {
+                *meta = json!({});
+            }
+        }
+    }
     attach_freshness(&mut result, freshness);
+    if modern {
+        modernize_result(&mut result, false);
+    }
     sse(json!({"jsonrpc": "2.0", "id": id, "result": result}))
 }
 
@@ -1619,15 +2071,16 @@ fn cancelled_response(id: Value, dispatched_write: bool, workspace: Option<&str>
         return typed_response(
             id,
             TypedError::outcome_unknown(workspace.map(str::to_string)),
+            false,
         );
     }
     sse(request_cancelled_error(id))
 }
 
-fn typed_response(id: Value, error: TypedError) -> Response {
+fn typed_response(id: Value, error: TypedError, modern: bool) -> Response {
     let status =
         StatusCode::from_u16(error.kind.http_status()).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
-    let mut response = (status, Json(error.payload(id))).into_response();
+    let mut response = (status, Json(error.payload_for_era(id, modern))).into_response();
     for (name, value) in error.headers() {
         if let (Ok(name), Ok(value)) = (
             HeaderName::from_bytes(name.as_bytes()),
@@ -1688,7 +2141,12 @@ fn auth_timeout_response() -> Response {
 
 fn sse(value: Value) -> Response {
     let body = format!("event: message\ndata: {value}\n\n");
-    ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+    let mut response = ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response();
+    response.headers_mut().insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    response
 }
 
 /// Convenience for tests and future registry wiring: a tool definition with

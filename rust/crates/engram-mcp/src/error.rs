@@ -4,6 +4,8 @@
 
 use serde_json::{json, Value};
 
+use crate::protocol::{INTERNAL_ERROR, INVALID_PARAMS};
+
 pub const JSONRPC_TYPED_ERROR_CODE: i64 = -32002;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,7 +110,21 @@ impl TypedError {
         message
     }
 
-    pub fn payload(&self, message_id: Value) -> Value {
+    /// JSON-RPC error body for the request's era.
+    ///
+    /// 2026-07-28 servers MUST NOT emit the legacy `-32002` code, so modern
+    /// requests map to standard codes while keeping the typed `data` contract.
+    pub fn payload_for_era(&self, message_id: Value, modern: bool) -> Value {
+        let code = if modern {
+            match self.kind {
+                ErrorKind::WorkspaceUnbound => INVALID_PARAMS,
+                ErrorKind::WorkspaceFlushing
+                | ErrorKind::WorkspaceAuthTimeout
+                | ErrorKind::OutcomeUnknown => INTERNAL_ERROR,
+            }
+        } else {
+            JSONRPC_TYPED_ERROR_CODE
+        };
         let mut data = serde_json::Map::new();
         data.insert("kind".into(), json!(self.kind.as_str()));
         data.insert("retryable".into(), json!(self.kind.retryable()));
@@ -125,11 +141,16 @@ impl TypedError {
             "jsonrpc": "2.0",
             "id": message_id,
             "error": {
-                "code": JSONRPC_TYPED_ERROR_CODE,
+                "code": code,
                 "message": self.message(),
                 "data": data,
             }
         })
+    }
+
+    /// Legacy payload kept for the 2024-11-05 path.
+    pub fn payload(&self, message_id: Value) -> Value {
+        self.payload_for_era(message_id, false)
     }
 
     pub fn headers(&self) -> Vec<(&'static str, String)> {
@@ -194,5 +215,27 @@ mod tests {
             .headers()
             .iter()
             .all(|(name, _)| *name != "Retry-After"));
+    }
+
+    #[test]
+    fn modern_typed_errors_never_use_the_legacy_code() {
+        let unbound = TypedError::unbound().in_workspace("/ws");
+        assert_eq!(
+            unbound.payload_for_era(json!(1), true)["error"]["code"],
+            -32602
+        );
+        for error in [
+            TypedError::flushing(),
+            TypedError::outcome_unknown(Some("/ws".into())),
+            TypedError::new(ErrorKind::WorkspaceAuthTimeout),
+        ] {
+            let payload = error.payload_for_era(json!(1), true);
+            assert_eq!(payload["error"]["code"], -32603);
+            assert_ne!(payload["error"]["code"], -32002);
+        }
+        assert_eq!(
+            unbound.payload_for_era(json!(1), false)["error"]["code"],
+            -32002
+        );
     }
 }

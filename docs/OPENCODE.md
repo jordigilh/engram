@@ -287,40 +287,24 @@ project receives automatic indexing implicitly; list each route explicitly:
 
 For every configured route, the plugin watches OpenCode's
 `worktree.updated` events and calls the loopback zvec-grep MCP endpoint's
-`zvec_grep_index` tool for each sibling worktree whose committed tree,
-branch/commit, or dirty state differs from its recorded provenance, or whose
-provenance is missing. It also reconciles the worktree inventory when the plugin
+`zvec_grep_index` tool for each sibling worktree whose committed tree or dirty
+content digest differs from its recorded provenance, or whose provenance is
+missing. It also reconciles the worktree inventory when the plugin
 starts, so a worktree created while the event stream was disconnected is not
 missed.
-The canonical checkout is left unchanged. The container mounts the authorized
-host roots and writes each sibling's `.zvec-grep` index in place; source and
-embedding execution stay inside the container.
-
-On macOS, the container wrapper detects the per-user temp directory with
-`getconf DARWIN_USER_TEMP_DIR` and bind-mounts only its exact `opencode` child
-(for example, `/private/var/folders/.../T/opencode`) at the same absolute path.
-This is an additional narrow mount for OpenCode/OpenChamber temporary
-worktrees; it does not replace the required explicit
-`ZVEC_GREP_WORKSPACE_ROOTS` allowlist and never mounts the temp parent or the
-user's home directory. Other hosts must set
-`ZVEC_GREP_OPENCODE_TEMP_ROOT` to the absolute `opencode` directory. The
-override must point to that exact directory and is still separate from the
-explicit workspace-root allowlist.
-
-The repository template intentionally contains no machine-specific temp path.
-For a host with a non-standard OpenCode location, add
-`ZVEC_GREP_OPENCODE_TEMP_ROOT` to that host's rendered service environment;
-do not add the temp parent or a home-directory mount to the shared template.
-This host's macOS LaunchAgent can leave the override unset and use the
-`getconf` discovery above, or set the exact rendered
-`/private/var/folders/.../T/opencode` path as a deployment-local override.
+The canonical checkout is left unchanged. The plugin talks to the loopback
+native zvec-grep daemon (`io.vectorize.zvec-grep-native`, `zg` on
+`127.0.0.1:7999`) and writes each sibling's `.zvec-grep` index in place. The
+native daemon runs the embedding model and indexes the authorized host paths
+directly; there is no container runtime, bind mount, workspace-root mount
+allowlist, or container image on this path.
 
 The default management endpoint is `http://127.0.0.1:7999/mcp`; set
-`worktreeIndex.mcpUrl` or `ZVEC_GREP_MCP_URL` when the container uses another
-loopback address. The zvec supervisor must run the `full` MCP toolset because
-the `agent` toolset intentionally omits index lifecycle operations. The
-container's scheduler deduplicates same-root requests and queues independent
-roots, so separate OpenCode sessions do not contend on a host `zg` process.
+`worktreeIndex.mcpUrl` or `ZVEC_GREP_MCP_URL` when the native daemon uses another
+loopback address. The daemon must run the `full` MCP toolset because the `agent`
+toolset intentionally omits index lifecycle operations. The plugin serializes work
+per root and queues independent roots, so separate OpenCode sessions do not
+contend on one index.
 
 For configured routes, every zvec workspace-read tool also performs a
 synchronous readiness check for its requested absolute `root` immediately
@@ -370,7 +354,7 @@ that root is the canonical checkout.
 
 When `gateSessions` is explicitly true, the plugin also installs a V2
 prompt-admission gate. The first prompt for each session waits for the `engram`
-MCP server to report `connected`, then waits for the container's
+MCP server to report `connected`, then waits for the native zvec-grep daemon's
 `zvec_grep_index` operation and the provenance sidecar to finish for the
 current checkout. A failed MCP connection or index operation rejects prompt
 admission with an actionable error instead of allowing the agent to work
@@ -385,43 +369,71 @@ failure block model requests.
 ZG's manifest does not record Git branch, commit, or dirty-worktree provenance.
 After a successful setup, the plugin therefore writes an Engram-owned
 `.zvec-grep/engram-git-provenance.json` sidecar recording the branch, the commit,
-the dirty state, and `HEAD^{tree}` when Git reports one.
+the dirty state, `HEAD^{tree}` when Git reports one, and a content digest when
+the checkout is dirty.
 
-When both the checkout and the sidecar are clean and both report a tree id,
-freshness is decided by that tree id: a rebase or an amended message that leaves
-the tree untouched indexes nothing. Otherwise the check falls back to branch and
-commit. A dirty checkout is compared that way, so a message-only amend on a dirty
-checkout re-indexes while unstaged edits alone do not, because `HEAD` cannot see
-them. A dirty-state change in either direction enqueues an incremental pass.
+A clean checkout is compared by `HEAD^{tree}`: a rebase, amended message, or
+branch switch that leaves the tree untouched indexes nothing. A dirty checkout is
+compared by both the committed tree and a digest of staged/unstaged tracked
+changes plus non-ignored untracked entries. The digest excludes `.zvec-grep`,
+hashes workspace-internal symlinks by target (an ancestor resolving outside the
+workspace is rejected), and fingerprints non-regular, oversized, or unreadable
+entries by safe metadata, so indexing cannot invalidate itself or block on a
+FIFO. If Git cannot enumerate the checkout the digest is unproven: the background
+falls back to the committed identity, while a gated request rejects. A sidecar
+written before digests existed costs one delta pass and then compares digests. A
+sidecar that is present but unreadable - truncated, copied in from another root,
+written by a version this build does not know, or still marked unverified -
+cannot be trusted as freshness evidence, so that workspace is rebuilt.
 
-A sidecar without a tree id keeps the branch and commit comparison. A pass
-records whatever the post-build read returns, so the tree comparison starts only
-once a pass has recorded a tree on a clean checkout. A sidecar that is present
-but unreadable - truncated, copied in from another root, or written by a version
-this build does not know - cannot be trusted as freshness evidence, so that
-workspace is rebuilt rather than indexed as a delta.
-
-A clean checkout whose tree moves during a build, or a dirty checkout whose commit
-moves, gets a follow-up rebuild, including on the first index. The sidecar is
-first marked unverified, so a restart before the follow-up finishes still
-rebuilds, and the recovery obligation survives a failed follow-up. Unstaged edits
-that land during a pass are not detected, because `HEAD` cannot see them. An
-explicit rebuild is otherwise used only when a checkout's Git revision cannot be
-read at all, and in that case the workspace is not marked fresh; a Git root listed
-in `aggregateRoots` is the one exception, since its own manifest is its readiness
+A checkout whose content moves during a build gets a bounded number of follow-up
+rebuilds. The index is published before the sidecar is marked unverified, so the
+restart guarantee begins only after that marker is written: a crash in the
+interval after publication and before the marker, followed by the checkout
+returning to its prior revision, can leave the old sidecar accepted as fresh.
+Once marked, a restart before the follow-up finishes still rebuilds, and the
+recovery obligation survives a failed follow-up. After the bound the root is
+latched until two consecutive observations agree, so a checkout that moves on
+every event does not re-index at event cadence. A checkout whose Git revision
+cannot be read at all (an empty repository) is latched after one pass and
+recovers as soon as Git reports a revision; a Git root listed in
+`aggregateRoots` is the exception, because its own manifest is its readiness
 contract. Readiness has a finite retry budget and provenance persistence failures
 reject the gate instead of retrying forever.
 
-There is no host `zg` executable or host Jieba configuration in this path. The
-container image supplies the matching runtime and dictionary. Persistent
-endpoint, root-allowlist, and image configuration belongs under the deployment
+There is no host dictionary or container image on this path. The native `zg`
+binary resolves its own `libzvec_c_api.dylib` and Jieba dictionaries from its
+install prefix and indexes the authorized workspaces directly. Install and verify
+the native daemon with:
+
+```sh
+engram-zvec-grep-native install --restart
+engram-zvec-grep-native verify
+zg --server status --check-ready
+```
+
+Persistent endpoint and root-allowlist configuration belongs under the deployment
 supervisor and `~/.engram/`.
 
-The container supervisor uses mutable `latest` as the update channel. Every
-startup pulls both images first, starts the replacement with pulling disabled,
-health-checks it, and restores the previous local image IDs if the replacement
-is unhealthy. Image publication is controlled by the zvec-grep release
-workflow; no separate digest approval file is required in Engram.
+### Migration from the retired container agent
+
+Hosts that still run the old containerized pair must remove it before starting
+the native daemon: both bind `127.0.0.1:7999`, and leaving the container agent
+loaded makes the native job fail with `Address already in use`. One-time
+migration:
+
+```sh
+launchctl bootout "gui/$(id -u)/io.vectorize.zvec-grep" 2>/dev/null || true
+rm -f "$HOME/Library/LaunchAgents/io.vectorize.zvec-grep.plist"
+engram-zvec-grep-native install --restart
+engram-zvec-grep-native verify
+```
+
+`scripts/run-zvec-grep-container.sh` and `launchd/io.vectorize.zvec-grep.plist`
+no longer exist in the repository. The retired agent, its containers, and its
+published port are not part of the current topology. Image pull/health/rollback
+is not used on this path: the native daemon is installed and verified by the
+commands above.
 
 ```jsonc
 {
@@ -518,7 +530,7 @@ If OpenChamber is connected to a remote OpenCode/OpenChamber server,
 machine running the OpenCode server, not merely from the browser or mobile
 client.
 
-After restarting the container front door or the native gateway, reconnect
+After restarting the native gateway (or the native zvec-grep daemon), reconnect
 the Engram MCP entry from `/mcps` (or reload the OpenCode session). Existing
 client sessions do not automatically recover their process-bound MCP
 connection. A subsequent `MCP server "engram" is not connected` or

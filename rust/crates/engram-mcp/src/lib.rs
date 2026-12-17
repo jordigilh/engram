@@ -35,7 +35,13 @@ pub use error::{ErrorKind, TypedError};
 pub use freshness::{FreshnessEnvelope, FRESHNESS_SCHEMA_VERSION};
 pub use log_rotation::{append_jsonl, RetentionPolicy};
 pub use metrics::{estimate_tokens, extract_result_text, CallObservation, MetricsLog};
-pub use protocol::{initialize_result, tools_list_result};
+pub use protocol::{
+    classify_era, decode_mcp_name, discover_result, header_mismatch_error, initialize_result,
+    invalid_params_error, invalid_request_error, is_legacy_version, method_not_found_error,
+    modernize_payload, modernize_result, parse_error, tools_list_result,
+    unsupported_protocol_version_error, Era, LEGACY_PROTOCOL_VERSION, MODERN_PROTOCOL_VERSION,
+    SUPPORTED_MODERN_VERSIONS,
+};
 pub use registry::{BackendKind, BackendSpec, ProjectSpec, Registry, SerenaSupervisorSpec};
 pub use serena::{
     SerenaSupervisor, SerenaWorkspaceAdapter, SerenaWorkspaceAuthorizer, WorkspaceAuthError,

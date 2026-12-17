@@ -510,6 +510,52 @@ The client-facing gateway is the native `engram-mcp` service on
 `127.0.0.1:8898`. Per-project
 `mcp.servers.engram` entries point there.
 
+### MCP protocol revisions
+
+The gateway is dual-era:
+
+- **Modern `2026-07-28`** uses per-request metadata. Every request carries
+  `params._meta["io.modelcontextprotocol/protocolVersion"]` and
+  `io.modelcontextprotocol/clientCapabilities`, plus the
+  `MCP-Protocol-Version`, `Mcp-Method` and (for `tools/call`) `Mcp-Name`
+  headers. Modern requests are stateless: the gateway does not require, mint,
+  or echo `Mcp-Session-Id`. `server/discover` advertises only the modern
+  revision (`supportedVersions: ["2026-07-28"]`) with the server identity and
+  capabilities. Cacheable results (`server/discover`, `tools/list`) carry
+  `ttlMs: 0` and `cacheScope: "private"`; Engram invalidates through its
+  freshness metadata instead of a positive TTL.
+- **Legacy handshake** clients offer `2025-11-25`; Engram responds
+  `2024-11-05` and keeps the session path unchanged. After `initialize`, the
+  client sends `MCP-Protocol-Version: 2024-11-05` on later requests with no
+  body `_meta`. The body `_meta` envelope, not the header alone, selects the
+  modern path, so those legacy requests stay on the handshake contract.
+- **Errors.** Unsupported modern versions return `-32022` with the supported
+  list. A supported version header with no body `_meta`, or another missing
+  required `_meta` field, returns `-32602`; malformed standard headers,
+  disagreeing duplicate values, and header/body disagreements return `-32020`;
+  malformed envelopes
+  use `-32600`/`-32700`; unknown modern methods return HTTP 404 with `-32601`
+  (`ping` is not a 2026-07-28 method). Modern typed backend failures use
+  `-32602`/`-32603`; the legacy `-32002` code is never emitted on the modern
+  path. An unknown tool is `-32602` on the modern path and remains an
+  `isError` tool result for legacy clients.
+- **Not advertised / out of scope.** Change subscriptions
+  (`subscriptions/listen` and `listChanged`), the tasks/skills/apps
+  extensions, MRTR input (`input_required`), and relay-adapter upstream
+  negotiation are not part of this gateway revision. Workspace session
+  binding and its `409` are legacy-only; modern requests authorize each
+  `?workspace` independently.
+- **Trust boundary.** The modern path is stateless and does not create
+  sessions, so the legacy per-project session cap and in-flight cancellation
+  registry do not apply. There is no per-project concurrency cap on modern
+  `tools/call`; keep the listener on loopback (or behind an authenticated
+  reverse proxy) as before.
+- **Verification.** `rust/scripts/probe_engram_mcp_pool.mjs` drives the
+  installed OpenChamber SDK (`versionNegotiation: auto`) against a running
+  gateway and asserts `era=modern`, `2026-07-28`, and a successful
+  `tools/list`. It is a development probe, not a CI test, because it imports
+  the client bundle from the local OpenChamber install.
+
 The retired `:8896` container front door is not part of the current topology.
 Because a failed MCP connection removes the namespace rather than reporting an
 error, a wrong port looks like "Engram is broken" with no tool to ask. Before

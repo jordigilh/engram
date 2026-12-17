@@ -39,4 +39,5 @@ toml = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
+async-trait = { workspace = true }
 tower = { version = "0.5", features = ["util"] }

@@ -320,6 +320,8 @@ deliberately does not set `ZVEC_GREP_HOME`, so every CLI caller reaches the same
 daemon. Install and verify it with `engram-zvec-grep-native install` /
 `engram-zvec-grep-native verify`; it is an error to export a private `ZVEC_GREP_HOME` in any wrapper, because CLI callers and the service then resolve different state.
 
+The shipped launchd template sets `ZVEC_GREP_EMBEDDING=local/potion-code-16m-v2` so every code index uses one model. A shared model lets a near-commit worktree seed its index by copy-on-write from a sibling instead of rebuilding, and stops new indexes from falling back to a language-specific transformer. Existing indexes keep their stored model until an explicit `zg --index --rebuild --embedding local/potion-code-16m-v2`. Documentation RAG is owned by `engram-ingest`, not this daemon.
+
 ## 11. Ingest project documentation (Knowledge RAG)
 
 Documentation is owned by the project's native `engram-ingest` service. Add the

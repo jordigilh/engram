@@ -472,6 +472,9 @@ pub fn annotate_managed_freshness_timeout(result: &mut Value) -> bool {
     let meta = object
         .entry("_meta")
         .or_insert_with(|| Value::Object(Map::new()));
+    if !meta.is_object() {
+        *meta = Value::Object(Map::new());
+    }
     if let Some(meta) = meta.as_object_mut() {
         meta.insert(
             "engram_error".into(),
@@ -818,6 +821,18 @@ mod tests {
         // Idempotent: a second pass must not stack notes.
         assert!(!annotate_managed_freshness_timeout(&mut result));
         assert_eq!(result["content"].as_array().unwrap().len(), 2);
+
+        // A non-object _meta must not suppress the machine-readable marker.
+        let mut opaque_meta = json!({
+            "isError": true,
+            "_meta": "opaque",
+            "content": [{"type": "text", "text": "error[ZG.ENGINE.RESOURCE_BUSY]: timed out waiting for search refresh admission"}]
+        });
+        assert!(annotate_managed_freshness_timeout(&mut opaque_meta));
+        assert_eq!(
+            opaque_meta["_meta"]["engram_error"]["kind"],
+            "managed_freshness_timeout"
+        );
     }
 
     #[test]

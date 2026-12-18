@@ -21,6 +21,7 @@ use serde_json::{json, Map, Value};
 use crate::aggregate::{aggregate_tools_list, Aggregation};
 use crate::audit::{AuditEventOwned, AuditLog};
 use crate::backend::{is_write_tool, prepare_arguments, tool_error, BackendAdapter};
+use crate::catalog::{annotate_managed_freshness_timeout, is_managed_freshness_timeout};
 use crate::catalog::{zvec_rg_arguments, Catalog, Route};
 use crate::error::TypedError;
 use crate::freshness::{
@@ -1993,6 +1994,9 @@ async fn handle_backend_call(
                     "backend returned a non-object tool result",
                 ));
             }
+            if raw_name == "zvec_grep_search" {
+                annotate_managed_freshness_timeout(&mut result);
+            }
             if raw_name == "recall" || raw_name.ends_with("_recall") {
                 result = normalize_recall_result_with_mode(result, recall_summary_mode);
             }
@@ -2014,6 +2018,13 @@ async fn handle_backend_call(
                     &freshness,
                     modern,
                 )
+            } else if raw_name == "zvec_grep_search" && is_managed_freshness_timeout(&error.message)
+            {
+                // Route the Err path through the same annotation helper so the
+                // machine-readable `_meta.engram_error` exists on both paths.
+                let mut result = tool_error(format!("upstream: {}", error.message));
+                annotate_managed_freshness_timeout(&mut result);
+                tool_result(id, result, &freshness, modern)
             } else if error.uncertain && is_write_tool(&raw_name) {
                 typed_response(
                     id,

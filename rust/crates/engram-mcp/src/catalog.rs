@@ -376,8 +376,43 @@ fn shell_quote(value: &str) -> String {
 /// upstream schema.
 const ZVEC_FRESHNESS_TOOLS: [&str; 1] = ["zvec_grep_search"];
 
-/// Require managed search reads to wait for a fresh index. Applied by routed
-/// raw name, so the `search_for_pattern` alias (raw `zvec_grep_rg`) is exempt.
+/// Marker for the gateway's managed freshness wait expiry. Keeping it stable
+/// lets agents and tests recognize the retryable condition without parsing the
+/// upstream zvec error.
+pub const MANAGED_FRESHNESS_TIMEOUT_MARKER: &str = "error[ENGRAM.MANAGED_FRESHNESS.TIMEOUT]";
+
+/// Whether a zvec result text is the freshness-admission timeout: the index
+/// busy state that makes a `wait_for_fresh` search wait and eventually fail.
+///
+/// The two markers are pinned to zvec-grep's
+/// `zg-daemon/src/workspace_runtime.rs` (`RESOURCE_BUSY` + `search refresh
+/// admission`). Re-check both when that dependency is upgraded.
+pub fn is_managed_freshness_timeout(text: &str) -> bool {
+    text.contains("ZG.ENGINE.RESOURCE_BUSY")
+        && text.contains("timed out waiting for search refresh admission")
+}
+
+/// The actionable replacement note for a managed freshness timeout.
+///
+/// `autoUpdate: false` is part of the escape hatch. The gateway already
+/// defaults it to `false` when the caller asks for `eventual`, but direct
+/// zvec clients default it to `true`; naming both is unambiguous.
+pub fn managed_freshness_timeout_text() -> String {
+    format!(
+        "{MANAGED_FRESHNESS_TIMEOUT_MARKER}: the wait for a fresh zvec index expired while the refresh was busy; no results were served. retryable: true. Retry later, or serve the current index by choice with freshness:\"eventual\" and autoUpdate:false."
+    )
+}
+
+/// Require managed search reads to wait for a fresh index, while preserving
+/// explicit caller intent (#339). Applied by routed raw name, so the
+/// `search_for_pattern` alias (raw `zvec_grep_rg`) is exempt.
+///
+/// Defaults are applied per field:
+/// - `freshness` defaults to `wait_for_fresh`.
+/// - `autoUpdate` defaults to `true`, except alongside an explicit
+///   `freshness: "eventual"`, where `false` is the coherent escape hatch.
+///
+/// Explicit non-null values always win; `null` is treated as absent.
 /// Graph, lifecycle, and other tools receive the caller's arguments unchanged.
 pub fn managed_zvec_arguments(raw_name: &str, arguments: Value) -> Value {
     if !ZVEC_FRESHNESS_TOOLS.contains(&raw_name) {
@@ -391,9 +426,63 @@ pub fn managed_zvec_arguments(raw_name: &str, arguments: Value) -> Value {
             object
         }
     };
-    object.insert("autoUpdate".into(), Value::Bool(true));
-    object.insert("freshness".into(), Value::String("wait_for_fresh".into()));
+    let freshness_absent = matches!(object.get("freshness"), None | Some(Value::Null));
+    if freshness_absent {
+        object.insert("freshness".into(), Value::String("wait_for_fresh".into()));
+    }
+    if matches!(object.get("autoUpdate"), None | Some(Value::Null)) {
+        let eventual = object.get("freshness").and_then(Value::as_str) == Some("eventual");
+        object.insert("autoUpdate".into(), Value::Bool(!eventual));
+    }
     Value::Object(object)
+}
+
+/// Prepend the actionable managed-freshness note to a failed zvec search
+/// result. Returns whether the result changed. The upstream error stays as the
+/// second content item so evidence is preserved; the note is first so clients
+/// that read only `content[0]` still see the retry and escape hatch.
+pub fn annotate_managed_freshness_timeout(result: &mut Value) -> bool {
+    let Some(object) = result.as_object_mut() else {
+        return false;
+    };
+    if object.get("isError") != Some(&Value::Bool(true)) {
+        return false;
+    }
+    let Some(items) = object.get_mut("content").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    if items.iter().any(|item| {
+        item.get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.contains(MANAGED_FRESHNESS_TIMEOUT_MARKER))
+    }) {
+        return false;
+    }
+    let upstream_matches = items
+        .iter()
+        .filter_map(|item| item.get("text").and_then(Value::as_str))
+        .any(is_managed_freshness_timeout);
+    if !upstream_matches {
+        return false;
+    }
+    items.insert(
+        0,
+        json!({"type": "text", "text": managed_freshness_timeout_text()}),
+    );
+    let meta = object
+        .entry("_meta")
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Some(meta) = meta.as_object_mut() {
+        meta.insert(
+            "engram_error".into(),
+            json!({
+                "kind": "managed_freshness_timeout",
+                "retryable": true,
+                "escape_hatch": {"freshness": "eventual", "autoUpdate": false}
+            }),
+        );
+    }
+    true
 }
 
 const HTTP_READ_ONLY_RETRYABLE: [&str; 8] = [
@@ -666,6 +755,146 @@ mod tests {
                 "{name} must not receive freshness"
             );
         }
+    }
+
+    #[test]
+    fn explicit_freshness_controls_survive_managed_defaults() {
+        // #339: an explicit caller choice must never be overwritten. Only the
+        // fields the caller omitted receive the managed default.
+        let explicit = managed_zvec_arguments(
+            "zvec_grep_search",
+            json!({"root": "/w", "query": "q", "freshness": "eventual", "autoUpdate": true}),
+        );
+        assert_eq!(explicit["freshness"], "eventual");
+        assert_eq!(explicit["autoUpdate"], true);
+
+        // An eventual search without autoUpdate defaults to the coherent
+        // escape hatch instead of scheduling work that would make it wait.
+        let eventual = managed_zvec_arguments(
+            "zvec_grep_search",
+            json!({"root": "/w", "query": "q", "freshness": "eventual"}),
+        );
+        assert_eq!(eventual["freshness"], "eventual");
+        assert_eq!(eventual["autoUpdate"], false);
+
+        // null means "caller did not choose", not an explicit value.
+        let nulls = managed_zvec_arguments(
+            "zvec_grep_search",
+            json!({"root": "/w", "query": "q", "freshness": null, "autoUpdate": null}),
+        );
+        assert_eq!(nulls["freshness"], "wait_for_fresh");
+        assert_eq!(nulls["autoUpdate"], true);
+    }
+
+    #[test]
+    fn freshness_admission_timeout_gains_an_actionable_note() {
+        // #340: the managed wait can expire while the index is healthy. The
+        // actionable note is first; the upstream error stays as evidence.
+        let mut result = json!({
+            "isError": true,
+            "content": [{
+                "type": "text",
+                "text": "error[ZG.ENGINE.RESOURCE_BUSY]: timed out waiting for search refresh admission\nretryable: true"
+            }]
+        });
+        assert!(annotate_managed_freshness_timeout(&mut result));
+        let texts: Vec<&str> = result["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["text"].as_str())
+            .collect();
+        assert_eq!(texts.len(), 2);
+        assert!(texts[0].contains("ENGRAM.MANAGED_FRESHNESS.TIMEOUT"));
+        assert!(texts[0].contains("freshness:\"eventual\""));
+        assert!(texts[0].contains("autoUpdate:false"));
+        assert!(texts[0].contains("retryable"));
+        assert!(texts[1].contains("ZG.ENGINE.RESOURCE_BUSY"));
+        assert_eq!(
+            result["_meta"]["engram_error"]["escape_hatch"]["autoUpdate"],
+            false
+        );
+
+        // Idempotent: a second pass must not stack notes.
+        assert!(!annotate_managed_freshness_timeout(&mut result));
+        assert_eq!(result["content"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn unrelated_tool_errors_are_left_alone() {
+        let mut other = json!({
+            "isError": true,
+            "content": [{"type": "text", "text": "error[ZG.ENGINE.NOT_FOUND]: no such root"}]
+        });
+        let before = other.clone();
+        assert!(!annotate_managed_freshness_timeout(&mut other));
+        assert_eq!(other, before);
+
+        // A successful result that merely quotes the error text is not an error.
+        let mut healthy = json!({
+            "isError": false,
+            "content": [{"type": "text", "text": "ZG.ENGINE.RESOURCE_BUSY: timed out waiting for search refresh admission"}]
+        });
+        let before = healthy.clone();
+        assert!(!annotate_managed_freshness_timeout(&mut healthy));
+        assert_eq!(healthy, before);
+    }
+
+    #[test]
+    fn timeout_note_matches_the_real_report_and_edge_shapes() {
+        // Mirror of the live daemon report, including the error location line.
+        let real = "error[ZG.ENGINE.RESOURCE_BUSY]: timed out waiting for search refresh admission\n\
+                    error location: crates/zg-daemon/src/workspace_runtime.rs:1349:22\nretryable: true";
+        assert!(is_managed_freshness_timeout(real));
+        assert!(!is_managed_freshness_timeout(
+            "error[ZG.ENGINE.NOT_FOUND]: no such root"
+        ));
+
+        let mut non_object = json!(["not", "an", "object"]);
+        assert!(!annotate_managed_freshness_timeout(&mut non_object));
+
+        let mut no_content = json!({"isError": true});
+        assert!(!annotate_managed_freshness_timeout(&mut no_content));
+
+        let mut textless = json!({"isError": true, "content": [{"type": "image"}]});
+        assert!(!annotate_managed_freshness_timeout(&mut textless));
+
+        // A note that is no longer first still suppresses a second prepend.
+        let mut already = json!({
+            "isError": true,
+            "content": [
+                {"type": "text", "text": "upstream: error[ZG.ENGINE.RESOURCE_BUSY]: timed out waiting for search refresh admission"},
+                {"type": "text", "text": managed_freshness_timeout_text()}
+            ]
+        });
+        let before = already.clone();
+        assert!(!annotate_managed_freshness_timeout(&mut already));
+        assert_eq!(already, before);
+    }
+
+    #[test]
+    fn timeout_note_survives_freshness_and_modern_envelopes() {
+        let mut result = json!({
+            "isError": true,
+            "content": [{"type": "text", "text": "error[ZG.ENGINE.RESOURCE_BUSY]: timed out waiting for search refresh admission"}]
+        });
+        assert!(annotate_managed_freshness_timeout(&mut result));
+        crate::freshness::attach_freshness(
+            &mut result,
+            &crate::freshness::freshness_for_static("alpha", Some("/w")),
+        );
+        crate::protocol::modernize_result(&mut result, false);
+
+        assert!(result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(MANAGED_FRESHNESS_TIMEOUT_MARKER));
+        assert_eq!(
+            result["_meta"]["engram_error"]["kind"],
+            "managed_freshness_timeout"
+        );
+        assert!(result["_meta"]["engram_freshness"].is_object());
+        assert_eq!(result["resultType"], "complete");
     }
 
     #[test]

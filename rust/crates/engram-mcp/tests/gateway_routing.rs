@@ -30,6 +30,7 @@ struct MockState {
     call_fail_first: usize,
     call_fail_status: u16,
     call_jsonrpc_error: bool,
+    call_jsonrpc_error_message: String,
     call_no_response: bool,
     call_typed_busy: bool,
     call_typed_unbound: bool,
@@ -67,6 +68,7 @@ struct MockConfig {
     call_fail_first: usize,
     call_fail_status: Option<u16>,
     call_jsonrpc_error: bool,
+    call_jsonrpc_error_message: Option<String>,
     call_no_response: bool,
     call_typed_busy: bool,
     call_typed_unbound: bool,
@@ -87,6 +89,9 @@ async fn spawn_mock(config: MockConfig) -> (String, MockState) {
         call_fail_first: config.call_fail_first,
         call_fail_status: config.call_fail_status.unwrap_or(503),
         call_jsonrpc_error: config.call_jsonrpc_error,
+        call_jsonrpc_error_message: config
+            .call_jsonrpc_error_message
+            .unwrap_or_else(|| "backend rejected".into()),
         call_no_response: config.call_no_response,
         call_typed_busy: config.call_typed_busy,
         init_jsonrpc_error: config.init_jsonrpc_error,
@@ -268,7 +273,7 @@ async fn mock_post(
                 return Json(json!({
                     "jsonrpc": "2.0",
                     "id": body.get("id"),
-                    "error": {"code": -32000, "message": "backend rejected"}
+                    "error": {"code": -32000, "message": state.call_jsonrpc_error_message}
                 }))
                 .into_response();
             }
@@ -813,6 +818,150 @@ async fn managed_zvec_search_gets_freshness_controls() {
     assert_eq!(
         routed.arguments.as_ref().unwrap()["freshness"],
         "wait_for_fresh"
+    );
+}
+
+#[tokio::test]
+async fn managed_zvec_search_preserves_explicit_freshness_controls() {
+    // #339: the gateway injects defaults only when the caller is silent.
+    let (url, zg) = spawn_mock(MockConfig {
+        tools: vec![tool("zvec_grep_search")],
+        call_result: json!({"content": [], "isError": false}),
+        ..Default::default()
+    })
+    .await;
+    let adapter: Arc<dyn BackendAdapter> =
+        Arc::new(HttpRelayAdapter::new(&url, BTreeMap::new(), 5.0, false).unwrap());
+    let project = Project::with_backends("alpha", vec![("zg".into(), adapter)]);
+    project.prewarm().await;
+    let app = router([project]);
+    let session = initialize(&app, "alpha").await;
+
+    let (_, _) = call(
+        &app,
+        "/mcp/alpha",
+        Some(&session),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "zvec_grep_search",
+                "arguments": {"query": "q", "freshness": "eventual", "autoUpdate": false}
+            }
+        }),
+    )
+    .await;
+    let records = zg.records.lock().unwrap();
+    let routed = records
+        .iter()
+        .find(|record| record.method == "tools/call")
+        .expect("routed call");
+    assert_eq!(routed.arguments.as_ref().unwrap()["freshness"], "eventual");
+    assert_eq!(routed.arguments.as_ref().unwrap()["autoUpdate"], false);
+}
+
+#[tokio::test]
+async fn managed_freshness_timeout_is_actionable() {
+    // #340: the upstream busy error is preserved and gains one explicit note
+    // that names the retry and the caller-controlled escape hatch.
+    let (url, _zg) = spawn_mock(MockConfig {
+        tools: vec![tool("zvec_grep_search")],
+        call_result: json!({
+            "isError": true,
+            "content": [{
+                "type": "text",
+                "text": "error[ZG.ENGINE.RESOURCE_BUSY]: timed out waiting for search refresh admission\nretryable: true"
+            }]
+        }),
+        ..Default::default()
+    })
+    .await;
+    let adapter: Arc<dyn BackendAdapter> =
+        Arc::new(HttpRelayAdapter::new(&url, BTreeMap::new(), 5.0, false).unwrap());
+    let project = Project::with_backends("alpha", vec![("zg".into(), adapter)]);
+    project.prewarm().await;
+    let app = router([project]);
+    let session = initialize(&app, "alpha").await;
+
+    let (status, body) = call(
+        &app,
+        "/mcp/alpha",
+        Some(&session),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {"name": "zvec_grep_search", "arguments": {"query": "q"}}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let result = &sse_data(&body)["result"];
+    assert_eq!(result["isError"], true);
+    let texts: Vec<&str> = result["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["text"].as_str())
+        .collect();
+    assert!(texts[0].contains("ENGRAM.MANAGED_FRESHNESS.TIMEOUT"));
+    assert!(texts[0].contains("freshness:\"eventual\""));
+    assert!(texts[0].contains("autoUpdate:false"));
+    assert!(texts[0].contains("retryable"));
+    assert_eq!(texts.len(), 2);
+    assert!(texts[1].contains("ZG.ENGINE.RESOURCE_BUSY"));
+}
+
+#[tokio::test]
+async fn managed_freshness_timeout_err_path_carries_the_escape_hatch() {
+    // #340 also reaches the JSON-RPC error path when a transport surfaces the
+    // busy state as an error. It must carry the same note and _meta marker.
+    let (url, _zg) = spawn_mock(MockConfig {
+        tools: vec![tool("zvec_grep_search")],
+        call_jsonrpc_error: true,
+        call_jsonrpc_error_message: Some(
+            "error[ZG.ENGINE.RESOURCE_BUSY]: timed out waiting for search refresh admission\n\
+             error location: crates/zg-daemon/src/workspace_runtime.rs:1349:22\nretryable: true"
+                .into(),
+        ),
+        ..Default::default()
+    })
+    .await;
+    let adapter: Arc<dyn BackendAdapter> =
+        Arc::new(HttpRelayAdapter::new(&url, BTreeMap::new(), 5.0, false).unwrap());
+    let project = Project::with_backends("alpha", vec![("zg".into(), adapter)]);
+    project.prewarm().await;
+    let app = router([project]);
+    let session = initialize(&app, "alpha").await;
+
+    let (status, body) = call(
+        &app,
+        "/mcp/alpha",
+        Some(&session),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {"name": "zvec_grep_search", "arguments": {"query": "q"}}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let result = &sse_data(&body)["result"];
+    assert_eq!(result["isError"], true);
+    let texts: Vec<&str> = result["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["text"].as_str())
+        .collect();
+    assert!(texts[0].contains("ENGRAM.MANAGED_FRESHNESS.TIMEOUT"));
+    assert!(texts[0].contains("autoUpdate:false"));
+    assert!(texts[1].contains("upstream:"));
+    assert_eq!(
+        result["_meta"]["engram_error"]["kind"],
+        "managed_freshness_timeout"
     );
 }
 

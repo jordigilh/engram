@@ -341,12 +341,25 @@ the deployment uses a gateway adapter with its own
 `allowed_roots`/`source_roots` allowlist; registered linked Git worktrees of
 those roots are covered automatically.
 
-The managed zvec search route also requests `freshness: "wait_for_fresh"` with
-`autoUpdate: true`. A search therefore refreshes only its requested workspace
-and waits for the pending index work to finish before returning results; Engram
-does not keep every managed repository continuously fresh. Direct zvec-grep
-clients that bypass the Engram gateway retain zvec-grep's normal eventual
-freshness default.
+The managed zvec search route defaults `freshness` to `wait_for_fresh` and
+`autoUpdate` to `true` **only when the caller omits them**; explicit
+`freshness`/`autoUpdate` values are forwarded unchanged (#339). A search
+therefore refreshes only its requested workspace and waits for the pending
+index work to finish before returning results; Engram does not keep every
+managed repository continuously fresh. An explicit `freshness: "eventual"`
+defaults `autoUpdate` to `false`, the pair that serves the current index
+without scheduling more refresh work. Unsupported explicit values are
+forwarded and rejected by zvec instead of being silently replaced, so a typo
+such as `freshness:"fresh"` fails fast.
+
+If that managed freshness wait expires while the index refresh is busy, the
+gateway prepends an actionable retryable note
+(`error[ENGRAM.MANAGED_FRESHNESS.TIMEOUT]`) and keeps the upstream zvec error
+as evidence (#340). Callers that need to serve the current index by choice use
+`freshness: "eventual"` **and** `autoUpdate: false`; the gateway already
+defaults `autoUpdate` to `false` for an explicit `eventual`, and naming both is
+unambiguous. Direct zvec-grep clients that bypass the Engram gateway default
+`autoUpdate` to `true`, so they need the pair.
 
 The background inventory pass leaves the canonical checkout unchanged; a
 gated session may initialize or refresh its current root synchronously when

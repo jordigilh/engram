@@ -494,11 +494,17 @@ current checkout remains authorized automatically, while unrelated paths stay
 fail-closed.
 
 For managed zvec-grep code routes, no additional per-project refresh job is
-needed. The gateway forces `zvec_grep_search` to use `autoUpdate: true` and
-`freshness: "wait_for_fresh"`, so a query refreshes only its requested
-workspace and waits for indexing to finish before returning. Do not add a
-continuous watcher solely to keep unused repositories fresh; direct zvec-grep
-clients that bypass the gateway retain zvec-grep's eventual mode.
+needed. The gateway defaults `zvec_grep_search` to `autoUpdate: true` and
+`freshness: "wait_for_fresh"` when the caller omits them, so a query refreshes
+only its requested workspace and waits for indexing to finish before returning.
+Explicit caller values win (#339), but the effective opt-out needs both fields:
+`autoUpdate: false` alone still waits because `freshness` defaults to
+`wait_for_fresh` (#124). The actionable
+`error[ENGRAM.MANAGED_FRESHNESS.TIMEOUT]` note names the escape hatch (#340):
+`freshness: "eventual"` with `autoUpdate: false` serves the current index
+without scheduling more refresh work. Do not add a continuous watcher solely to
+keep unused repositories fresh; direct zvec-grep clients that bypass the
+gateway retain zvec-grep's eventual mode.
 
 > **Legacy native-backend note**: the shared-daemon notes below apply only
 > when deliberately running individual backend processes instead of the

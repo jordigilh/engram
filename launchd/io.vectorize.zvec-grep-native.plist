@@ -30,6 +30,12 @@
         <string>__HOME__/.engram/zvec-grep/models</string>
         <key>ZVEC_GREP_MCP_SESSION_IDLE_SECONDS</key>
         <string>43200</string>
+        <!-- Code search uses one model across every workspace so an index can
+             donate its vectors to a sibling worktree (seed adoption) and so
+             new indexes never fall back to a language-specific transformer.
+             Documentation RAG is owned by engram-ingest, not this daemon. -->
+        <key>ZVEC_GREP_EMBEDDING</key>
+        <string>local/potion-code-16m-v2</string>
     </dict>
     <!-- ZG keeps several RocksDB/vector index files open across the shared
          workspace pool. launchd's default soft limit is 256, which causes

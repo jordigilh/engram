@@ -1335,34 +1335,27 @@ impl SerenaSupervisor {
         let mut state = self.state.lock().await;
         let victim = match self.max_processes {
             Some(max) if state.processes.len() + state.starting + state.retiring.len() >= max => {
-                // Two-tier victim choice. Prefer an idle entry that has been
-                // unused long enough (lru_min_age_s) that evicting it cannot
-                // hit an active-but-between-calls session; fall back to plain
-                // LRU across all idle entries so the cap never deadlocks when
-                // every entry is fresh. Selection stays under the state lock;
-                // the all-in-flight case still returns Starting below.
+                // Evict only an idle entry that has been unused for at least
+                // lru_min_age_s. A younger entry belongs to a session that was
+                // served recently: evicting it forces a full restart +
+                // language-server warmup on its next call, which is the thrash
+                // cycle issue #344 diagnosed. When every idle entry is younger
+                // than the threshold, refuse instead and return Starting: the
+                // caller surfaces a typed busy error whose retry budget is the
+                // activation deadline, and an incumbent becomes evictable as
+                // soon as it ages past the threshold.
                 let now = self.clock.now();
-                let idle = || {
-                    state
-                        .processes
-                        .iter()
-                        .filter(|(_, entry)| entry.in_flight == 0)
-                };
-                let victim_key = idle()
-                    .filter(|(_, entry)| now - entry.last_used >= self.lru_min_age_s)
+                let victim_key = state
+                    .processes
+                    .iter()
+                    .filter(|(_, entry)| {
+                        entry.in_flight == 0 && now - entry.last_used >= self.lru_min_age_s
+                    })
                     .min_by(|left, right| {
                         left.1
                             .last_used
                             .partial_cmp(&right.1.last_used)
                             .unwrap_or(std::cmp::Ordering::Equal)
-                    })
-                    .or_else(|| {
-                        idle().min_by(|left, right| {
-                            left.1
-                                .last_used
-                                .partial_cmp(&right.1.last_used)
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                        })
                     })
                     .map(|(key, _)| key.clone());
                 match victim_key {
@@ -1864,8 +1857,13 @@ impl SerenaWorkspaceAdapter {
     /// `self.freshness` (spawn budget + terminate grace + settle margin).
     /// Callers advertise this instead of TypedError's 1s floor so client
     /// retry cadence matches the actual restart + language-server warmup.
+    /// Resolved through the same Duration conversion `WorkspaceRuntime` uses,
+    /// so extreme or programmatically-invalid values fall back to the
+    /// documented default instead of saturating or truncating differently.
     fn activation_retry_ms(&self) -> u64 {
-        (self.freshness.activation_deadline_s * 1000.0) as u64
+        Duration::try_from_secs_f64(self.freshness.activation_deadline_s)
+            .unwrap_or(crate::serena_freshness::ACTIVATION_DEADLINE)
+            .as_millis() as u64
     }
 
     pub fn from_spec(spec: &SerenaSupervisorSpec, timeout_seconds: f64) -> Result<Self, String> {
@@ -3623,9 +3621,8 @@ mod tests {
         clock.advance(1.0);
         let gamma = supervisor.ensure("/workspace/gamma").await.unwrap();
         assert_eq!(supervisor.process_count().await, 2);
-        // beta is past lru_min_age_s, alpha was refreshed within it: the
-        // preference tier picks beta even though alpha's last_used stamp is
-        // the more recent one only because of the refresh above.
+        // beta (age 4s) is past lru_min_age_s = 2s and is evicted; alpha
+        // (refreshed 1s ago) is protected by the guard.
         assert_eq!(gamma, beta);
         assert_eq!(supervisor.endpoint("/workspace/beta").await, None);
         assert!(launcher.terminated.lock().unwrap().contains(&101));
@@ -3633,7 +3630,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lru_min_age_guard_protects_a_recently_used_idle_workspace() {
+    async fn lru_min_age_guard_refuses_to_evict_a_fresh_workspace() {
         let launcher = FakeLauncher::new();
         let probe = Arc::new(FakeProbe::default());
         probe.alive.store(true, Ordering::SeqCst);
@@ -3644,19 +3641,20 @@ mod tests {
         let supervisor = supervised(&settings, launcher.clone(), probe, clock.clone());
 
         let alpha = supervisor.ensure("/workspace/alpha").await.unwrap();
-        clock.advance(200.0);
         let beta = supervisor.ensure("/workspace/beta").await.unwrap();
         clock.advance(1.0);
-        // alpha is stale (>= lru_min_age_s), beta is fresh: the guard must
-        // evict alpha and keep beta even though beta is the LRU stamp.
-        let gamma = supervisor.ensure("/workspace/gamma").await.unwrap();
-        assert_eq!(gamma, alpha);
-        assert_eq!(supervisor.endpoint("/workspace/alpha").await, None);
+        // Both entries are younger than lru_min_age_s: the guard refuses to
+        // evict either, and the third workspace gets Starting backpressure
+        // (surfaced to callers as a typed busy error with a retry budget).
+        let error = supervisor.ensure("/workspace/gamma").await.unwrap_err();
+        assert!(matches!(error, SupervisorError::Starting));
+        assert_eq!(supervisor.process_count().await, 2);
+        assert_eq!(supervisor.endpoint("/workspace/alpha").await, Some(alpha));
         assert_eq!(supervisor.endpoint("/workspace/beta").await, Some(beta));
     }
 
     #[tokio::test]
-    async fn lru_fallback_evicts_plain_lru_when_all_entries_are_fresh() {
+    async fn lru_min_age_guard_evicts_once_an_entry_ages_past_the_threshold() {
         let launcher = FakeLauncher::new();
         let probe = Arc::new(FakeProbe::default());
         probe.alive.store(true, Ordering::SeqCst);
@@ -3666,14 +3664,17 @@ mod tests {
         settings.lru_min_age_s = 100.0;
         let supervisor = supervised(&settings, launcher.clone(), probe, clock.clone());
 
-        supervisor.ensure("/workspace/alpha").await.unwrap();
-        clock.advance(1.0);
+        let alpha = supervisor.ensure("/workspace/alpha").await.unwrap();
+        clock.advance(50.0);
+        // beta is served last; alpha is protected only until it ages past
+        // the threshold.
         let beta = supervisor.ensure("/workspace/beta").await.unwrap();
-        clock.advance(1.0);
-        // Both entries are younger than lru_min_age_s: liveness wins, plain
-        // LRU (alpha, the older stamp) is evicted so the cap never deadlocks.
+        clock.advance(60.0);
+        // alpha is now 110s old (>= 100), beta is 60s old: alpha is the only
+        // eligible victim even though it is not the least-recently-used
+        // candidate under a plain-LRU comparison with beta's stamp.
         let gamma = supervisor.ensure("/workspace/gamma").await.unwrap();
-        assert_ne!(gamma, beta);
+        assert_eq!(gamma, alpha);
         assert_eq!(supervisor.endpoint("/workspace/alpha").await, None);
         assert_eq!(supervisor.endpoint("/workspace/beta").await, Some(beta));
     }

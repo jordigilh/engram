@@ -1973,12 +1973,12 @@ mod tests {
         // The default runtime uses ACTIVATION_DEADLINE (20s): a prepare
         // failure must advertise that recovery floor, not the 1s floor, so a
         // client's retry cadence matches the restart it must wait out.
-        let first = runtime(Arc::new(ScriptedProbe::new(vec![
+        let runtime = runtime(Arc::new(ScriptedProbe::new(vec![
             probe("a", false),
             probe("a", false),
         ])));
-        let mut admission = first.admit().await.unwrap();
-        let error = first
+        let mut admission = runtime.admit().await.unwrap();
+        let error = runtime
             .ensure_ready(&mut admission, async { Err("restart unavailable".into()) })
             .await
             .unwrap_err();
@@ -1988,11 +1988,20 @@ mod tests {
         );
 
         // Deadline expiry (the long-warmup timeout) advertises the same
-        // budget: recovery is a fresh activation either way.
-        let expired = runtime(Arc::new(ScriptedProbe::new(vec![
-            probe("a", false),
-            probe("a", false),
-        ])));
+        // budget: recovery is a fresh activation either way. Uses a tiny
+        // deadline so the timeout fires in milliseconds, not 20 wall seconds.
+        let expired = WorkspaceRuntime::new(
+            "/tmp/ws",
+            Arc::new(ScriptedProbe::new(vec![
+                probe("a", false),
+                probe("a", false),
+            ])),
+            WorkspaceRuntimeConfig {
+                queue_timeout_s: 0.1,
+                activation_deadline_s: 0.05,
+                ..Default::default()
+            },
+        );
         let mut admission = expired.admit().await.unwrap();
         let error = expired
             .ensure_ready(&mut admission, async {
@@ -2001,10 +2010,7 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert_eq!(
-            error.retry_after_ms,
-            Some(ACTIVATION_DEADLINE.as_millis() as u64)
-        );
+        assert_eq!(error.retry_after_ms, Some(50));
     }
 
     #[tokio::test]

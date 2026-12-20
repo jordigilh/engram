@@ -429,7 +429,10 @@ fn specification(roots: &[std::path::PathBuf], port_base: u16) -> SerenaSupervis
         port_span: 20,
         auth_timeout_s: 5.0,
         idle_ttl_s: 1_800.0,
-        lru_min_age_s: engram_mcp::registry::SerenaSupervisorSpec::DEFAULT_LRU_MIN_AGE_S,
+        // Guard disabled in the integration harness: cap-pressure eviction
+        // keeps plain-LRU semantics; the guard's refuse-to-evict behavior is
+        // covered by unit tests that set it explicitly.
+        lru_min_age_s: 0.0,
         max_processes: Some(3),
         ready_timeout_s: 5.0,
         liveness_timeout_s: 2.0,

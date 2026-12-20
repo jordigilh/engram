@@ -110,11 +110,14 @@ pub struct SerenaSupervisorSpec {
     pub auth_timeout_s: f64,
     pub idle_ttl_s: f64,
     /// Minimum age (seconds) of the `last_used` stamp before a workspace may
-    /// be chosen as the LRU victim under process-cap pressure. Protects an
-    /// active-but-between-calls workspace from eviction by a sibling's spawn;
-    /// when every idle entry is younger than this, plain LRU still applies so
-    /// the cap never deadlocks. Best-effort mitigation, not a bound on active
-    /// working sets larger than `max_processes`.
+    /// be evicted under process-cap pressure. An entry served more recently
+    /// than this is protected: evicting it would force a full restart +
+    /// language-server warmup on the session's next call (the issue-#344
+    /// thrash cycle). When every idle entry is younger, eviction is refused
+    /// and the caller gets `Starting`, which surfaces as a typed busy error
+    /// whose retry budget is the activation deadline. Best-effort mitigation:
+    /// a working set larger than `max_processes` whose members never age past
+    /// this threshold will shed newcomers, not thrash incumbents.
     pub lru_min_age_s: f64,
     pub max_processes: Option<usize>,
     pub ready_timeout_s: f64,

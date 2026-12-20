@@ -3621,8 +3621,10 @@ mod tests {
         clock.advance(1.0);
         let gamma = supervisor.ensure("/workspace/gamma").await.unwrap();
         assert_eq!(supervisor.process_count().await, 2);
-        // beta (age 4s) is past lru_min_age_s = 2s and is evicted; alpha
-        // (refreshed 1s ago) is protected by the guard.
+        // beta (age 4s) is past lru_min_age_s = 2s and is the victim. This
+        // test pins the LRU ordering only: here the min-age-eligible victim
+        // coincides with the plain-LRU victim; the guard's refusal behavior
+        // is pinned by the two dedicated lru_min_age_guard_* tests.
         assert_eq!(gamma, beta);
         assert_eq!(supervisor.endpoint("/workspace/beta").await, None);
         assert!(launcher.terminated.lock().unwrap().contains(&101));

@@ -429,9 +429,11 @@ fn specification(roots: &[std::path::PathBuf], port_base: u16) -> SerenaSupervis
         port_span: 20,
         auth_timeout_s: 5.0,
         idle_ttl_s: 1_800.0,
-        // Guard disabled in the integration harness: cap-pressure eviction
-        // keeps plain-LRU semantics; the guard's refuse-to-evict behavior is
-        // covered by unit tests that set it explicitly.
+        // Guard effectively disabled in the integration harness (age >= 0 is
+        // always true, so selection is plain LRU): the refuse-to-evict
+        // behavior is covered by the dedicated lru_min_age_guard_* unit
+        // tests. Note config files cannot express 0 exactly
+        // (optional_positive_f64 rejects it); programmatic specs can.
         lru_min_age_s: 0.0,
         max_processes: Some(3),
         ready_timeout_s: 5.0,

@@ -32,8 +32,8 @@ use crate::backend::{BackendAdapter, BackendError, ObservedCall};
 use crate::error::TypedError;
 use crate::registry::SerenaSupervisorSpec;
 use crate::serena_freshness::{
-    busy_to_backend, drain_spool_for_authorized, GitWorktreeProbe, RecoveryError, RecoveryOutcome,
-    WorkspaceBusy, WorkspaceRuntime, WorkspaceRuntimeConfig, WorktreeProbe,
+    busy_to_backend, drain_spool_for_authorized, GitWorktreeProbe, PrepareError, RecoveryError,
+    RecoveryOutcome, WorkspaceBusy, WorkspaceRuntime, WorkspaceRuntimeConfig, WorktreeProbe,
 };
 
 pub const WORKSPACE_QUERY_PARAMETER: &str = "workspace";
@@ -608,6 +608,14 @@ pub enum SupervisorError {
     Stopped,
     NoPortAvailable,
     Starting,
+    /// Every process slot holds a live workspace served more recently than
+    /// `lru_min_age_s`, so eviction is refused. The carried budget is the
+    /// oldest idle incumbent's remaining time to eligibility — the honest
+    /// retry hint for a newcomer, which can be minutes (not the ~20s spawn
+    /// budget that plain `Starting` implies).
+    EvictionRefused {
+        retry_after_ms: u64,
+    },
     Spawn(String),
     NotReady,
 }
@@ -618,6 +626,10 @@ impl SupervisorError {
             SupervisorError::Stopped => "Serena supervisor is stopped".into(),
             SupervisorError::NoPortAvailable => "no free supervisor ports".into(),
             SupervisorError::Starting => "all Serena process slots are starting; retry".into(),
+            SupervisorError::EvictionRefused { retry_after_ms } => format!(
+                "all Serena process slots hold recently served workspaces; retry in {}s",
+                std::cmp::max(1, retry_after_ms.div_ceil(1000))
+            ),
             SupervisorError::Spawn(message) => message.clone(),
             SupervisorError::NotReady => "Serena did not answer MCP initialize".into(),
         }
@@ -1394,10 +1406,11 @@ impl SerenaSupervisor {
                 // is the thrash cycle issue #344 diagnosed. (Exited entries
                 // never reach this search: the pre-pass above already
                 // reclaimed them.) When every live idle entry is younger
-                // than the threshold, refuse instead and return Starting:
-                // the caller surfaces a typed busy error whose retry budget
-                // is the activation deadline, and an incumbent becomes
-                // evictable as soon as it ages past the threshold.
+                // than the threshold, refuse instead: the caller surfaces a
+                // typed busy error whose retry budget is the oldest idle
+                // incumbent's remaining time to eligibility (issue #345),
+                // and an incumbent becomes evictable as soon as it ages
+                // past the threshold.
                 let now = self.clock.now();
                 let victim_key = state
                     .processes
@@ -1420,7 +1433,37 @@ impl SerenaSupervisor {
                         state.reserved_ports.insert(entry.port);
                         (victim_key, entry)
                     }),
-                    None => return Err(SupervisorError::Starting),
+                    None => {
+                        // Two distinct "no victim" causes. If idle entries
+                        // exist but all are younger than lru_min_age_s, the
+                        // honest retry budget is the oldest idle incumbent's
+                        // remaining time to eligibility (bounded by the
+                        // threshold itself); if nothing is idle at all, a
+                        // call is about to finish and plain Starting (the
+                        // spawn-budget wait) is accurate.
+                        let idle_youngest = state
+                            .processes
+                            .iter()
+                            .filter(|(_, entry)| entry.in_flight == 0)
+                            .map(|(_, entry)| entry.last_used)
+                            .fold(None::<f64>, |acc, last_used| {
+                                Some(match acc {
+                                    Some(min) => min.min(last_used),
+                                    None => last_used,
+                                })
+                            });
+                        return match idle_youngest {
+                            Some(youngest) => {
+                                let max_idle_age = (now - youngest).max(0.0);
+                                let wait = self.lru_min_age_s - max_idle_age;
+                                let bounded = wait.clamp(0.0, self.lru_min_age_s);
+                                Err(SupervisorError::EvictionRefused {
+                                    retry_after_ms: (bounded * 1000.0) as u64,
+                                })
+                            }
+                            None => Err(SupervisorError::Starting),
+                        };
+                    }
                 }
             }
             _ => None,
@@ -1920,6 +1963,31 @@ impl SerenaWorkspaceAdapter {
             .as_millis() as u64
     }
 
+    /// Honest retry budget for a supervisor lease failure: the refused-
+    /// eviction wait when the supervisor computed one (issue #345), otherwise
+    /// the activation budget.
+    fn supervisor_retry_ms(&self, error: &SupervisorError) -> u64 {
+        match error {
+            SupervisorError::EvictionRefused { retry_after_ms } => *retry_after_ms,
+            _ => self.activation_retry_ms(),
+        }
+    }
+
+    /// Convert a supervisor error into a prepare failure, carrying the
+    /// refused-eviction budget through to the freshness wrap.
+    fn prepare_error(error: SupervisorError) -> PrepareError {
+        match error {
+            SupervisorError::EvictionRefused { retry_after_ms } => {
+                let message = SupervisorError::EvictionRefused { retry_after_ms }.message();
+                PrepareError {
+                    message,
+                    retry_after_ms: Some(retry_after_ms),
+                }
+            }
+            other => PrepareError::budgetless(other.message()),
+        }
+    }
+
     pub fn from_spec(spec: &SerenaSupervisorSpec, timeout_seconds: f64) -> Result<Self, String> {
         let supervisor = SerenaSupervisor::with_default_runtime(spec)?;
         Self::with_supervisor(spec, Arc::new(supervisor), timeout_seconds)
@@ -2144,7 +2212,7 @@ impl SerenaWorkspaceAdapter {
         &self,
         runtime: &WorkspaceRuntime,
         workspace: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), PrepareError> {
         // A clean first activation may reuse the process startup prewarm
         // already launched. A refresh after any observed mutation still
         // recycles, because the LSP must be restarted for freshness.
@@ -2168,7 +2236,7 @@ impl SerenaWorkspaceAdapter {
                 .supervisor
                 .recycle_checked(workspace)
                 .await
-                .map_err(|error| error.message())?;
+                .map_err(Self::prepare_error)?;
             if recycled {
                 runtime.runtime_lost();
             }
@@ -2177,10 +2245,11 @@ impl SerenaWorkspaceAdapter {
             .supervisor
             .lease(workspace)
             .await
-            .map_err(|error| error.message())?;
+            .map_err(Self::prepare_error)?;
         if self.freshness.settle_s > 0.0 {
-            let settle = Duration::try_from_secs_f64(self.freshness.settle_s)
-                .map_err(|_| "settle_s is not a representable duration".to_string())?;
+            let settle = Duration::try_from_secs_f64(self.freshness.settle_s).map_err(|_| {
+                PrepareError::budgetless("settle_s is not a representable duration")
+            })?;
             tokio::time::sleep(settle).await;
         }
         self.remember_generation(workspace).await;
@@ -2646,7 +2715,7 @@ impl SerenaWorkspaceAdapter {
                     TypedError::flushing()
                         .in_workspace(workspace.to_string())
                         .with_epoch(runtime.epoch())
-                        .with_retry_after_ms(self.activation_retry_ms()),
+                        .with_retry_after_ms(self.supervisor_retry_ms(&error)),
                 )
             })?;
         if self.observe_generation(&runtime, workspace, pinned_lease.generation()) {
@@ -2733,7 +2802,7 @@ impl SerenaWorkspaceAdapter {
                 .typed(
                     TypedError::flushing()
                         .in_workspace(workspace.to_string())
-                        .with_retry_after_ms(self.activation_retry_ms()),
+                        .with_retry_after_ms(self.supervisor_retry_ms(&error)),
                 )
             })?;
             if expected_generation.is_some_and(|expected| lease.generation() != expected) {
@@ -3700,13 +3769,106 @@ mod tests {
         let beta = supervisor.ensure("/workspace/beta").await.unwrap();
         clock.advance(1.0);
         // Both entries are younger than lru_min_age_s: the guard refuses to
-        // evict either, and the third workspace gets Starting backpressure
-        // (surfaced to callers as a typed busy error with a retry budget).
+        // evict either, and the third workspace gets the refused-eviction
+        // wait (issue #345), not the spawn-budget Starting.
         let error = supervisor.ensure("/workspace/gamma").await.unwrap_err();
-        assert!(matches!(error, SupervisorError::Starting));
+        assert_eq!(
+            error,
+            SupervisorError::EvictionRefused {
+                retry_after_ms: 99_000
+            },
+            "{error:?}"
+        );
         assert_eq!(supervisor.process_count().await, 2);
         assert_eq!(supervisor.endpoint("/workspace/alpha").await, Some(alpha));
         assert_eq!(supervisor.endpoint("/workspace/beta").await, Some(beta));
+    }
+
+    #[tokio::test]
+    async fn refused_eviction_carries_the_incumbent_age_budget() {
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.max_processes = Some(1);
+        settings.lru_min_age_s = 100.0;
+        let supervisor = supervised(&settings, launcher.clone(), probe, clock.clone());
+
+        supervisor.ensure("/workspace/alpha").await.unwrap();
+        clock.advance(40.0);
+        // alpha is 40s old: the newcomer's honest wait is 60s to alpha's
+        // eligibility, not the ~20s spawn budget.
+        let error = supervisor.ensure("/workspace/beta").await.unwrap_err();
+        assert_eq!(
+            error,
+            SupervisorError::EvictionRefused {
+                retry_after_ms: 60_000
+            },
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refusal_budget_is_bounded_by_lru_min_age() {
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.max_processes = Some(1);
+        settings.lru_min_age_s = 100.0;
+        let supervisor = supervised(&settings, launcher.clone(), probe, clock.clone());
+
+        supervisor.ensure("/workspace/alpha").await.unwrap();
+        clock.advance(1.0);
+        // alpha is ~0s old: the wait is the full threshold, never more.
+        let error = supervisor.ensure("/workspace/beta").await.unwrap_err();
+        assert_eq!(
+            error,
+            SupervisorError::EvictionRefused {
+                retry_after_ms: 99_000
+            },
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn all_in_flight_pressure_keeps_plain_starting() {
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.max_processes = Some(1);
+        settings.lru_min_age_s = 100.0;
+        let supervisor = supervised(&settings, launcher.clone(), probe, clock.clone());
+
+        supervisor.ensure("/workspace/alpha").await.unwrap();
+        let (_url, lease) = supervisor.lease("/workspace/alpha").await.unwrap();
+        // No idle entries at all: a call is about to finish, so the
+        // spawn-budget Starting wait is accurate and the refused-eviction
+        // variant must not fire.
+        let error = supervisor.ensure("/workspace/beta").await.unwrap_err();
+        assert_eq!(error, SupervisorError::Starting, "{error:?}");
+        drop(lease);
+    }
+
+    #[test]
+    fn refusal_message_names_the_real_wait() {
+        let message = SupervisorError::EvictionRefused {
+            retry_after_ms: 60_000,
+        }
+        .message();
+        assert!(message.contains("recently served"), "{message}");
+        assert!(message.contains("retry in 60s"), "{message}");
+        // Sub-second budgets keep the one-second floor; round-up matches the
+        // #346 div_ceil contract.
+        let ceil = SupervisorError::EvictionRefused {
+            retry_after_ms: 60_500,
+        }
+        .message();
+        assert!(ceil.contains("retry in 61s"), "{ceil}");
     }
 
     #[tokio::test]
@@ -4679,6 +4841,34 @@ mod tests {
             adapter.freshness.activation_deadline_s >= 85.0,
             "the activation budget must include spawn, termination, settle, and a probe margin"
         );
+    }
+
+    #[test]
+    fn supervisor_retry_ms_prefers_the_refused_budget_and_falls_back_to_activation() {
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.freshness.activation_deadline_s = 20.0;
+        let adapter = SerenaWorkspaceAdapter::from_spec(&settings, 5.0).unwrap();
+        assert_eq!(
+            adapter.supervisor_retry_ms(&SupervisorError::EvictionRefused {
+                retry_after_ms: 45_000
+            }),
+            45_000,
+            "the refused-eviction wait must be advertised verbatim"
+        );
+        assert_eq!(
+            adapter.supervisor_retry_ms(&SupervisorError::Starting),
+            20_000,
+            "every other supervisor wait recovers via a fresh activation"
+        );
+        // The prepare conversion carries the refused budget through to the
+        // freshness wrap (issue #345's threading path).
+        let carried = SerenaWorkspaceAdapter::prepare_error(SupervisorError::EvictionRefused {
+            retry_after_ms: 45_000,
+        });
+        assert_eq!(carried.retry_after_ms, Some(45_000));
+        assert!(carried.message.contains("recently served"));
+        let budgetless = SerenaWorkspaceAdapter::prepare_error(SupervisorError::NotReady);
+        assert_eq!(budgetless.retry_after_ms, None);
     }
 
     #[test]

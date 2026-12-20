@@ -218,6 +218,43 @@ pub struct WorkspaceBusy {
     pub retryable: bool,
 }
 
+/// A prepare (activation) failure, optionally carrying the honest retry
+/// budget the supervisor computed for it. The supervisor's refused-eviction
+/// wait (issue #345) can be minutes; a plain message would force the
+/// freshness wrap back onto the ~20s activation budget and understate it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrepareError {
+    pub message: String,
+    pub retry_after_ms: Option<u64>,
+}
+
+impl PrepareError {
+    pub fn budgetless(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retry_after_ms: None,
+        }
+    }
+}
+
+impl From<&str> for PrepareError {
+    fn from(message: &str) -> Self {
+        Self::budgetless(message)
+    }
+}
+
+impl From<String> for PrepareError {
+    fn from(message: String) -> Self {
+        Self::budgetless(message)
+    }
+}
+
+impl std::fmt::Display for PrepareError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
 impl WorkspaceBusy {
     pub fn flushing(workspace: impl Into<String>, epoch: Option<u64>) -> Self {
         Self {
@@ -975,7 +1012,7 @@ impl WorkspaceRuntime {
         prepare: F,
     ) -> Result<(), WorkspaceBusy>
     where
-        F: std::future::Future<Output = Result<(), String>>,
+        F: std::future::Future<Output = Result<(), PrepareError>>,
     {
         let probe = self.probe_now().await;
         if probe.lock_held || probe.error.is_some() {
@@ -995,15 +1032,22 @@ impl WorkspaceRuntime {
 
         match tokio::time::timeout(self.activation_deadline, prepare).await {
             Ok(Ok(())) => {}
-            Ok(Err(message)) => {
+            Ok(Err(failure)) => {
                 eprintln!(
-                    "engram-mcp: activation failed for {}: {message}",
-                    self.workspace
+                    "engram-mcp: activation failed for {}: {}",
+                    self.workspace, failure.message
                 );
+                // A prepare failure that knows its recovery time (the
+                // supervisor's refused-eviction wait) advertises it; every
+                // other prepare failure recovers via a fresh activation, so
+                // the activation budget is the honest fallback.
+                let retry_after_ms = failure
+                    .retry_after_ms
+                    .unwrap_or_else(|| self.activation_retry_ms());
                 return Err(WorkspaceBusy::flushing_with_retry(
                     &self.workspace,
                     Some(admission.epoch),
-                    self.activation_retry_ms(),
+                    retry_after_ms,
                 ));
             }
             Err(_) => {

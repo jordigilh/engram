@@ -485,7 +485,7 @@ fn admin_authorized(state: &AppState, headers: &HeaderMap) -> bool {
         .is_some_and(|provided| tokens_match(provided, expected))
 }
 
-fn admin_busy_response(kind: crate::error::ErrorKind) -> Response {
+fn admin_busy_response(kind: crate::error::ErrorKind, retry_after_ms: Option<u64>) -> Response {
     let mut response = StatusCode::from_u16(kind.http_status())
         .unwrap_or(StatusCode::SERVICE_UNAVAILABLE)
         .into_response();
@@ -495,16 +495,22 @@ fn admin_busy_response(kind: crate::error::ErrorKind) -> Response {
             .insert(HeaderName::from_static("x-engram-error"), value);
     }
     if kind.sends_retry_after() {
-        response
-            .headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        // Mirror the JSON-RPC surface's seconds conversion (error.rs) so the
+        // header and data.retry_after_ms agree under the same rounding; a
+        // budget-less kind keeps the immediate-retry floor.
+        let seconds = retry_after_ms
+            .map(|ms| ms.div_ceil(1_000).max(1))
+            .unwrap_or(1);
+        if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
+            response.headers_mut().insert(header::RETRY_AFTER, value);
+        }
     }
     response
 }
 
 fn admin_error_response(error: crate::backend::BackendError) -> Response {
     if let Some(typed) = error.typed {
-        return admin_busy_response(typed.kind);
+        return admin_busy_response(typed.kind, typed.retry_after_ms);
     }
     let status = if error.transient {
         StatusCode::SERVICE_UNAVAILABLE
@@ -638,6 +644,7 @@ async fn resolve_admin_workspace(
         // a successful candidate until every candidate has answered.
         return Err(Box::new(admin_busy_response(
             crate::error::ErrorKind::WorkspaceAuthTimeout,
+            None,
         )));
     }
     if let Some(target) = found.into_iter().next() {

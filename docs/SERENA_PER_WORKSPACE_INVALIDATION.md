@@ -169,6 +169,24 @@ existing generic 503 and is not labeled flushing. Read notifications get 202;
 mutating notifications are rejected at the HTTP level (409, header-only), since
 a JSON-RPC notification has no id to carry the error.
 
+**Retry budgets (issue #344):** `retry_after_ms` is derived from the failure
+class, not a fixed floor:
+
+- Activation/readiness failures (post-eviction restart + language-server
+  warmup, activation deadline expiry, settle CAS failures): the floored
+  activation deadline (`activation_deadline_s`, itself floored to the spawn
+  budget `ready_timeout_s + terminate grace + settle + 5s`). This is the
+  budget a client's retry cadence must respect — with a default 20s deadline,
+  `Retry-After: 20`, not `1`.
+- Gate-queue waits: the configured `queue_timeout_s` the caller already
+  waited out.
+- Barrier waits and spool/state I/O failures: the immediate-retry 1s floor is
+  honest (the wait is bounded by `barrier_timeout_s`, and I/O failures are
+  retried immediately).
+
+The admin surface (`/admin/recover` busy responses) passes the same budget
+through to its `Retry-After` header.
+
 **Trust boundary:** the multiplex is single-user and loopback-only. The admin
 endpoints require a token read from a deployment file with restricted
 permissions; non-loopback binds are refused. The registry is routing, not caller
@@ -311,7 +329,18 @@ Landed:
   owns per-workspace Serena lifecycle and routing. `[instances.*.backends.serena]`
   keeps the existing table and adds `command`/`args` (`{workspace}`, `{port}`),
   `allowed_roots`, `port_base`, `idle_ttl_s`, `max_processes`, and the readiness
-  and liveness timings. The gateway authorizes exact roots and registered
+  and liveness timings. Under `max_processes` pressure the supervisor evicts
+  only entries idle for at least `lru_min_age_s` (default 900s); a younger
+  **live** entry is protected — evicting it would force a full restart +
+  language-server warmup on the session's next call (the issue-#344 thrash
+  cycle) — and when every live idle entry is younger, eviction of a live
+  entry is refused: the caller gets `Starting`, surfaced as a typed busy
+  error whose retry budget is the activation deadline. Exited entries are
+  reclaimed before the victim search regardless of age (a dead process's
+  slot is never worth keeping). This is best-effort mitigation: a working
+  set larger than `max_processes` whose members never age past the
+  threshold sheds newcomers rather than thrashing incumbents.
+  The gateway authorizes exact roots and registered
   linked Git worktrees (403 denial, typed `workspace_auth_timeout`), binds a
   downstream session to one workspace (409 conflict), serializes
   `activate_project` + scoped calls for non-pinned processes, retries read
@@ -319,6 +348,11 @@ Landed:
   project" or a pre-dispatch HTTP 408/425/429, never replays a write after
   uncertain dispatch, and reaps process groups on eviction/stop. The `url` relay remains as the
   rollback path; the Python multiplex is not required for the 17-tool path.
+  **Upgrade note:** `deployment_key()` Debug-formats the spec, so adding
+  `lru_min_age_s` changes the deployment identity for every deployment,
+  including ones that never set it; a mid-flight config reload that re-parses
+  the spec stands up a new supervisor instance instead of reusing the shared
+  one. One-time on upgrade.
 - **Rust freshness slice (#287)**: `rust/crates/engram-mcp/src/serena_freshness.rs`
   ports the per-workspace epoch/CAS state machine, FIFO admission gate, bounded
   worktree probe, shared `flock` write barrier, post-call settle

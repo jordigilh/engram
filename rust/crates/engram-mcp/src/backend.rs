@@ -1583,6 +1583,7 @@ mod tests {
                         port_span: 200,
                         auth_timeout_s: 5.0,
                         idle_ttl_s: 1_800.0,
+                        lru_min_age_s: crate::registry::SerenaSupervisorSpec::DEFAULT_LRU_MIN_AGE_S,
                         max_processes: Some(3),
                         ready_timeout_s: 30.0,
                         liveness_timeout_s: 15.0,

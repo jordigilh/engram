@@ -669,6 +669,9 @@ pub struct SerenaSupervisor {
     port_base: u16,
     port_span: u16,
     idle_ttl_s: f64,
+    /// Minimum `last_used` age before a workspace is eligible as the LRU
+    /// victim under process-cap pressure (see `SerenaSupervisorSpec`).
+    lru_min_age_s: f64,
     ready_timeout_s: Duration,
     liveness_timeout_s: Duration,
     liveness_cache_s: f64,
@@ -828,6 +831,7 @@ impl SerenaSupervisor {
             port_base: spec.port_base,
             port_span: spec.port_span,
             idle_ttl_s: spec.idle_ttl_s,
+            lru_min_age_s: spec.lru_min_age_s,
             ready_timeout_s,
             liveness_timeout_s,
             liveness_cache_s: spec.liveness_cache_s,
@@ -1325,16 +1329,82 @@ impl SerenaSupervisor {
                 let _ = spawn_retire(Arc::clone(&self.state), entry).await;
                 continue;
             }
+
+            // A cap-pressure newcomer must not be stalled by another
+            // workspace's exited-but-not-yet-swept entry: the age-gated
+            // victim search below would skip it while it is young, even
+            // though its process is gone and its slot is dead weight.
+            // Reclaim exited idle entries first (mirroring the fast-path
+            // reclaim above: remove + reserve the port, never touching
+            // state.retiring), then re-run the loop so the cap pressure is
+            // re-evaluated with fresh counts before any live incumbent is
+            // considered as a victim. The freed slot is usable by the next
+            // loop pass because spawn_retire is awaited (releasing the port
+            // reservation) before the retry, below.
+            // `has_exited` is a non-blocking try_wait, so calling it per
+            // entry here is safe under the state lock, unlike the socket
+            // liveness probe which must never run while holding it.
+            if let Some(max) = self.max_processes {
+                let mut reclaimed: Vec<Entry> = Vec::new();
+                {
+                    let mut state = self.state.lock().await;
+                    if state.processes.len() + state.starting + state.retiring.len() >= max {
+                        let mut exited: Vec<String> = Vec::new();
+                        for (key, entry) in state.processes.iter_mut() {
+                            if entry.in_flight == 0 && entry.process.has_exited() {
+                                exited.push(key.clone());
+                            }
+                        }
+                        for key in exited {
+                            if let Some(entry) = state.processes.remove(&key) {
+                                state.reserved_ports.insert(entry.port);
+                                reclaimed.push(entry);
+                            }
+                        }
+                    }
+                }
+                if !reclaimed.is_empty() {
+                    // Start every entry's cleanup before the first await:
+                    // spawn_retire spawns its task eagerly, so all
+                    // terminations and port releases are in flight before
+                    // this future can be cancelled between awaits. A
+                    // cancellation here abandons the wait, never the
+                    // cleanup. Awaiting the handles before the loop retry
+                    // keeps port reuse deterministic.
+                    let mut handles = Vec::with_capacity(reclaimed.len());
+                    for entry in reclaimed {
+                        handles.push(spawn_retire(Arc::clone(&self.state), entry));
+                    }
+                    for handle in handles {
+                        let _ = handle.await;
+                    }
+                    continue;
+                }
+            }
             break;
         }
 
         let mut state = self.state.lock().await;
         let victim = match self.max_processes {
             Some(max) if state.processes.len() + state.starting + state.retiring.len() >= max => {
+                // Evict only an idle LIVE entry that has been unused for at
+                // least lru_min_age_s. A younger entry belongs to a session
+                // that was served recently: evicting it forces a full
+                // restart + language-server warmup on its next call, which
+                // is the thrash cycle issue #344 diagnosed. (Exited entries
+                // never reach this search: the pre-pass above already
+                // reclaimed them.) When every live idle entry is younger
+                // than the threshold, refuse instead and return Starting:
+                // the caller surfaces a typed busy error whose retry budget
+                // is the activation deadline, and an incumbent becomes
+                // evictable as soon as it ages past the threshold.
+                let now = self.clock.now();
                 let victim_key = state
                     .processes
                     .iter()
-                    .filter(|(_, entry)| entry.in_flight == 0)
+                    .filter(|(_, entry)| {
+                        entry.in_flight == 0 && now - entry.last_used >= self.lru_min_age_s
+                    })
                     .min_by(|left, right| {
                         left.1
                             .last_used
@@ -1836,6 +1906,20 @@ pub struct SerenaWorkspaceAdapter {
 }
 
 impl SerenaWorkspaceAdapter {
+    /// Retry budget for flushing errors whose recovery is a fresh
+    /// activation/readiness cycle: the floored activation deadline in
+    /// `self.freshness` (spawn budget + terminate grace + settle margin).
+    /// Callers advertise this instead of TypedError's 1s floor so client
+    /// retry cadence matches the actual restart + language-server warmup.
+    /// Resolved through the same Duration conversion `WorkspaceRuntime` uses,
+    /// so extreme or programmatically-invalid values fall back to the
+    /// documented default instead of saturating or truncating differently.
+    fn activation_retry_ms(&self) -> u64 {
+        Duration::try_from_secs_f64(self.freshness.activation_deadline_s)
+            .unwrap_or(crate::serena_freshness::ACTIVATION_DEADLINE)
+            .as_millis() as u64
+    }
+
     pub fn from_spec(spec: &SerenaSupervisorSpec, timeout_seconds: f64) -> Result<Self, String> {
         let supervisor = SerenaSupervisor::with_default_runtime(spec)?;
         Self::with_supervisor(spec, Arc::new(supervisor), timeout_seconds)
@@ -2525,7 +2609,8 @@ impl SerenaWorkspaceAdapter {
                         return Err(BackendError::transient(error.message).typed(
                             TypedError::flushing()
                                 .in_workspace(workspace.to_string())
-                                .with_epoch(runtime.epoch()),
+                                .with_epoch(runtime.epoch())
+                                .with_retry_after_ms(self.activation_retry_ms()),
                         ));
                     }
                     Err(_) => {
@@ -2536,7 +2621,8 @@ impl SerenaWorkspaceAdapter {
                         .typed(
                             TypedError::flushing()
                                 .in_workspace(workspace.to_string())
-                                .with_epoch(runtime.epoch()),
+                                .with_epoch(runtime.epoch())
+                                .with_retry_after_ms(self.activation_retry_ms()),
                         ));
                     }
                 }
@@ -2559,13 +2645,15 @@ impl SerenaWorkspaceAdapter {
                 .typed(
                     TypedError::flushing()
                         .in_workspace(workspace.to_string())
-                        .with_epoch(runtime.epoch()),
+                        .with_epoch(runtime.epoch())
+                        .with_retry_after_ms(self.activation_retry_ms()),
                 )
             })?;
         if self.observe_generation(&runtime, workspace, pinned_lease.generation()) {
-            return Err(busy_to_backend(WorkspaceBusy::flushing(
+            return Err(busy_to_backend(WorkspaceBusy::flushing_with_retry(
                 workspace,
                 Some(runtime.epoch()),
+                self.activation_retry_ms(),
             )));
         }
 
@@ -2642,19 +2730,28 @@ impl SerenaWorkspaceAdapter {
                     "could not start Serena for {workspace}: {}",
                     error.message()
                 ))
-                .typed(TypedError::flushing().in_workspace(workspace.to_string()))
+                .typed(
+                    TypedError::flushing()
+                        .in_workspace(workspace.to_string())
+                        .with_retry_after_ms(self.activation_retry_ms()),
+                )
             })?;
             if expected_generation.is_some_and(|expected| lease.generation() != expected) {
-                return Err(busy_to_backend(WorkspaceBusy::flushing(workspace, Some(0))));
+                return Err(busy_to_backend(WorkspaceBusy::flushing_with_retry(
+                    workspace,
+                    Some(0),
+                    self.activation_retry_ms(),
+                )));
             }
             if let Some(runtime) = runtime {
                 if self.observe_generation(runtime, workspace, lease.generation()) {
                     // The supervisor replaced the process after admission.
                     // Never dispatch against an unproven generation; the next
                     // call refreshes and re-proves it.
-                    return Err(busy_to_backend(WorkspaceBusy::flushing(
+                    return Err(busy_to_backend(WorkspaceBusy::flushing_with_retry(
                         workspace,
                         Some(runtime.epoch()),
+                        self.activation_retry_ms(),
                     )));
                 }
             }
@@ -2665,14 +2762,22 @@ impl SerenaWorkspaceAdapter {
                 // activation lock. Never connect to a URL whose generation is
                 // no longer current; its port may already be reused.
                 if self.supervisor.generation(workspace).await != Some(lease.generation()) {
-                    return Err(busy_to_backend(WorkspaceBusy::flushing(workspace, Some(0))));
+                    return Err(busy_to_backend(WorkspaceBusy::flushing_with_retry(
+                        workspace,
+                        Some(0),
+                        self.activation_retry_ms(),
+                    )));
                 }
                 *serving_generation = Some(lease.generation());
                 self.call_once(&url, workspace, name, arguments.clone(), true, lease)
                     .await
             } else {
                 if self.supervisor.generation(workspace).await != Some(lease.generation()) {
-                    return Err(busy_to_backend(WorkspaceBusy::flushing(workspace, Some(0))));
+                    return Err(busy_to_backend(WorkspaceBusy::flushing_with_retry(
+                        workspace,
+                        Some(0),
+                        self.activation_retry_ms(),
+                    )));
                 }
                 *serving_generation = Some(lease.generation());
                 self.call_once(&url, workspace, name, arguments.clone(), false, lease)
@@ -3273,6 +3378,9 @@ mod tests {
             port_span: 10,
             auth_timeout_s: 5.0,
             idle_ttl_s: 30.0,
+            // Keep the guard out of the way by default in unit tests; tests
+            // that exercise the preference set it explicitly.
+            lru_min_age_s: 0.0,
             max_processes: Some(3),
             ready_timeout_s: 1.0,
             liveness_timeout_s: 1.0,
@@ -3557,21 +3665,269 @@ mod tests {
         let clock = FakeClock::new();
         let mut settings = spec(&["serena", "--port", "{port}"]);
         settings.max_processes = Some(2);
+        settings.lru_min_age_s = 2.0;
+        let supervisor = supervised(&settings, launcher.clone(), probe, clock.clone());
+
+        let alpha = supervisor.ensure("/workspace/alpha").await.unwrap();
+        let beta = supervisor.ensure("/workspace/beta").await.unwrap();
+        clock.advance(3.0);
+        assert_eq!(supervisor.ensure("/workspace/alpha").await.unwrap(), alpha);
+        clock.advance(1.0);
+        let gamma = supervisor.ensure("/workspace/gamma").await.unwrap();
+        assert_eq!(supervisor.process_count().await, 2);
+        // beta (age 4s) is past lru_min_age_s = 2s and is the victim. This
+        // test pins the LRU ordering only: here the min-age-eligible victim
+        // coincides with the plain-LRU victim; the guard's refusal behavior
+        // is pinned by the two dedicated lru_min_age_guard_* tests.
+        assert_eq!(gamma, beta);
+        assert_eq!(supervisor.endpoint("/workspace/beta").await, None);
+        assert!(launcher.terminated.lock().unwrap().contains(&101));
+        assert_eq!(supervisor.endpoint("/workspace/alpha").await, Some(alpha));
+    }
+
+    #[tokio::test]
+    async fn lru_min_age_guard_refuses_to_evict_a_fresh_workspace() {
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.max_processes = Some(2);
+        settings.lru_min_age_s = 100.0;
         let supervisor = supervised(&settings, launcher.clone(), probe, clock.clone());
 
         let alpha = supervisor.ensure("/workspace/alpha").await.unwrap();
         let beta = supervisor.ensure("/workspace/beta").await.unwrap();
         clock.advance(1.0);
-        assert_eq!(supervisor.ensure("/workspace/alpha").await.unwrap(), alpha);
-        clock.advance(1.0);
-        let gamma = supervisor.ensure("/workspace/gamma").await.unwrap();
+        // Both entries are younger than lru_min_age_s: the guard refuses to
+        // evict either, and the third workspace gets Starting backpressure
+        // (surfaced to callers as a typed busy error with a retry budget).
+        let error = supervisor.ensure("/workspace/gamma").await.unwrap_err();
+        assert!(matches!(error, SupervisorError::Starting));
         assert_eq!(supervisor.process_count().await, 2);
-        // The evicted endpoint's port is released and reused for the new
-        // workspace; identity is the workspace, not the port.
+        assert_eq!(supervisor.endpoint("/workspace/alpha").await, Some(alpha));
+        assert_eq!(supervisor.endpoint("/workspace/beta").await, Some(beta));
+    }
+
+    #[tokio::test]
+    async fn lru_min_age_guard_evicts_once_an_entry_ages_past_the_threshold() {
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.max_processes = Some(2);
+        settings.lru_min_age_s = 100.0;
+        let supervisor = supervised(&settings, launcher.clone(), probe, clock.clone());
+
+        let alpha = supervisor.ensure("/workspace/alpha").await.unwrap();
+        clock.advance(50.0);
+        // beta is served last; alpha is protected only until it ages past
+        // the threshold.
+        let beta = supervisor.ensure("/workspace/beta").await.unwrap();
+        clock.advance(60.0);
+        // alpha is now 110s old (>= 100), beta is 60s old: alpha is the only
+        // eligible victim even though it is not the least-recently-used
+        // candidate under a plain-LRU comparison with beta's stamp.
+        let gamma = supervisor.ensure("/workspace/gamma").await.unwrap();
+        assert_eq!(gamma, alpha);
+        assert_eq!(supervisor.endpoint("/workspace/alpha").await, None);
+        assert_eq!(supervisor.endpoint("/workspace/beta").await, Some(beta));
+    }
+
+    #[tokio::test]
+    async fn a_newcomer_takes_the_slot_of_an_exited_young_entry_at_the_cap() {
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.max_processes = Some(1);
+        settings.lru_min_age_s = 100.0;
+        let supervisor = supervised(&settings, launcher.clone(), probe, clock.clone());
+
+        let alpha = supervisor.ensure("/workspace/alpha").await.unwrap();
+        // alpha's child exits while its entry is young and still counted
+        // toward the cap; the age guard alone would skip it until the
+        // watchdog sweep, leaving the newcomer blocked on Starting.
+        launcher.alive.lock().unwrap()[0].store(false, Ordering::SeqCst);
+        let beta = supervisor.ensure("/workspace/beta").await.unwrap();
+        // The pre-pass reclaims alpha's dead slot: the newcomer spawns, the
+        // retire is awaited before port allocation so the port is reused
+        // deterministically, and no live entry was evicted (there is none).
+        assert_eq!(beta, alpha);
+        assert!(launcher.terminated.lock().unwrap().contains(&100));
+        assert_eq!(supervisor.endpoint("/workspace/alpha").await, None);
+        assert_eq!(supervisor.process_count().await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_relieved_cap_does_not_evict_a_live_aged_incumbent() {
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.max_processes = Some(2);
+        settings.lru_min_age_s = 100.0;
+        let supervisor = supervised(&settings, launcher.clone(), probe, clock.clone());
+
+        let alpha = supervisor.ensure("/workspace/alpha").await.unwrap();
+        clock.advance(200.0);
+        // beta is young; alpha is aged and, being alive, would be the
+        // age-eligible victim if pressure were not relieved first.
+        let beta = supervisor.ensure("/workspace/beta").await.unwrap();
+        launcher.alive.lock().unwrap()[1].store(false, Ordering::SeqCst);
+        let gamma = supervisor.ensure("/workspace/gamma").await.unwrap();
+        // The pre-pass reclaims only beta's exited entry; the re-evaluated
+        // cap is relieved, so the live aged alpha is not evicted.
         assert_eq!(gamma, beta);
+        assert_eq!(supervisor.endpoint("/workspace/alpha").await, Some(alpha));
         assert_eq!(supervisor.endpoint("/workspace/beta").await, None);
         assert!(launcher.terminated.lock().unwrap().contains(&101));
-        assert_eq!(supervisor.endpoint("/workspace/alpha").await, Some(alpha));
+    }
+
+    #[tokio::test]
+    async fn an_exited_entry_with_an_in_flight_lease_is_not_reclaimed() {
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.max_processes = Some(1);
+        settings.lru_min_age_s = 100.0;
+        let supervisor = supervised(&settings, launcher.clone(), probe, clock.clone());
+
+        let alpha = supervisor.ensure("/workspace/alpha").await.unwrap();
+        let (_url, lease) = supervisor.lease("/workspace/alpha").await.unwrap();
+        // The child exits while a caller still owns the endpoint: the
+        // pre-pass must not recycle the slot underneath the in-flight
+        // request, mirroring the fast path's protection.
+        launcher.alive.lock().unwrap()[0].store(false, Ordering::SeqCst);
+        let error = supervisor.ensure("/workspace/beta").await.unwrap_err();
+        assert!(matches!(error, SupervisorError::Starting));
+        drop(lease);
+        // Once the lease drains, the pre-pass reclaims the dead slot.
+        let beta = supervisor.ensure("/workspace/beta").await.unwrap();
+        assert_eq!(beta, alpha);
+    }
+
+    struct ExitedOnFlagBlockingProcess {
+        pid: u32,
+        exited: Arc<AtomicBool>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Semaphore>,
+        terminated: Arc<StdMutex<Vec<u32>>>,
+    }
+
+    #[async_trait]
+    impl ManagedProcess for ExitedOnFlagBlockingProcess {
+        fn pid(&self) -> u32 {
+            self.pid
+        }
+
+        fn has_exited(&mut self) -> bool {
+            self.exited.load(Ordering::SeqCst)
+        }
+
+        async fn terminate(&mut self) {
+            self.entered.notify_one();
+            let _permit = self.release.acquire().await.unwrap();
+            self.terminated.lock().unwrap().push(self.pid);
+        }
+    }
+
+    struct ExitedOnFlagBlockingLauncher {
+        next_pid: AtomicU32,
+        flags: StdMutex<Vec<Arc<AtomicBool>>>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Semaphore>,
+        terminated: Arc<StdMutex<Vec<u32>>>,
+    }
+
+    #[async_trait]
+    impl ProcessLauncher for ExitedOnFlagBlockingLauncher {
+        async fn launch(&self, _spec: LaunchSpec) -> Result<Box<dyn ManagedProcess>, String> {
+            let exited = Arc::new(AtomicBool::new(false));
+            self.flags.lock().unwrap().push(Arc::clone(&exited));
+            Ok(Box::new(ExitedOnFlagBlockingProcess {
+                pid: self.next_pid.fetch_add(1, Ordering::SeqCst),
+                exited,
+                entered: Arc::clone(&self.entered),
+                release: Arc::clone(&self.release),
+                terminated: Arc::clone(&self.terminated),
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_pre_pass_still_retires_every_reclaimed_entry() {
+        // Cancellation between retirements must not leak port reservations
+        // or skip cleanup: every removed entry's retire task is started
+        // before the first await.
+        let launcher = Arc::new(ExitedOnFlagBlockingLauncher {
+            next_pid: AtomicU32::new(900),
+            flags: StdMutex::new(Vec::new()),
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Semaphore::new(0)),
+            terminated: Arc::new(StdMutex::new(Vec::new())),
+        });
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.max_processes = Some(2);
+        settings.lru_min_age_s = 100.0;
+        let supervisor = Arc::new(supervised(&settings, launcher.clone(), probe, clock));
+
+        supervisor.ensure("/workspace/alpha").await.unwrap();
+        supervisor.ensure("/workspace/beta").await.unwrap();
+        // Both children "exit" while young; their retirements block on the
+        // release semaphore.
+        for flag in launcher.flags.lock().unwrap().iter() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        let pending = Arc::clone(&supervisor);
+        let handle = tokio::spawn(async move { pending.ensure("/workspace/gamma").await });
+        // The first retirement has started and is blocked.
+        launcher.entered.notified().await;
+        // Cancel the newcomer mid-retirement.
+        handle.abort();
+        let _ = handle.await;
+        // Release both blocked terminations: with the eager-start fix both
+        // detached tasks run to completion and release both ports. Without
+        // it, only the first entry was ever handed to spawn_retire.
+        launcher.release.add_permits(2);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if launcher.terminated.lock().unwrap().len() == 2 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "retire tasks did not complete after cancellation"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let terminated = launcher.terminated.lock().unwrap().clone();
+        assert!(
+            terminated.contains(&900),
+            "first entry retired: {terminated:?}"
+        );
+        assert!(
+            terminated.contains(&901),
+            "second entry retired: {terminated:?}"
+        );
+        {
+            let state = supervisor.state.lock().await;
+            assert!(
+                state.reserved_ports.is_empty(),
+                "cancellation leaked a port reservation"
+            );
+        }
+        // The reclaimed slots are usable again.
+        supervisor.ensure("/workspace/gamma").await.unwrap();
+        supervisor.ensure("/workspace/delta").await.unwrap();
     }
 
     #[tokio::test]

@@ -229,6 +229,24 @@ impl WorkspaceBusy {
         }
     }
 
+    /// Flushing error with an explicit retry budget. Callers that know how
+    /// long recovery actually takes (activation/readiness restarts, queue
+    /// waits) must advertise that budget instead of the 1s floor, so client
+    /// retry cadence matches reality instead of tight-looping.
+    pub fn flushing_with_retry(
+        workspace: impl Into<String>,
+        epoch: Option<u64>,
+        retry_after_ms: u64,
+    ) -> Self {
+        Self {
+            kind: ErrorKind::WorkspaceFlushing,
+            workspace: Some(workspace.into()),
+            epoch,
+            retry_after_ms: Some(retry_after_ms),
+            retryable: true,
+        }
+    }
+
     pub fn outcome_unknown(workspace: impl Into<String>, epoch: Option<u64>) -> Self {
         Self {
             kind: ErrorKind::OutcomeUnknown,
@@ -448,6 +466,19 @@ pub struct WorkspaceRuntime {
 }
 
 impl WorkspaceRuntime {
+    /// Retry budget for errors whose recovery is a fresh activation: the
+    /// post-eviction restart plus language-server warmup bounded by the
+    /// activation deadline.
+    fn activation_retry_ms(&self) -> u64 {
+        self.activation_deadline.as_millis() as u64
+    }
+
+    /// Retry budget for gate-queue waits: the configured queue timeout the
+    /// caller already waited out.
+    fn queue_retry_ms(&self) -> u64 {
+        self.queue_timeout.as_millis() as u64
+    }
+
     pub fn new(
         workspace: impl Into<String>,
         probe: Arc<dyn WorktreeProbe>,
@@ -594,6 +625,8 @@ impl WorkspaceRuntime {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error);
                 self.lock_state().state = WorkspacePhase::Flushing;
+                // State-load I/O failure: immediate retry is genuinely the
+                // right cadence; the 1s floor is honest here.
                 Err(WorkspaceBusy::flushing(&self.workspace, Some(self.epoch())))
             }
         }
@@ -733,7 +766,11 @@ impl WorkspaceRuntime {
         let mut state = self.lock_state();
         if !Self::is_ready_for(&state, admission) {
             state.state = WorkspacePhase::Flushing;
-            return Err(WorkspaceBusy::flushing(&self.workspace, Some(state.epoch)));
+            return Err(WorkspaceBusy::flushing_with_retry(
+                &self.workspace,
+                Some(state.epoch),
+                self.activation_retry_ms(),
+            ));
         }
         Ok(())
     }
@@ -768,9 +805,10 @@ impl WorkspaceRuntime {
         if !force && (probe.lock_held || probe.error.is_some()) {
             // Python refuses before touching state. A refused operator call on
             // a Ready workspace must not turn it into a flushing outage.
-            return Err(RecoveryError::Busy(WorkspaceBusy::flushing(
+            return Err(RecoveryError::Busy(WorkspaceBusy::flushing_with_retry(
                 &self.workspace,
                 Some(self.epoch()),
+                self.activation_retry_ms(),
             )));
         }
         let mut state = self.lock_state();
@@ -867,9 +905,17 @@ impl WorkspaceRuntime {
     async fn admit_internal(&self, reconcile: bool) -> Result<Admission, WorkspaceBusy> {
         let gate = tokio::time::timeout(self.queue_timeout, self.gate.clone().lock_owned())
             .await
-            .map_err(|_| WorkspaceBusy::flushing(&self.workspace, Some(self.epoch())))?;
+            .map_err(|_| {
+                WorkspaceBusy::flushing_with_retry(
+                    &self.workspace,
+                    Some(self.epoch()),
+                    self.queue_retry_ms(),
+                )
+            })?;
         self.ensure_state_loaded()?;
         if reconcile {
+            // Spool I/O failure during admission: immediate retry is the
+            // right cadence; the 1s floor is honest here.
             self.drain_spool()
                 .map_err(|_| WorkspaceBusy::flushing(&self.workspace, Some(self.epoch())))?;
         }
@@ -911,7 +957,11 @@ impl WorkspaceRuntime {
         let mut state = self.lock_state();
         if !state.git_active.is_empty() {
             state.state = WorkspacePhase::Flushing;
-            return Err(WorkspaceBusy::flushing(&self.workspace, Some(state.epoch)));
+            return Err(WorkspaceBusy::flushing_with_retry(
+                &self.workspace,
+                Some(state.epoch),
+                self.activation_retry_ms(),
+            ));
         }
         let _ = admission;
         Ok(())
@@ -929,15 +979,17 @@ impl WorkspaceRuntime {
     {
         let probe = self.probe_now().await;
         if probe.lock_held || probe.error.is_some() {
-            return Err(WorkspaceBusy::flushing(
+            return Err(WorkspaceBusy::flushing_with_retry(
                 &self.workspace,
                 Some(admission.epoch),
+                self.activation_retry_ms(),
             ));
         }
         if !self.lock_state().git_active.is_empty() {
-            return Err(WorkspaceBusy::flushing(
+            return Err(WorkspaceBusy::flushing_with_retry(
                 &self.workspace,
                 Some(admission.epoch),
+                self.activation_retry_ms(),
             ));
         }
 
@@ -948,9 +1000,10 @@ impl WorkspaceRuntime {
                     "engram-mcp: activation failed for {}: {message}",
                     self.workspace
                 );
-                return Err(WorkspaceBusy::flushing(
+                return Err(WorkspaceBusy::flushing_with_retry(
                     &self.workspace,
                     Some(admission.epoch),
+                    self.activation_retry_ms(),
                 ));
             }
             Err(_) => {
@@ -958,9 +1011,10 @@ impl WorkspaceRuntime {
                     "engram-mcp: activation deadline expired for {}",
                     self.workspace
                 );
-                return Err(WorkspaceBusy::flushing(
+                return Err(WorkspaceBusy::flushing_with_retry(
                     &self.workspace,
                     Some(admission.epoch),
+                    self.activation_retry_ms(),
                 ));
             }
         }
@@ -970,7 +1024,11 @@ impl WorkspaceRuntime {
             let mut state = self.lock_state();
             if state.epoch != admission.epoch || !state.git_active.is_empty() {
                 state.state = WorkspacePhase::Flushing;
-                return Err(WorkspaceBusy::flushing(&self.workspace, Some(state.epoch)));
+                return Err(WorkspaceBusy::flushing_with_retry(
+                    &self.workspace,
+                    Some(state.epoch),
+                    self.activation_retry_ms(),
+                ));
             }
             // A planned supervisor recycle increments the generation while the
             // old process is torn down; bind the proof to the replacement.
@@ -983,9 +1041,10 @@ impl WorkspaceRuntime {
             || settled.head != probe.head
             || settled.fingerprint != probe.fingerprint
         {
-            return Err(WorkspaceBusy::flushing(
+            return Err(WorkspaceBusy::flushing_with_retry(
                 &self.workspace,
                 Some(admission.epoch),
+                self.activation_retry_ms(),
             ));
         }
 
@@ -996,7 +1055,11 @@ impl WorkspaceRuntime {
                 || !state.git_active.is_empty()
             {
                 state.state = WorkspacePhase::Flushing;
-                return Err(WorkspaceBusy::flushing(&self.workspace, Some(state.epoch)));
+                return Err(WorkspaceBusy::flushing_with_retry(
+                    &self.workspace,
+                    Some(state.epoch),
+                    self.activation_retry_ms(),
+                ));
             }
             state.state = WorkspacePhase::Ready;
             state.activated_epoch = admission.epoch;
@@ -1019,13 +1082,19 @@ impl WorkspaceRuntime {
             let mut state = self.lock_state();
             if !Self::is_ready_for(&state, admission) {
                 state.state = WorkspacePhase::Flushing;
-                return Err(WorkspaceBusy::flushing(&self.workspace, Some(state.epoch)));
+                return Err(WorkspaceBusy::flushing_with_retry(
+                    &self.workspace,
+                    Some(state.epoch),
+                    self.activation_retry_ms(),
+                ));
             }
         }
         let Some(barrier) = self.barrier.clone() else {
             return Ok(BarrierGuard::none());
         };
         let timeout = self.barrier_timeout;
+        // Barrier waits are bounded by barrier_timeout (seconds, not the
+        // activation budget); the 1s floor is an honest immediate retry.
         let guard = tokio::task::spawn_blocking(move || barrier.acquire_shared(timeout))
             .await
             .map_err(|_| WorkspaceBusy::flushing(&self.workspace, Some(admission.epoch)))?
@@ -1035,7 +1104,11 @@ impl WorkspaceRuntime {
             let mut state = self.lock_state();
             if !Self::is_ready_for(&state, admission) {
                 state.state = WorkspacePhase::Flushing;
-                return Err(WorkspaceBusy::flushing(&self.workspace, Some(state.epoch)));
+                return Err(WorkspaceBusy::flushing_with_retry(
+                    &self.workspace,
+                    Some(state.epoch),
+                    self.activation_retry_ms(),
+                ));
             }
         }
         let barrier_probe = self.probe_now().await;
@@ -1044,16 +1117,21 @@ impl WorkspaceRuntime {
             || barrier_probe.head != admission.probe.head
             || barrier_probe.fingerprint != admission.probe.fingerprint
         {
-            return Err(WorkspaceBusy::flushing(
+            return Err(WorkspaceBusy::flushing_with_retry(
                 &self.workspace,
                 Some(admission.epoch),
+                self.activation_retry_ms(),
             ));
         }
         {
             let mut state = self.lock_state();
             if !Self::is_ready_for(&state, admission) {
                 state.state = WorkspacePhase::Flushing;
-                return Err(WorkspaceBusy::flushing(&self.workspace, Some(state.epoch)));
+                return Err(WorkspaceBusy::flushing_with_retry(
+                    &self.workspace,
+                    Some(state.epoch),
+                    self.activation_retry_ms(),
+                ));
             }
         }
         Ok(guard)
@@ -1076,6 +1154,8 @@ impl WorkspaceRuntime {
         read_only: bool,
     ) -> Result<(), WorkspaceBusy> {
         // Apply events queued while the call ran before accepting the result.
+        // Spool I/O failure: immediate retry is the right cadence; the 1s
+        // floor is honest here.
         self.drain_spool()
             .map_err(|_| WorkspaceBusy::flushing(&self.workspace, Some(self.epoch())))?;
         let post = self.probe_now().await;
@@ -1098,7 +1178,11 @@ impl WorkspaceRuntime {
             return Ok(());
         }
         if read_only {
-            Err(WorkspaceBusy::flushing(&self.workspace, Some(epoch)))
+            Err(WorkspaceBusy::flushing_with_retry(
+                &self.workspace,
+                Some(epoch),
+                self.activation_retry_ms(),
+            ))
         } else {
             Err(WorkspaceBusy::outcome_unknown(&self.workspace, Some(epoch)))
         }
@@ -1863,7 +1947,10 @@ mod tests {
         let _held = runtime.gate.clone().lock_owned().await;
         let error = runtime.admit().await.unwrap_err();
         assert_eq!(error.kind, ErrorKind::WorkspaceFlushing);
-        assert_eq!(error.retry_after_ms, Some(1_000));
+        // The retry budget is the queue timeout the caller just waited out
+        // (the runtime() helper sets queue_timeout_s = 0.1), not the 1s floor:
+        // a client that already queued must not be told to retry immediately.
+        assert_eq!(error.retry_after_ms, Some(100));
     }
 
     #[tokio::test]
@@ -1879,6 +1966,129 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind, ErrorKind::WorkspaceFlushing);
         assert_eq!(runtime.phase(), WorkspacePhase::Flushing);
+    }
+
+    #[tokio::test]
+    async fn activation_failure_carries_activation_budget() {
+        // The default runtime uses ACTIVATION_DEADLINE (20s): a prepare
+        // failure must advertise that recovery floor, not the 1s floor, so a
+        // client's retry cadence matches the restart it must wait out.
+        let runtime = runtime(Arc::new(ScriptedProbe::new(vec![
+            probe("a", false),
+            probe("a", false),
+        ])));
+        let mut admission = runtime.admit().await.unwrap();
+        let error = runtime
+            .ensure_ready(&mut admission, async { Err("restart unavailable".into()) })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.retry_after_ms,
+            Some(ACTIVATION_DEADLINE.as_millis() as u64)
+        );
+
+        // Deadline expiry (the long-warmup timeout) advertises the same
+        // budget: recovery is a fresh activation either way. Uses a tiny
+        // deadline so the timeout fires in milliseconds, not 20 wall seconds.
+        let expired = WorkspaceRuntime::new(
+            "/tmp/ws",
+            Arc::new(ScriptedProbe::new(vec![
+                probe("a", false),
+                probe("a", false),
+            ])),
+            WorkspaceRuntimeConfig {
+                queue_timeout_s: 0.1,
+                activation_deadline_s: 0.05,
+                ..Default::default()
+            },
+        );
+        let mut admission = expired.admit().await.unwrap();
+        let error = expired
+            .ensure_ready(&mut admission, async {
+                tokio::time::sleep(ACTIVATION_DEADLINE * 2).await;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.retry_after_ms, Some(50));
+    }
+
+    #[tokio::test]
+    async fn write_barrier_cas_failure_carries_activation_budget() {
+        // A state change between admission and the write barrier must
+        // advertise the activation budget: the caller's recovery is a fresh
+        // activation, not a 1s immediate retry.
+        let barrier_dir = std::env::temp_dir().join(format!(
+            "engram-344-barrier-budget-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&barrier_dir).unwrap();
+        let runtime = WorkspaceRuntime::new(
+            "/tmp/ws",
+            Arc::new(ScriptedProbe::new(vec![
+                probe("a", false),
+                probe("a", false),
+                probe("a", false),
+            ])),
+            WorkspaceRuntimeConfig {
+                queue_timeout_s: 0.1,
+                barrier_dir: Some(barrier_dir.clone()),
+                ..Default::default()
+            },
+        );
+        let mut admission = runtime.admit().await.unwrap();
+        runtime
+            .ensure_ready(&mut admission, async { Ok(()) })
+            .await
+            .unwrap();
+        // An invalidation lands between readiness and the barrier: the CAS
+        // fails and the flushing error carries the activation budget.
+        runtime
+            .apply_event(&json!({
+                "phase": "begin",
+                "transaction_id": "t1",
+            }))
+            .unwrap();
+        let error = runtime
+            .acquire_write_barrier(&mut admission)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::WorkspaceFlushing);
+        assert_eq!(
+            error.retry_after_ms,
+            Some(ACTIVATION_DEADLINE.as_millis() as u64)
+        );
+        let _ = fs::remove_dir_all(&barrier_dir);
+    }
+
+    #[tokio::test]
+    async fn ensure_ready_with_an_active_git_transaction_carries_activation_budget() {
+        let runtime = runtime(Arc::new(ScriptedProbe::new(vec![
+            probe("a", false),
+            probe("a", false),
+        ])));
+        let mut admission = runtime.admit().await.unwrap();
+        runtime
+            .apply_event(&json!({
+                "phase": "begin",
+                "transaction_id": "t1",
+            }))
+            .unwrap();
+        // An active git transaction blocks activation; the flushing error
+        // carries the activation budget.
+        let error = runtime
+            .ensure_ready(&mut admission, async { Ok(()) })
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::WorkspaceFlushing);
+        assert_eq!(
+            error.retry_after_ms,
+            Some(ACTIVATION_DEADLINE.as_millis() as u64)
+        );
     }
 
     #[tokio::test]

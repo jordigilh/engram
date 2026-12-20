@@ -104,7 +104,7 @@ impl TypedError {
         if let Some(retry_after_ms) = self.retry_after_ms {
             message.push_str(&format!(
                 "; retry in {}s",
-                std::cmp::max(1, retry_after_ms / 1000)
+                std::cmp::max(1, retry_after_ms.div_ceil(1000))
             ));
         }
         message
@@ -162,7 +162,7 @@ impl TypedError {
             if let Some(retry_after_ms) = self.retry_after_ms {
                 headers.push((
                     "Retry-After",
-                    std::cmp::max(1, retry_after_ms / 1000).to_string(),
+                    std::cmp::max(1, retry_after_ms.div_ceil(1000)).to_string(),
                 ));
             }
         }
@@ -188,11 +188,25 @@ mod tests {
         assert_eq!(payload["error"]["data"]["retryable"], true);
         assert_eq!(
             payload["error"]["message"],
-            "workspace_flushing: /ws; retry in 1s"
+            "workspace_flushing: /ws; retry in 2s"
         );
         let headers = busy.headers();
         assert!(headers.contains(&("X-Engram-Error", "workspace_flushing".into())));
-        assert!(headers.contains(&("Retry-After", "1".into())));
+        assert!(headers.contains(&("Retry-After", "2".into())));
+    }
+
+    #[test]
+    fn retry_after_rounds_up_across_message_and_header() {
+        // 20500ms must advertise 21s in both the message text and the
+        // Retry-After header: a floor would have a header-only client retry
+        // 500ms before the budget ends.
+        let busy = TypedError::flushing().with_retry_after_ms(20_500);
+        assert!(busy.message().ends_with("retry in 21s"));
+        assert!(busy.headers().contains(&("Retry-After", "21".to_string())));
+        // Sub-second budgets keep the one-second floor.
+        let floor = TypedError::flushing().with_retry_after_ms(500);
+        assert!(floor.message().ends_with("retry in 1s"));
+        assert!(floor.headers().contains(&("Retry-After", "1".to_string())));
     }
 
     #[test]

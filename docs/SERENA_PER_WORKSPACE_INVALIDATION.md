@@ -191,7 +191,10 @@ through to its `Retry-After` header.
 endpoints require a token read from a deployment file with restricted
 permissions; non-loopback binds are refused. The registry is routing, not caller
 authentication; multi-user deployments must front `/mcp` with an authenticating
-proxy.
+proxy. The refused-eviction retry budget is computed across the shared
+supervisor pool, so in a multi-user deployment it is a cross-user
+activity-timing signal; such deployments should quantize or suppress
+incumbent-derived budgets.
 
 ### 3.5 Hook retirement
 

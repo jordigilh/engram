@@ -2014,6 +2014,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn write_barrier_cas_failure_carries_activation_budget() {
+        // A state change between admission and the write barrier must
+        // advertise the activation budget: the caller's recovery is a fresh
+        // activation, not a 1s immediate retry.
+        let barrier_dir = std::env::temp_dir().join(format!(
+            "engram-344-barrier-budget-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&barrier_dir).unwrap();
+        let runtime = WorkspaceRuntime::new(
+            "/tmp/ws",
+            Arc::new(ScriptedProbe::new(vec![
+                probe("a", false),
+                probe("a", false),
+                probe("a", false),
+            ])),
+            WorkspaceRuntimeConfig {
+                queue_timeout_s: 0.1,
+                barrier_dir: Some(barrier_dir.clone()),
+                ..Default::default()
+            },
+        );
+        let mut admission = runtime.admit().await.unwrap();
+        runtime
+            .ensure_ready(&mut admission, async { Ok(()) })
+            .await
+            .unwrap();
+        // An invalidation lands between readiness and the barrier: the CAS
+        // fails and the flushing error carries the activation budget.
+        runtime
+            .apply_event(&json!({
+                "phase": "begin",
+                "transaction_id": "t1",
+            }))
+            .unwrap();
+        let error = runtime
+            .acquire_write_barrier(&mut admission)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::WorkspaceFlushing);
+        assert_eq!(
+            error.retry_after_ms,
+            Some(ACTIVATION_DEADLINE.as_millis() as u64)
+        );
+        let _ = fs::remove_dir_all(&barrier_dir);
+    }
+
+    #[tokio::test]
+    async fn ensure_ready_with_an_active_git_transaction_carries_activation_budget() {
+        let runtime = runtime(Arc::new(ScriptedProbe::new(vec![
+            probe("a", false),
+            probe("a", false),
+        ])));
+        let mut admission = runtime.admit().await.unwrap();
+        runtime
+            .apply_event(&json!({
+                "phase": "begin",
+                "transaction_id": "t1",
+            }))
+            .unwrap();
+        // An active git transaction blocks activation; the flushing error
+        // carries the activation budget.
+        let error = runtime
+            .ensure_ready(&mut admission, async { Ok(()) })
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::WorkspaceFlushing);
+        assert_eq!(
+            error.retry_after_ms,
+            Some(ACTIVATION_DEADLINE.as_millis() as u64)
+        );
+    }
+
+    #[tokio::test]
     async fn runtime_loss_fences_the_next_generation() {
         let runtime = runtime(Arc::new(ScriptedProbe::new(vec![probe("a", false)])));
         runtime.runtime_lost();

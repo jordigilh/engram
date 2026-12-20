@@ -1364,10 +1364,19 @@ impl SerenaSupervisor {
                     }
                 }
                 if !reclaimed.is_empty() {
-                    // Await the retire before the loop retries port
-                    // allocation, keeping port reuse deterministic.
+                    // Start every entry's cleanup before the first await:
+                    // spawn_retire spawns its task eagerly, so all
+                    // terminations and port releases are in flight before
+                    // this future can be cancelled between awaits. A
+                    // cancellation here abandons the wait, never the
+                    // cleanup. Awaiting the handles before the loop retry
+                    // keeps port reuse deterministic.
+                    let mut handles = Vec::with_capacity(reclaimed.len());
                     for entry in reclaimed {
-                        let _ = spawn_retire(Arc::clone(&self.state), entry).await;
+                        handles.push(spawn_retire(Arc::clone(&self.state), entry));
+                    }
+                    for handle in handles {
+                        let _ = handle.await;
                     }
                     continue;
                 }
@@ -3801,6 +3810,124 @@ mod tests {
         // Once the lease drains, the pre-pass reclaims the dead slot.
         let beta = supervisor.ensure("/workspace/beta").await.unwrap();
         assert_eq!(beta, alpha);
+    }
+
+    struct ExitedOnFlagBlockingProcess {
+        pid: u32,
+        exited: Arc<AtomicBool>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Semaphore>,
+        terminated: Arc<StdMutex<Vec<u32>>>,
+    }
+
+    #[async_trait]
+    impl ManagedProcess for ExitedOnFlagBlockingProcess {
+        fn pid(&self) -> u32 {
+            self.pid
+        }
+
+        fn has_exited(&mut self) -> bool {
+            self.exited.load(Ordering::SeqCst)
+        }
+
+        async fn terminate(&mut self) {
+            self.entered.notify_one();
+            let _permit = self.release.acquire().await.unwrap();
+            self.terminated.lock().unwrap().push(self.pid);
+        }
+    }
+
+    struct ExitedOnFlagBlockingLauncher {
+        next_pid: AtomicU32,
+        flags: StdMutex<Vec<Arc<AtomicBool>>>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Semaphore>,
+        terminated: Arc<StdMutex<Vec<u32>>>,
+    }
+
+    #[async_trait]
+    impl ProcessLauncher for ExitedOnFlagBlockingLauncher {
+        async fn launch(&self, _spec: LaunchSpec) -> Result<Box<dyn ManagedProcess>, String> {
+            let exited = Arc::new(AtomicBool::new(false));
+            self.flags.lock().unwrap().push(Arc::clone(&exited));
+            Ok(Box::new(ExitedOnFlagBlockingProcess {
+                pid: self.next_pid.fetch_add(1, Ordering::SeqCst),
+                exited,
+                entered: Arc::clone(&self.entered),
+                release: Arc::clone(&self.release),
+                terminated: Arc::clone(&self.terminated),
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_pre_pass_still_retires_every_reclaimed_entry() {
+        // Cancellation between retirements must not leak port reservations
+        // or skip cleanup: every removed entry's retire task is started
+        // before the first await.
+        let launcher = Arc::new(ExitedOnFlagBlockingLauncher {
+            next_pid: AtomicU32::new(900),
+            flags: StdMutex::new(Vec::new()),
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Semaphore::new(0)),
+            terminated: Arc::new(StdMutex::new(Vec::new())),
+        });
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.max_processes = Some(2);
+        settings.lru_min_age_s = 100.0;
+        let supervisor = Arc::new(supervised(&settings, launcher.clone(), probe, clock));
+
+        supervisor.ensure("/workspace/alpha").await.unwrap();
+        supervisor.ensure("/workspace/beta").await.unwrap();
+        // Both children "exit" while young; their retirements block on the
+        // release semaphore.
+        for flag in launcher.flags.lock().unwrap().iter() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        let pending = Arc::clone(&supervisor);
+        let handle = tokio::spawn(async move { pending.ensure("/workspace/gamma").await });
+        // The first retirement has started and is blocked.
+        launcher.entered.notified().await;
+        // Cancel the newcomer mid-retirement.
+        handle.abort();
+        let _ = handle.await;
+        // Release both blocked terminations: with the eager-start fix both
+        // detached tasks run to completion and release both ports. Without
+        // it, only the first entry was ever handed to spawn_retire.
+        launcher.release.add_permits(2);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if launcher.terminated.lock().unwrap().len() == 2 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "retire tasks did not complete after cancellation"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let terminated = launcher.terminated.lock().unwrap().clone();
+        assert!(
+            terminated.contains(&900),
+            "first entry retired: {terminated:?}"
+        );
+        assert!(
+            terminated.contains(&901),
+            "second entry retired: {terminated:?}"
+        );
+        {
+            let state = supervisor.state.lock().await;
+            assert!(
+                state.reserved_ports.is_empty(),
+                "cancellation leaked a port reservation"
+            );
+        }
+        // The reclaimed slots are usable again.
+        supervisor.ensure("/workspace/gamma").await.unwrap();
+        supervisor.ensure("/workspace/delta").await.unwrap();
     }
 
     #[tokio::test]

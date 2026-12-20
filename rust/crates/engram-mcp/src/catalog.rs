@@ -376,6 +376,45 @@ fn shell_quote(value: &str) -> String {
 /// upstream schema.
 const ZVEC_FRESHNESS_TOOLS: [&str; 1] = ["zvec_grep_search"];
 
+/// Union list fields of `zvec_grep_search` whose served schema is
+/// `anyOf: string | array` (`GlobListInput`, `QueryListInput`,
+/// `PathListInput`). Clients affected by anomalyco/opencode#74048 send
+/// these as JSON-stringified strings; issue #350 decodes them back to
+/// arrays before the gateway forwards the call.
+const ZVEC_UNION_LIST_FIELDS: [&str; 11] = [
+    "globs",
+    "fts",
+    "queries",
+    "vector",
+    "categories",
+    "fileTypes",
+    "formats",
+    "insensitiveGlobs",
+    "excludedCategories",
+    "excludedFileTypes",
+    "excludedFormats",
+];
+
+/// Decode JSON-stringified container arguments for the union list fields
+/// (#350). Container-only: a string is replaced only when it parses as a
+/// JSON array; scalar-decoding or non-JSON strings (e.g. the glob
+/// `"[a-z]*.rs"`) pass through untouched. Parse failure is silent — no log
+/// line per call. Already-array values and fields outside the list (e.g.
+/// the array-only `symbolTypes`) are never touched.
+fn decode_stringified_list_arguments(object: &mut Map<String, Value>) {
+    for field in ZVEC_UNION_LIST_FIELDS {
+        let decoded = match object.get(field) {
+            Some(Value::String(text)) if text.trim_start().starts_with('[') => {
+                serde_json::from_str::<Value>(text).ok()
+            }
+            _ => None,
+        };
+        if let Some(Value::Array(items)) = decoded {
+            object.insert(field.into(), Value::Array(items));
+        }
+    }
+}
+
 /// Marker for the gateway's managed freshness wait expiry. Keeping it stable
 /// lets agents and tests recognize the retryable condition without parsing the
 /// upstream zvec error.
@@ -414,6 +453,9 @@ pub fn managed_freshness_timeout_text() -> String {
 ///
 /// Explicit non-null values always win; `null` is treated as absent.
 /// Graph, lifecycle, and other tools receive the caller's arguments unchanged.
+///
+/// Before the freshness defaults, JSON-stringified union list arguments
+/// (anomalyco/opencode#74048) are decoded back to arrays (#350).
 pub fn managed_zvec_arguments(raw_name: &str, arguments: Value) -> Value {
     if !ZVEC_FRESHNESS_TOOLS.contains(&raw_name) {
         return arguments;
@@ -426,6 +468,7 @@ pub fn managed_zvec_arguments(raw_name: &str, arguments: Value) -> Value {
             object
         }
     };
+    decode_stringified_list_arguments(&mut object);
     let freshness_absent = matches!(object.get("freshness"), None | Some(Value::Null));
     if freshness_absent {
         object.insert("freshness".into(), Value::String("wait_for_fresh".into()));
@@ -713,6 +756,121 @@ mod tests {
 
         let mut absent = build_catalog(vec![("zg".into(), vec![tool("zvec_grep_search")])]);
         assert!(inject_search_for_pattern(&mut absent).is_none());
+    }
+
+    #[test]
+    fn stringified_union_list_arguments_decode_back_to_arrays() {
+        // The bug case (anomalyco/opencode#74048): an array arrives as a
+        // JSON string and must reach the daemon as a real array.
+        let updated = managed_zvec_arguments(
+            "zvec_grep_search",
+            json!({
+                "root": "/w",
+                "globs": "[\"src/**/*.rs\", \"!target/**\"]",
+                "queries": "[\"how does the allocator work\"]",
+            }),
+        );
+        assert_eq!(updated["globs"], json!(["src/**/*.rs", "!target/**"]));
+        assert_eq!(updated["queries"], json!(["how does the allocator work"]));
+        // Freshness injection still fires alongside the decode (#350).
+        assert_eq!(updated["freshness"], "wait_for_fresh");
+        assert_eq!(updated["autoUpdate"], true);
+    }
+
+    #[test]
+    fn stringified_typed_rule_objects_decode_back_to_arrays() {
+        // GlobListInput's array-of-objects branch (GlobInput rules).
+        let updated = managed_zvec_arguments(
+            "zvec_grep_search",
+            json!({"root": "/w", "globs": "[{\"pattern\": \"*.RS\", \"caseInsensitive\": true}]"}),
+        );
+        assert_eq!(
+            updated["globs"],
+            json!([{ "pattern": "*.RS", "caseInsensitive": true }])
+        );
+    }
+
+    #[test]
+    fn already_array_union_list_arguments_pass_through_unchanged() {
+        let arguments = json!({"root": "/w", "globs": ["a.rs"], "fts": ["needle"]});
+        let updated = managed_zvec_arguments("zvec_grep_search", arguments.clone());
+        assert_eq!(updated["globs"], json!(["a.rs"]));
+        assert_eq!(updated["fts"], json!(["needle"]));
+    }
+
+    #[test]
+    fn non_json_and_scalar_decoding_strings_pass_through_untouched() {
+        // Character-class glob (not valid JSON), plain glob, scalar-decoding
+        // strings, empty string: all untouched.
+        for untouched in ["[a-z]*.rs", "src/**/*.rs", "42", "true", ""] {
+            let updated = managed_zvec_arguments(
+                "zvec_grep_search",
+                json!({"root": "/w", "globs": untouched}),
+            );
+            assert_eq!(updated["globs"], untouched);
+        }
+    }
+
+    #[test]
+    fn empty_array_and_whitespace_padded_and_unicode_escape_strings_decode() {
+        let empty =
+            managed_zvec_arguments("zvec_grep_search", json!({"root": "/w", "globs": "[]"}));
+        assert_eq!(empty["globs"], json!([]));
+
+        let padded = managed_zvec_arguments(
+            "zvec_grep_search",
+            json!({"root": "/w", "globs": " [\"a.rs\"] "}),
+        );
+        assert_eq!(padded["globs"], json!(["a.rs"]));
+
+        let unicode = managed_zvec_arguments(
+            "zvec_grep_search",
+            json!({"root": "/w", "fts": "[\"caf\\u00e9\"]"}),
+        );
+        assert_eq!(unicode["fts"], json!(["café"]));
+    }
+
+    #[test]
+    fn double_encoded_stringified_array_decodes_once_and_passes_through() {
+        // A string whose JSON decode is a string (not an array) is forwarded
+        // as-is; single-decode behavior is deliberate so a future maintainer
+        // does not turn it into a decode loop. The value below is the
+        // stringified form of the STRING "[\"a.rs\"]" — a double encoding of
+        // the original array.
+        let double = "\"[\\\"a.rs\\\"]\"";
+        let updated =
+            managed_zvec_arguments("zvec_grep_search", json!({"root": "/w", "globs": double}));
+        assert_eq!(updated["globs"], double);
+    }
+
+    #[test]
+    fn decode_is_idempotent_on_its_own_output() {
+        let once = managed_zvec_arguments(
+            "zvec_grep_search",
+            json!({"root": "/w", "globs": "[\"a.rs\"]"}),
+        );
+        let twice = managed_zvec_arguments("zvec_grep_search", once.clone());
+        assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn array_only_fields_and_absent_null_or_typed_fields_are_untouched() {
+        // symbolTypes is array-only (not a union field): a stringified value
+        // must NOT be decoded — pins the mitigation boundary.
+        let updated = managed_zvec_arguments(
+            "zvec_grep_search",
+            json!({"root": "/w", "symbolTypes": "[\"function\"]", "globs": null, "fts": 7}),
+        );
+        assert_eq!(updated["symbolTypes"], "[\"function\"]");
+        assert_eq!(updated["globs"], Value::Null);
+        assert_eq!(updated["fts"], 7);
+    }
+
+    #[test]
+    fn non_search_tools_do_not_receive_decoding() {
+        let arguments = json!({"root": "/w", "globs": "[\"a.rs\"]"});
+        let forwarded = managed_zvec_arguments("zvec_grep_rg", arguments.clone());
+        assert_eq!(forwarded, arguments);
     }
 
     #[test]

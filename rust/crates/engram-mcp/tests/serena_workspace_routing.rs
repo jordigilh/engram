@@ -2065,6 +2065,59 @@ async fn admin_busy_response_passes_retry_budget() {
 }
 
 #[tokio::test]
+async fn admin_retry_budget_rounds_up_to_whole_seconds() {
+    let alpha = temp_dir("admin-retry-ceil");
+    let mut spec = admin_freshness_spec(&alpha, next_test_port());
+    // 20.5s deadline: floor and ceil disagree (20 vs 21), so this pins the
+    // round-up on the admin surface, not just an exact multiple.
+    spec.freshness.activation_deadline_s = 20.5;
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let supervisor = Arc::new(
+        SerenaSupervisor::new(
+            &spec,
+            launcher,
+            Arc::new(McpInitializeProbe::new()),
+            Arc::new(SystemClock),
+        )
+        .unwrap(),
+    );
+    let adapter: Arc<dyn engram_mcp::BackendAdapter> = Arc::new(
+        SerenaWorkspaceAdapter::with_supervisor(&spec, Arc::clone(&supervisor), 5.0).unwrap(),
+    );
+    let audit_dir = plain_temp_dir("admin-retry-ceil-audit");
+    let audit = Arc::new(AuditLog::new(audit_dir.join("audit.jsonl")));
+    let app = router_with_admin(
+        [Project::with_backends(
+            "family",
+            vec![("serena".into(), adapter)],
+        )],
+        SessionPolicy::Optional,
+        OriginPolicy::default(),
+        AdminConfig {
+            token: Some("secret".into()),
+            audit: Some(Arc::clone(&audit)),
+        },
+    );
+
+    let git_lock = alpha.join(".git/index.lock");
+    std::fs::write(&git_lock, "").unwrap();
+    let (status, headers, _payload) = admin_post_with_headers(
+        &app,
+        "/admin/recover",
+        Some("secret"),
+        json!({
+            "workspace": alpha.to_string_lossy(),
+            "reason": "operator",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers["retry-after"], "21");
+    std::fs::remove_file(&git_lock).unwrap();
+    supervisor.stop().await;
+}
+
+#[tokio::test]
 async fn admin_recovery_without_freshness_is_rejected_and_audited() {
     let alpha = temp_dir("admin-no-freshness");
     let spec = specification(std::slice::from_ref(&alpha), next_test_port());

@@ -496,9 +496,11 @@ fn admin_busy_response(kind: crate::error::ErrorKind, retry_after_ms: Option<u64
     }
     if kind.sends_retry_after() {
         // Mirror the JSON-RPC surface's seconds conversion (error.rs) so the
-        // header and data.retry_after_ms always agree; a budget-less kind
-        // keeps the immediate-retry floor.
-        let seconds = retry_after_ms.map(|ms| (ms / 1_000).max(1)).unwrap_or(1);
+        // header and data.retry_after_ms agree under the same rounding; a
+        // budget-less kind keeps the immediate-retry floor.
+        let seconds = retry_after_ms
+            .map(|ms| ms.div_ceil(1_000).max(1))
+            .unwrap_or(1);
         if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
             response.headers_mut().insert(header::RETRY_AFTER, value);
         }

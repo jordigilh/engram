@@ -331,13 +331,15 @@ Landed:
   `allowed_roots`, `port_base`, `idle_ttl_s`, `max_processes`, and the readiness
   and liveness timings. Under `max_processes` pressure the supervisor evicts
   only entries idle for at least `lru_min_age_s` (default 900s); a younger
-  entry is protected — evicting it would force a full restart + language-
-  server warmup on the session's next call (the issue-#344 thrash cycle) —
-  and when every idle entry is younger, eviction is refused: the caller gets
-  `Starting`, surfaced as a typed busy error whose retry budget is the
-  activation deadline. This is best-effort mitigation: a working set larger
-  than `max_processes` whose members never age past the threshold sheds
-  newcomers rather than thrashing incumbents.
+  **live** entry is protected — evicting it would force a full restart +
+  language-server warmup on the session's next call (the issue-#344 thrash
+  cycle) — and when every live idle entry is younger, eviction of a live
+  entry is refused: the caller gets `Starting`, surfaced as a typed busy
+  error whose retry budget is the activation deadline. Exited entries are
+  reclaimed before the victim search regardless of age (a dead process's
+  slot is never worth keeping). This is best-effort mitigation: a working
+  set larger than `max_processes` whose members never age past the
+  threshold sheds newcomers rather than thrashing incumbents.
   The gateway authorizes exact roots and registered
   linked Git worktrees (403 denial, typed `workspace_auth_timeout`), binds a
   downstream session to one workspace (409 conflict), serializes

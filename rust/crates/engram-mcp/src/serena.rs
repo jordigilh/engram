@@ -1329,21 +1329,66 @@ impl SerenaSupervisor {
                 let _ = spawn_retire(Arc::clone(&self.state), entry).await;
                 continue;
             }
+
+            // A cap-pressure newcomer must not be stalled by another
+            // workspace's exited-but-not-yet-swept entry: the age-gated
+            // victim search below would skip it while it is young, even
+            // though its process is gone and its slot is dead weight.
+            // Reclaim exited idle entries first (mirroring the fast-path
+            // reclaim above: remove + reserve the port, never touching
+            // state.retiring), then re-run the loop so the cap pressure is
+            // re-evaluated with fresh counts before any live incumbent is
+            // considered as a victim. The freed slot is usable by the next
+            // loop pass because spawn_retire is awaited (releasing the port
+            // reservation) before the retry, below.
+            // `has_exited` is a non-blocking try_wait, so calling it per
+            // entry here is safe under the state lock, unlike the socket
+            // liveness probe which must never run while holding it.
+            if let Some(max) = self.max_processes {
+                let mut reclaimed: Vec<Entry> = Vec::new();
+                {
+                    let mut state = self.state.lock().await;
+                    if state.processes.len() + state.starting + state.retiring.len() >= max {
+                        let mut exited: Vec<String> = Vec::new();
+                        for (key, entry) in state.processes.iter_mut() {
+                            if entry.in_flight == 0 && entry.process.has_exited() {
+                                exited.push(key.clone());
+                            }
+                        }
+                        for key in exited {
+                            if let Some(entry) = state.processes.remove(&key) {
+                                state.reserved_ports.insert(entry.port);
+                                reclaimed.push(entry);
+                            }
+                        }
+                    }
+                }
+                if !reclaimed.is_empty() {
+                    // Await the retire before the loop retries port
+                    // allocation, keeping port reuse deterministic.
+                    for entry in reclaimed {
+                        let _ = spawn_retire(Arc::clone(&self.state), entry).await;
+                    }
+                    continue;
+                }
+            }
             break;
         }
 
         let mut state = self.state.lock().await;
         let victim = match self.max_processes {
             Some(max) if state.processes.len() + state.starting + state.retiring.len() >= max => {
-                // Evict only an idle entry that has been unused for at least
-                // lru_min_age_s. A younger entry belongs to a session that was
-                // served recently: evicting it forces a full restart +
-                // language-server warmup on its next call, which is the thrash
-                // cycle issue #344 diagnosed. When every idle entry is younger
-                // than the threshold, refuse instead and return Starting: the
-                // caller surfaces a typed busy error whose retry budget is the
-                // activation deadline, and an incumbent becomes evictable as
-                // soon as it ages past the threshold.
+                // Evict only an idle LIVE entry that has been unused for at
+                // least lru_min_age_s. A younger entry belongs to a session
+                // that was served recently: evicting it forces a full
+                // restart + language-server warmup on its next call, which
+                // is the thrash cycle issue #344 diagnosed. (Exited entries
+                // never reach this search: the pre-pass above already
+                // reclaimed them.) When every live idle entry is younger
+                // than the threshold, refuse instead and return Starting:
+                // the caller surfaces a typed busy error whose retry budget
+                // is the activation deadline, and an incumbent becomes
+                // evictable as soon as it ages past the threshold.
                 let now = self.clock.now();
                 let victim_key = state
                     .processes
@@ -3679,6 +3724,83 @@ mod tests {
         assert_eq!(gamma, alpha);
         assert_eq!(supervisor.endpoint("/workspace/alpha").await, None);
         assert_eq!(supervisor.endpoint("/workspace/beta").await, Some(beta));
+    }
+
+    #[tokio::test]
+    async fn a_newcomer_takes_the_slot_of_an_exited_young_entry_at_the_cap() {
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.max_processes = Some(1);
+        settings.lru_min_age_s = 100.0;
+        let supervisor = supervised(&settings, launcher.clone(), probe, clock.clone());
+
+        let alpha = supervisor.ensure("/workspace/alpha").await.unwrap();
+        // alpha's child exits while its entry is young and still counted
+        // toward the cap; the age guard alone would skip it until the
+        // watchdog sweep, leaving the newcomer blocked on Starting.
+        launcher.alive.lock().unwrap()[0].store(false, Ordering::SeqCst);
+        let beta = supervisor.ensure("/workspace/beta").await.unwrap();
+        // The pre-pass reclaims alpha's dead slot: the newcomer spawns, the
+        // retire is awaited before port allocation so the port is reused
+        // deterministically, and no live entry was evicted (there is none).
+        assert_eq!(beta, alpha);
+        assert!(launcher.terminated.lock().unwrap().contains(&100));
+        assert_eq!(supervisor.endpoint("/workspace/alpha").await, None);
+        assert_eq!(supervisor.process_count().await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_relieved_cap_does_not_evict_a_live_aged_incumbent() {
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.max_processes = Some(2);
+        settings.lru_min_age_s = 100.0;
+        let supervisor = supervised(&settings, launcher.clone(), probe, clock.clone());
+
+        let alpha = supervisor.ensure("/workspace/alpha").await.unwrap();
+        clock.advance(200.0);
+        // beta is young; alpha is aged and, being alive, would be the
+        // age-eligible victim if pressure were not relieved first.
+        let beta = supervisor.ensure("/workspace/beta").await.unwrap();
+        launcher.alive.lock().unwrap()[1].store(false, Ordering::SeqCst);
+        let gamma = supervisor.ensure("/workspace/gamma").await.unwrap();
+        // The pre-pass reclaims only beta's exited entry; the re-evaluated
+        // cap is relieved, so the live aged alpha is not evicted.
+        assert_eq!(gamma, beta);
+        assert_eq!(supervisor.endpoint("/workspace/alpha").await, Some(alpha));
+        assert_eq!(supervisor.endpoint("/workspace/beta").await, None);
+        assert!(launcher.terminated.lock().unwrap().contains(&101));
+    }
+
+    #[tokio::test]
+    async fn an_exited_entry_with_an_in_flight_lease_is_not_reclaimed() {
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.max_processes = Some(1);
+        settings.lru_min_age_s = 100.0;
+        let supervisor = supervised(&settings, launcher.clone(), probe, clock.clone());
+
+        let alpha = supervisor.ensure("/workspace/alpha").await.unwrap();
+        let (_url, lease) = supervisor.lease("/workspace/alpha").await.unwrap();
+        // The child exits while a caller still owns the endpoint: the
+        // pre-pass must not recycle the slot underneath the in-flight
+        // request, mirroring the fast path's protection.
+        launcher.alive.lock().unwrap()[0].store(false, Ordering::SeqCst);
+        let error = supervisor.ensure("/workspace/beta").await.unwrap_err();
+        assert!(matches!(error, SupervisorError::Starting));
+        drop(lease);
+        // Once the lease drains, the pre-pass reclaims the dead slot.
+        let beta = supervisor.ensure("/workspace/beta").await.unwrap();
+        assert_eq!(beta, alpha);
     }
 
     #[tokio::test]

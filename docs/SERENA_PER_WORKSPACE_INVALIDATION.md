@@ -334,8 +334,14 @@ Landed:
   **live** entry is protected — evicting it would force a full restart +
   language-server warmup on the session's next call (the issue-#344 thrash
   cycle) — and when every live idle entry is younger, eviction of a live
-  entry is refused: the caller gets `Starting`, surfaced as a typed busy
-  error whose retry budget is the activation deadline. Exited entries are
+  entry is refused: the caller gets `Starting`'s sibling error whose retry
+  budget is the oldest idle incumbent's remaining time to eligibility
+  (bounded by `lru_min_age_s`), not the activation deadline (issue #345).
+  That budget reflects the current oldest idle incumbent and can grow on
+  retry: an incumbent served in the meantime refreshes its `last_used` and
+  extends the newcomer's wait. When a slot is starting or retiring, plain
+  `Starting` (the spawn-budget wait) is the honest hint, since pressure may
+  relieve itself in milliseconds. Exited entries are
   reclaimed before the victim search regardless of age (a dead process's
   slot is never worth keeping). This is best-effort mitigation: a working
   set larger than `max_processes` whose members never age past the

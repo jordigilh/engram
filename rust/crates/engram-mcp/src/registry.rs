@@ -113,11 +113,13 @@ pub struct SerenaSupervisorSpec {
     /// be evicted under process-cap pressure. An entry served more recently
     /// than this is protected: evicting it would force a full restart +
     /// language-server warmup on the session's next call (the issue-#344
-    /// thrash cycle). When every idle entry is younger, eviction is refused
-    /// and the caller gets `Starting`, which surfaces as a typed busy error
-    /// whose retry budget is the activation deadline. Best-effort mitigation:
-    /// a working set larger than `max_processes` whose members never age past
-    /// this threshold will shed newcomers, not thrash incumbents.
+    /// thrash cycle). When every idle entry is younger, eviction of a live
+    /// entry is refused and the caller gets a typed busy error whose retry
+    /// budget is the oldest idle incumbent's remaining time to this
+    /// threshold (issue #345), not the activation deadline. Best-effort
+    /// mitigation: a working set larger than `max_processes` whose members
+    /// never age past this threshold will shed newcomers, not thrash
+    /// incumbents.
     pub lru_min_age_s: f64,
     pub max_processes: Option<usize>,
     pub ready_timeout_s: f64,

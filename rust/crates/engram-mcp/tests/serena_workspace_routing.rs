@@ -1615,6 +1615,75 @@ async fn an_empty_readiness_result_returns_typed_flushing() {
 }
 
 #[tokio::test]
+async fn refused_eviction_advertises_the_incumbent_age_budget() {
+    // Issue #345: a newcomer refused under the LRU min-age guard must
+    // surface the oldest idle incumbent's remaining time to eligibility
+    // (bounded by lru_min_age_s), not the ~20s spawn budget.
+    let alpha = temp_dir("refused-budget-a");
+    let beta = temp_dir("refused-budget-b");
+    let mut spec = specification(&[alpha.clone(), beta.clone()], next_test_port());
+    spec.freshness.spool_dir = Some(
+        plain_temp_dir("refused-budget-spool")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    spec.freshness.readiness_symbol = Some("Ready".into());
+    spec.max_processes = Some(1);
+    spec.lru_min_age_s = 50.0;
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let (app, supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
+    // Prewarm already occupies the single slot with alpha; serve one call so
+    // alpha's last_used is fresh.
+    let session_a = initialize(&app, "family", &alpha).await;
+    let _ = call_tool(
+        &app,
+        "family",
+        &session_a,
+        Some(&alpha),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    // Beta's first call takes the prepare path, whose lease is refused.
+    let session_b = initialize(&app, "family", &beta).await;
+    let (status, headers, payload) = call_tool(
+        &app,
+        "family",
+        &session_b,
+        Some(&beta),
+        2,
+        "find_symbol",
+        json!({"name_path_pattern": "Foo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{payload}");
+    assert_eq!(headers["x-engram-error"], "workspace_flushing");
+    assert_eq!(payload["error"]["data"]["kind"], "workspace_flushing");
+    let retry_after_ms = payload["error"]["data"]["retry_after_ms"]
+        .as_u64()
+        .expect("retry_after_ms present");
+    // SystemClock: alpha was served moments ago, so the budget is just
+    // under the 50s threshold. A 10s window keeps the assertion stable
+    // under CI scheduling while still proving the budget tracks the
+    // incumbent's remaining age rather than the 20s spawn budget.
+    assert!(
+        retry_after_ms > 40_000 && retry_after_ms <= 50_000,
+        "refused budget must track the incumbent's remaining age: {retry_after_ms}"
+    );
+    let header_seconds: u64 = headers["retry-after"]
+        .to_str()
+        .expect("retry-after header")
+        .parse()
+        .expect("retry-after seconds");
+    assert!(
+        (40..=50).contains(&header_seconds),
+        "header {header_seconds}s must match the budget"
+    );
+    supervisor.stop().await;
+}
+
+#[tokio::test]
 async fn a_readiness_tool_error_returns_typed_flushing() {
     let alpha = temp_dir("readiness-tool-error");
     let mut spec = specification(std::slice::from_ref(&alpha), next_test_port());

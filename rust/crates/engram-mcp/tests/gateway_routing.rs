@@ -822,6 +822,55 @@ async fn managed_zvec_search_gets_freshness_controls() {
 }
 
 #[tokio::test]
+async fn managed_zvec_search_decodes_stringified_union_lists_end_to_end() {
+    // Issue #350: a client affected by anomalyco/opencode#74048 sends the
+    // union list fields as JSON strings. The backend must receive real
+    // arrays, and the freshness defaults must still be injected alongside.
+    let (url, zg) = spawn_mock(MockConfig {
+        tools: vec![tool("zvec_grep_search")],
+        call_result: json!({"content": [], "isError": false}),
+        ..Default::default()
+    })
+    .await;
+    let adapter: Arc<dyn BackendAdapter> =
+        Arc::new(HttpRelayAdapter::new(&url, BTreeMap::new(), 5.0, false).unwrap());
+    let project = Project::with_backends("alpha", vec![("zg".into(), adapter)]);
+    project.prewarm().await;
+    let app = router([project]);
+    let session = initialize(&app, "alpha").await;
+
+    let (_, _) = call(
+        &app,
+        "/mcp/alpha",
+        Some(&session),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "zvec_grep_search",
+                "arguments": {
+                    "root": "/w",
+                    "globs": "[\"src/**/*.rs\"]",
+                    "queries": "[\"how does the allocator work\"]"
+                }
+            }
+        }),
+    )
+    .await;
+    let records = zg.records.lock().unwrap();
+    let routed = records
+        .iter()
+        .find(|record| record.method == "tools/call")
+        .expect("routed call");
+    let arguments = routed.arguments.as_ref().unwrap();
+    assert_eq!(arguments["globs"], json!(["src/**/*.rs"]));
+    assert_eq!(arguments["queries"], json!(["how does the allocator work"]));
+    assert_eq!(arguments["freshness"], "wait_for_fresh");
+    assert_eq!(arguments["autoUpdate"], true);
+}
+
+#[tokio::test]
 async fn managed_zvec_search_preserves_explicit_freshness_controls() {
     // #339: the gateway injects defaults only when the caller is silent.
     let (url, zg) = spawn_mock(MockConfig {

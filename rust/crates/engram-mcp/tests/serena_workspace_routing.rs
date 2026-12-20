@@ -429,6 +429,7 @@ fn specification(roots: &[std::path::PathBuf], port_base: u16) -> SerenaSupervis
         port_span: 20,
         auth_timeout_s: 5.0,
         idle_ttl_s: 1_800.0,
+        lru_min_age_s: engram_mcp::registry::SerenaSupervisorSpec::DEFAULT_LRU_MIN_AGE_S,
         max_processes: Some(3),
         ready_timeout_s: 5.0,
         liveness_timeout_s: 2.0,
@@ -549,6 +550,42 @@ async fn admin_post(
         serde_json::from_slice(&body).unwrap_or_else(|_| json!({}))
     };
     (status, payload)
+}
+
+/// Header-returning variant of `admin_post` for assertions on `Retry-After`.
+async fn admin_post_with_headers(
+    app: &Router,
+    route: &str,
+    token: Option<&str>,
+    body: Value,
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let mut request = axum::http::Request::builder()
+        .method("POST")
+        .uri(route)
+        .header("content-type", "application/json");
+    if let Some(token) = token {
+        request = request.header("x-engram-invalidation-token", token);
+    }
+    let response = app
+        .clone()
+        .oneshot(
+            request
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let payload = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&body).unwrap_or_else(|_| json!({}))
+    };
+    (status, headers, payload)
 }
 
 fn port_is_bindable_with_reuse(port: u16) -> bool {
@@ -1563,6 +1600,12 @@ async fn an_empty_readiness_result_returns_typed_flushing() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(headers["x-engram-error"], "workspace_flushing");
     assert_eq!(payload["error"]["data"]["kind"], "workspace_flushing");
+    // The retry budget is the floored activation deadline (default
+    // activation_deadline_s = 20s beats the spawn-budget floor of
+    // ready_timeout 5s + grace 5s + settle 0 + margin 5s), advertised in both
+    // the JSON data and the Retry-After header, in seconds.
+    assert_eq!(payload["error"]["data"]["retry_after_ms"], json!(20_000));
+    assert_eq!(headers["retry-after"], "20");
     supervisor.stop().await;
 }
 
@@ -1592,6 +1635,10 @@ async fn a_readiness_tool_error_returns_typed_flushing() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(headers["x-engram-error"], "workspace_flushing");
     assert_eq!(payload["error"]["data"]["kind"], "workspace_flushing");
+    // A readiness tool error recovers via a fresh activation: advertise the
+    // activation budget, not the 1s floor.
+    assert_eq!(payload["error"]["data"]["retry_after_ms"], json!(20_000));
+    assert_eq!(headers["retry-after"], "20");
     supervisor.stop().await;
 }
 
@@ -1956,6 +2003,60 @@ async fn an_empty_admin_token_leaves_the_control_routes_unmounted() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn admin_busy_response_passes_retry_budget() {
+    let alpha = temp_dir("admin-retry-budget");
+    let spec = admin_freshness_spec(&alpha, next_test_port());
+    let launcher = MockLauncher::new(&[], &[], &[]);
+    let supervisor = Arc::new(
+        SerenaSupervisor::new(
+            &spec,
+            launcher,
+            Arc::new(McpInitializeProbe::new()),
+            Arc::new(SystemClock),
+        )
+        .unwrap(),
+    );
+    let adapter: Arc<dyn engram_mcp::BackendAdapter> = Arc::new(
+        SerenaWorkspaceAdapter::with_supervisor(&spec, Arc::clone(&supervisor), 5.0).unwrap(),
+    );
+    let audit_dir = plain_temp_dir("admin-retry-budget-audit");
+    let audit = Arc::new(AuditLog::new(audit_dir.join("audit.jsonl")));
+    let app = router_with_admin(
+        [Project::with_backends(
+            "family",
+            vec![("serena".into(), adapter)],
+        )],
+        SessionPolicy::Optional,
+        OriginPolicy::default(),
+        AdminConfig {
+            token: Some("secret".into()),
+            audit: Some(Arc::clone(&audit)),
+        },
+    );
+
+    // A held git lock refuses recovery as a typed busy error; the admin
+    // surface must pass the activation budget through to Retry-After instead
+    // of the hardcoded immediate-retry "1".
+    let git_lock = alpha.join(".git/index.lock");
+    std::fs::write(&git_lock, "").unwrap();
+    let (status, headers, _payload) = admin_post_with_headers(
+        &app,
+        "/admin/recover",
+        Some("secret"),
+        json!({
+            "workspace": alpha.to_string_lossy(),
+            "reason": "operator",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers["x-engram-error"], "workspace_flushing");
+    assert_eq!(headers["retry-after"], "20");
+    std::fs::remove_file(&git_lock).unwrap();
+    supervisor.stop().await;
 }
 
 #[tokio::test]

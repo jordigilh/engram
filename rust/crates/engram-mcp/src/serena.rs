@@ -669,6 +669,9 @@ pub struct SerenaSupervisor {
     port_base: u16,
     port_span: u16,
     idle_ttl_s: f64,
+    /// Minimum `last_used` age before a workspace is eligible as the LRU
+    /// victim under process-cap pressure (see `SerenaSupervisorSpec`).
+    lru_min_age_s: f64,
     ready_timeout_s: Duration,
     liveness_timeout_s: Duration,
     liveness_cache_s: f64,
@@ -828,6 +831,7 @@ impl SerenaSupervisor {
             port_base: spec.port_base,
             port_span: spec.port_span,
             idle_ttl_s: spec.idle_ttl_s,
+            lru_min_age_s: spec.lru_min_age_s,
             ready_timeout_s,
             liveness_timeout_s,
             liveness_cache_s: spec.liveness_cache_s,
@@ -1331,15 +1335,34 @@ impl SerenaSupervisor {
         let mut state = self.state.lock().await;
         let victim = match self.max_processes {
             Some(max) if state.processes.len() + state.starting + state.retiring.len() >= max => {
-                let victim_key = state
-                    .processes
-                    .iter()
-                    .filter(|(_, entry)| entry.in_flight == 0)
+                // Two-tier victim choice. Prefer an idle entry that has been
+                // unused long enough (lru_min_age_s) that evicting it cannot
+                // hit an active-but-between-calls session; fall back to plain
+                // LRU across all idle entries so the cap never deadlocks when
+                // every entry is fresh. Selection stays under the state lock;
+                // the all-in-flight case still returns Starting below.
+                let now = self.clock.now();
+                let idle = || {
+                    state
+                        .processes
+                        .iter()
+                        .filter(|(_, entry)| entry.in_flight == 0)
+                };
+                let victim_key = idle()
+                    .filter(|(_, entry)| now - entry.last_used >= self.lru_min_age_s)
                     .min_by(|left, right| {
                         left.1
                             .last_used
                             .partial_cmp(&right.1.last_used)
                             .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .or_else(|| {
+                        idle().min_by(|left, right| {
+                            left.1
+                                .last_used
+                                .partial_cmp(&right.1.last_used)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
                     })
                     .map(|(key, _)| key.clone());
                 match victim_key {
@@ -1836,6 +1859,15 @@ pub struct SerenaWorkspaceAdapter {
 }
 
 impl SerenaWorkspaceAdapter {
+    /// Retry budget for flushing errors whose recovery is a fresh
+    /// activation/readiness cycle: the floored activation deadline in
+    /// `self.freshness` (spawn budget + terminate grace + settle margin).
+    /// Callers advertise this instead of TypedError's 1s floor so client
+    /// retry cadence matches the actual restart + language-server warmup.
+    fn activation_retry_ms(&self) -> u64 {
+        (self.freshness.activation_deadline_s * 1000.0) as u64
+    }
+
     pub fn from_spec(spec: &SerenaSupervisorSpec, timeout_seconds: f64) -> Result<Self, String> {
         let supervisor = SerenaSupervisor::with_default_runtime(spec)?;
         Self::with_supervisor(spec, Arc::new(supervisor), timeout_seconds)
@@ -2525,7 +2557,8 @@ impl SerenaWorkspaceAdapter {
                         return Err(BackendError::transient(error.message).typed(
                             TypedError::flushing()
                                 .in_workspace(workspace.to_string())
-                                .with_epoch(runtime.epoch()),
+                                .with_epoch(runtime.epoch())
+                                .with_retry_after_ms(self.activation_retry_ms()),
                         ));
                     }
                     Err(_) => {
@@ -2536,7 +2569,8 @@ impl SerenaWorkspaceAdapter {
                         .typed(
                             TypedError::flushing()
                                 .in_workspace(workspace.to_string())
-                                .with_epoch(runtime.epoch()),
+                                .with_epoch(runtime.epoch())
+                                .with_retry_after_ms(self.activation_retry_ms()),
                         ));
                     }
                 }
@@ -2559,13 +2593,15 @@ impl SerenaWorkspaceAdapter {
                 .typed(
                     TypedError::flushing()
                         .in_workspace(workspace.to_string())
-                        .with_epoch(runtime.epoch()),
+                        .with_epoch(runtime.epoch())
+                        .with_retry_after_ms(self.activation_retry_ms()),
                 )
             })?;
         if self.observe_generation(&runtime, workspace, pinned_lease.generation()) {
-            return Err(busy_to_backend(WorkspaceBusy::flushing(
+            return Err(busy_to_backend(WorkspaceBusy::flushing_with_retry(
                 workspace,
                 Some(runtime.epoch()),
+                self.activation_retry_ms(),
             )));
         }
 
@@ -2642,19 +2678,28 @@ impl SerenaWorkspaceAdapter {
                     "could not start Serena for {workspace}: {}",
                     error.message()
                 ))
-                .typed(TypedError::flushing().in_workspace(workspace.to_string()))
+                .typed(
+                    TypedError::flushing()
+                        .in_workspace(workspace.to_string())
+                        .with_retry_after_ms(self.activation_retry_ms()),
+                )
             })?;
             if expected_generation.is_some_and(|expected| lease.generation() != expected) {
-                return Err(busy_to_backend(WorkspaceBusy::flushing(workspace, Some(0))));
+                return Err(busy_to_backend(WorkspaceBusy::flushing_with_retry(
+                    workspace,
+                    Some(0),
+                    self.activation_retry_ms(),
+                )));
             }
             if let Some(runtime) = runtime {
                 if self.observe_generation(runtime, workspace, lease.generation()) {
                     // The supervisor replaced the process after admission.
                     // Never dispatch against an unproven generation; the next
                     // call refreshes and re-proves it.
-                    return Err(busy_to_backend(WorkspaceBusy::flushing(
+                    return Err(busy_to_backend(WorkspaceBusy::flushing_with_retry(
                         workspace,
                         Some(runtime.epoch()),
+                        self.activation_retry_ms(),
                     )));
                 }
             }
@@ -2665,14 +2710,22 @@ impl SerenaWorkspaceAdapter {
                 // activation lock. Never connect to a URL whose generation is
                 // no longer current; its port may already be reused.
                 if self.supervisor.generation(workspace).await != Some(lease.generation()) {
-                    return Err(busy_to_backend(WorkspaceBusy::flushing(workspace, Some(0))));
+                    return Err(busy_to_backend(WorkspaceBusy::flushing_with_retry(
+                        workspace,
+                        Some(0),
+                        self.activation_retry_ms(),
+                    )));
                 }
                 *serving_generation = Some(lease.generation());
                 self.call_once(&url, workspace, name, arguments.clone(), true, lease)
                     .await
             } else {
                 if self.supervisor.generation(workspace).await != Some(lease.generation()) {
-                    return Err(busy_to_backend(WorkspaceBusy::flushing(workspace, Some(0))));
+                    return Err(busy_to_backend(WorkspaceBusy::flushing_with_retry(
+                        workspace,
+                        Some(0),
+                        self.activation_retry_ms(),
+                    )));
                 }
                 *serving_generation = Some(lease.generation());
                 self.call_once(&url, workspace, name, arguments.clone(), false, lease)
@@ -3273,6 +3326,9 @@ mod tests {
             port_span: 10,
             auth_timeout_s: 5.0,
             idle_ttl_s: 30.0,
+            // Keep the guard out of the way by default in unit tests; tests
+            // that exercise the preference set it explicitly.
+            lru_min_age_s: 0.0,
             max_processes: Some(3),
             ready_timeout_s: 1.0,
             liveness_timeout_s: 1.0,
@@ -3557,21 +3613,69 @@ mod tests {
         let clock = FakeClock::new();
         let mut settings = spec(&["serena", "--port", "{port}"]);
         settings.max_processes = Some(2);
+        settings.lru_min_age_s = 2.0;
         let supervisor = supervised(&settings, launcher.clone(), probe, clock.clone());
 
         let alpha = supervisor.ensure("/workspace/alpha").await.unwrap();
         let beta = supervisor.ensure("/workspace/beta").await.unwrap();
-        clock.advance(1.0);
+        clock.advance(3.0);
         assert_eq!(supervisor.ensure("/workspace/alpha").await.unwrap(), alpha);
         clock.advance(1.0);
         let gamma = supervisor.ensure("/workspace/gamma").await.unwrap();
         assert_eq!(supervisor.process_count().await, 2);
-        // The evicted endpoint's port is released and reused for the new
-        // workspace; identity is the workspace, not the port.
+        // beta is past lru_min_age_s, alpha was refreshed within it: the
+        // preference tier picks beta even though alpha's last_used stamp is
+        // the more recent one only because of the refresh above.
         assert_eq!(gamma, beta);
         assert_eq!(supervisor.endpoint("/workspace/beta").await, None);
         assert!(launcher.terminated.lock().unwrap().contains(&101));
         assert_eq!(supervisor.endpoint("/workspace/alpha").await, Some(alpha));
+    }
+
+    #[tokio::test]
+    async fn lru_min_age_guard_protects_a_recently_used_idle_workspace() {
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.max_processes = Some(2);
+        settings.lru_min_age_s = 100.0;
+        let supervisor = supervised(&settings, launcher.clone(), probe, clock.clone());
+
+        let alpha = supervisor.ensure("/workspace/alpha").await.unwrap();
+        clock.advance(200.0);
+        let beta = supervisor.ensure("/workspace/beta").await.unwrap();
+        clock.advance(1.0);
+        // alpha is stale (>= lru_min_age_s), beta is fresh: the guard must
+        // evict alpha and keep beta even though beta is the LRU stamp.
+        let gamma = supervisor.ensure("/workspace/gamma").await.unwrap();
+        assert_eq!(gamma, alpha);
+        assert_eq!(supervisor.endpoint("/workspace/alpha").await, None);
+        assert_eq!(supervisor.endpoint("/workspace/beta").await, Some(beta));
+    }
+
+    #[tokio::test]
+    async fn lru_fallback_evicts_plain_lru_when_all_entries_are_fresh() {
+        let launcher = FakeLauncher::new();
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.max_processes = Some(2);
+        settings.lru_min_age_s = 100.0;
+        let supervisor = supervised(&settings, launcher.clone(), probe, clock.clone());
+
+        supervisor.ensure("/workspace/alpha").await.unwrap();
+        clock.advance(1.0);
+        let beta = supervisor.ensure("/workspace/beta").await.unwrap();
+        clock.advance(1.0);
+        // Both entries are younger than lru_min_age_s: liveness wins, plain
+        // LRU (alpha, the older stamp) is evicted so the cap never deadlocks.
+        let gamma = supervisor.ensure("/workspace/gamma").await.unwrap();
+        assert_ne!(gamma, beta);
+        assert_eq!(supervisor.endpoint("/workspace/alpha").await, None);
+        assert_eq!(supervisor.endpoint("/workspace/beta").await, Some(beta));
     }
 
     #[tokio::test]

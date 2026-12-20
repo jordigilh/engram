@@ -109,6 +109,13 @@ pub struct SerenaSupervisorSpec {
     /// tight budget, turning a valid workspace into a retryable 503.
     pub auth_timeout_s: f64,
     pub idle_ttl_s: f64,
+    /// Minimum age (seconds) of the `last_used` stamp before a workspace may
+    /// be chosen as the LRU victim under process-cap pressure. Protects an
+    /// active-but-between-calls workspace from eviction by a sibling's spawn;
+    /// when every idle entry is younger than this, plain LRU still applies so
+    /// the cap never deadlocks. Best-effort mitigation, not a bound on active
+    /// working sets larger than `max_processes`.
+    pub lru_min_age_s: f64,
     pub max_processes: Option<usize>,
     pub ready_timeout_s: f64,
     pub liveness_timeout_s: f64,
@@ -121,6 +128,7 @@ impl SerenaSupervisorSpec {
     pub const DEFAULT_PORT_SPAN: u16 = 200;
     pub const DEFAULT_AUTH_TIMEOUT_S: f64 = 5.0;
     pub const DEFAULT_IDLE_TTL_S: f64 = 1_800.0;
+    pub const DEFAULT_LRU_MIN_AGE_S: f64 = 900.0;
     pub const DEFAULT_MAX_PROCESSES: usize = 3;
     pub const DEFAULT_READY_TIMEOUT_S: f64 = 30.0;
     pub const DEFAULT_LIVENESS_TIMEOUT_S: f64 = 15.0;
@@ -132,6 +140,11 @@ impl SerenaSupervisorSpec {
     /// reads (`auth_timeout_s`) must not split it. Normalizing only that field
     /// before formatting keeps every other field, including future ones, in
     /// the key without hand-maintaining a field list.
+    ///
+    /// Adding a field changes this Debug key for every deployment, including
+    /// ones that never set it: a mid-flight config reload that re-parses the
+    /// spec will derive a new key and stand up a second supervisor instead of
+    /// reusing the shared one. One-time on upgrade; note in release docs.
     pub fn deployment_key(&self) -> String {
         let mut deployment = self.clone();
         deployment.auth_timeout_s = Self::DEFAULT_AUTH_TIMEOUT_S;
@@ -551,6 +564,13 @@ fn parse_supervisor(
         "auth_timeout_s",
         SerenaSupervisorSpec::DEFAULT_AUTH_TIMEOUT_S,
     )?;
+    let lru_min_age_s = optional_positive_f64(
+        project,
+        backend,
+        settings,
+        "lru_min_age_s",
+        SerenaSupervisorSpec::DEFAULT_LRU_MIN_AGE_S,
+    )?;
     let ready_timeout_s = optional_positive_f64(
         project,
         backend,
@@ -596,6 +616,7 @@ fn parse_supervisor(
         port_span,
         auth_timeout_s,
         idle_ttl_s,
+        lru_min_age_s,
         max_processes,
         ready_timeout_s,
         liveness_timeout_s,
@@ -1348,6 +1369,18 @@ readiness_symbol = "StableSymbol"
             (
                 "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/c\"]\nmax_processes=0\n",
                 "max_processes",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/c\"]\nlru_min_age_s=0\n",
+                "lru_min_age_s must be a positive number",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/c\"]\nlru_min_age_s=-1\n",
+                "lru_min_age_s must be a positive number",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/c\"]\nlru_min_age_s=nan\n",
+                "lru_min_age_s must be a positive number",
             ),
             (
                 "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/c\"]\nready_timeout_s=1e30\n",

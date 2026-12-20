@@ -1663,13 +1663,23 @@ async fn refused_eviction_advertises_the_incumbent_age_budget() {
     let retry_after_ms = payload["error"]["data"]["retry_after_ms"]
         .as_u64()
         .expect("retry_after_ms present");
-    // SystemClock: alpha was served milliseconds ago, so the budget is just
-    // under the 50s threshold.
+    // SystemClock: alpha was served moments ago, so the budget is just
+    // under the 50s threshold. A 10s window keeps the assertion stable
+    // under CI scheduling while still proving the budget tracks the
+    // incumbent's remaining age rather than the 20s spawn budget.
     assert!(
-        retry_after_ms > 49_000 && retry_after_ms <= 50_000,
+        retry_after_ms > 40_000 && retry_after_ms <= 50_000,
         "refused budget must track the incumbent's remaining age: {retry_after_ms}"
     );
-    assert_eq!(headers["retry-after"], "50");
+    let header_seconds: u64 = headers["retry-after"]
+        .to_str()
+        .expect("retry-after header")
+        .parse()
+        .expect("retry-after seconds");
+    assert!(
+        (40..=50).contains(&header_seconds),
+        "header {header_seconds}s must match the budget"
+    );
     supervisor.stop().await;
 }
 

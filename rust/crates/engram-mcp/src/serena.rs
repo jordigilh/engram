@@ -625,7 +625,7 @@ impl SupervisorError {
         match self {
             SupervisorError::Stopped => "Serena supervisor is stopped".into(),
             SupervisorError::NoPortAvailable => "no free supervisor ports".into(),
-            SupervisorError::Starting => "all Serena process slots are starting; retry".into(),
+            SupervisorError::Starting => "all Serena process slots are busy; retry".into(),
             SupervisorError::EvictionRefused { retry_after_ms } => format!(
                 "all Serena process slots hold recently served workspaces; retry in {}s",
                 std::cmp::max(1, retry_after_ms.div_ceil(1000))
@@ -1434,14 +1434,22 @@ impl SerenaSupervisor {
                         (victim_key, entry)
                     }),
                     None => {
-                        // Two distinct "no victim" causes. If idle entries
-                        // exist but all are younger than lru_min_age_s, the
-                        // honest retry budget is the oldest idle incumbent's
-                        // remaining time to eligibility (bounded by the
-                        // threshold itself); if nothing is idle at all, a
-                        // call is about to finish and plain Starting (the
-                        // spawn-budget wait) is accurate.
-                        let idle_youngest = state
+                        // Three distinct "no victim" causes. (a) A slot is
+                        // starting or retiring: pressure may relieve itself
+                        // in milliseconds, so plain Starting (the spawn-
+                        // budget wait) is the honest hint — an lru-derived
+                        // budget of up to lru_min_age_s would overstate it.
+                        // (b) Idle entries exist but all are younger than
+                        // lru_min_age_s: the honest budget is the oldest
+                        // idle incumbent's remaining time to eligibility
+                        // (bounded by the threshold itself), rounded up per
+                        // the #346 contract. (c) Nothing is idle at all: a
+                        // call is about to finish and plain Starting is
+                        // accurate.
+                        if state.starting > 0 || !state.retiring.is_empty() {
+                            return Err(SupervisorError::Starting);
+                        }
+                        let oldest_idle_last_used = state
                             .processes
                             .iter()
                             .filter(|(_, entry)| entry.in_flight == 0)
@@ -1452,13 +1460,13 @@ impl SerenaSupervisor {
                                     None => last_used,
                                 })
                             });
-                        return match idle_youngest {
-                            Some(youngest) => {
-                                let max_idle_age = (now - youngest).max(0.0);
+                        return match oldest_idle_last_used {
+                            Some(oldest) => {
+                                let max_idle_age = (now - oldest).max(0.0);
                                 let wait = self.lru_min_age_s - max_idle_age;
                                 let bounded = wait.clamp(0.0, self.lru_min_age_s);
                                 Err(SupervisorError::EvictionRefused {
-                                    retry_after_ms: (bounded * 1000.0) as u64,
+                                    retry_after_ms: (bounded * 1000.0).ceil() as u64,
                                 })
                             }
                             None => Err(SupervisorError::Starting),
@@ -3852,6 +3860,41 @@ mod tests {
         let error = supervisor.ensure("/workspace/beta").await.unwrap_err();
         assert_eq!(error, SupervisorError::Starting, "{error:?}");
         drop(lease);
+    }
+
+    #[tokio::test]
+    async fn pressure_from_a_starting_slot_keeps_plain_starting() {
+        // Mixed state: one live young incumbent plus one pending spawn
+        // counts toward the cap, but the pending slot may free in
+        // milliseconds — the lru-derived refuse budget would overstate the
+        // wait, so plain Starting (spawn budget) is the honest hint.
+        let launcher = Arc::new(PendingOnceLauncher {
+            blocked: AtomicBool::new(false),
+            next_pid: AtomicU32::new(700),
+            entered: Arc::new(tokio::sync::Notify::new()),
+        });
+        let probe = Arc::new(FakeProbe::default());
+        probe.alive.store(true, Ordering::SeqCst);
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.max_processes = Some(2);
+        settings.lru_min_age_s = 100.0;
+        let supervisor = Arc::new(supervised(&settings, launcher.clone(), probe, clock));
+
+        let pending = Arc::clone(&supervisor);
+        let handle = tokio::spawn(async move { pending.ensure("/workspace/alpha").await });
+        // Alpha's launch never resolves: the slot sits in `starting`.
+        launcher.entered.notified().await;
+        // Beta spawns normally (the launcher blocks only once) and holds the
+        // second slot, young.
+        supervisor.ensure("/workspace/beta").await.unwrap();
+        // Gamma hits the cap: 1 live process + 1 starting. Pressure may
+        // relieve itself when alpha's launch resolves, so the refused-
+        // eviction variant must not fire.
+        let error = supervisor.ensure("/workspace/gamma").await.unwrap_err();
+        assert_eq!(error, SupervisorError::Starting, "{error:?}");
+        handle.abort();
+        let _ = handle.await;
     }
 
     #[test]

@@ -569,15 +569,9 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
         const sessionID = readV2SessionID(event)
         if (worktreeCleaner && (type === "session.idle" || type === "session.status" || type === "session.created" || type === "session.moved")) {
           if (sessionID) {
-            const bag = (event as { properties?: Record<string, unknown>; data?: Record<string, unknown> })
-            const statusInfo = (bag.properties?.["status"] ?? bag.data?.["status"]) as { type?: unknown } | undefined
-            let status: string | undefined
-            if (type === "session.idle") {
-              status = "idle"
-            } else if (typeof statusInfo?.type === "string") {
-              status = statusInfo.type
-            }
-            void worktreeCleaner.observeSession(sessionID, status).catch((error: unknown) => {
+            // The busy/idle distinction is not needed: liveness is governed
+            // by recency alone (see worktree-cleanup.ts observeSession).
+            void worktreeCleaner.observeSession(sessionID).catch((error: unknown) => {
               const message = error instanceof Error ? error.message : String(error)
               console.error(`[engram-plugin] worktree-cleanup session observation failed: ${message}`)
             })

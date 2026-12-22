@@ -405,6 +405,8 @@ export interface WorktreeCleanerOptions {
   runGit?: (args: string[], cwd: string) => Promise<ProcessResult>
   runGh?: (args: string[]) => Promise<ProcessResult>
   runPs?: (args: string[]) => Promise<ProcessResult>
+  /** Destructive removal runner; default allows 10 minutes for large trees. */
+  runRemovalGit?: (args: string[], cwd: string) => Promise<ProcessResult>
   /**
    * Resolve one session's directory and last-update time. OpenCode's plugin
    * session domain has no list/active API, so liveness is event-driven:
@@ -442,6 +444,19 @@ function defaultRunGit(args: string[], cwd: string): Promise<ProcessResult> {
 function defaultRunGh(args: string[]): Promise<ProcessResult> {
   return new Promise((resolve) => {
     execFile("gh", args, { timeout: 30_000 }, (error, stdout, stderr) => {
+      resolve({ ok: !error, stdout: String(stdout || ""), stderr: String(stderr || "") })
+    })
+  })
+}
+
+/**
+ * Dedicated runner for the destructive `git worktree remove`: large trees
+ * (node_modules, build artifacts) can take far longer than the 20s query
+ * timeout, and a mid-removal SIGTERM would leave a half-removed worktree.
+ */
+function defaultRunRemovalGit(args: string[], cwd: string): Promise<ProcessResult> {
+  return new Promise((resolve) => {
+    execFile("git", args, { cwd, timeout: 600_000 }, (error, stdout, stderr) => {
       resolve({ ok: !error, stdout: String(stdout || ""), stderr: String(stderr || "") })
     })
   })
@@ -564,6 +579,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
   const runGit = options.runGit || defaultRunGit
   const runGh = options.runGh || defaultRunGh
   const runPs = options.runPs || defaultRunPs
+  const runRemovalGit = options.runRemovalGit || defaultRunRemovalGit
   const getSession = options.getSession
   const loadSessions = options.loadSessions
   const saveSessions = options.saveSessions
@@ -1379,10 +1395,15 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           continue
         }
         if (decision.action === "remove") {
-          const removed = await runGit(["worktree", "remove", candidate.directory], canonicalDirectory)
+          const removed = await runRemovalGit(["worktree", "remove", candidate.directory], canonicalDirectory)
           if (removed.ok) {
             removals += 1
-            await refreshWorktrees()
+            // A refresh hiccup must not abort the remaining confirmed
+            // removals of this pass; the periodic reconcile retries it.
+            await refreshWorktrees().catch((error: unknown) => {
+              const message = error instanceof Error ? error.message : String(error)
+              log(`[engram-plugin] worktree-cleanup worktree refresh failed after removal: ${message}`)
+            })
             log(`[engram-plugin] worktree-cleanup removed worktree ${candidate.directory} (${decision.reason})`)
           } else {
             log(
@@ -1439,7 +1460,15 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     }
     const dirty = await gitIsDirty(candidate.directory)
     if (candidate.kind === "foreign") {
-      return decideWorktreeRemoval({ ...candidate, dirty, liveSession })
+      // Mirror the git branch's symmetric lock re-check: foreign removal is
+      // a raw rename-to-trash, so git's own lock refusal is no backstop.
+      const locked = await isWorktreeLocked(candidate.directory)
+      return decideWorktreeRemoval({
+        ...candidate,
+        dirty,
+        liveSession,
+        isLocked: locked === undefined ? candidate.isLocked : locked,
+      })
     }
     // Re-read HEAD and branch from the worktree itself: the decision-pass
     // values can be minutes stale after gh subprocess waits, and a stale

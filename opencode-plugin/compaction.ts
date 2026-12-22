@@ -11,6 +11,16 @@ export interface CompactionIdentity {
   branchSuffix: string
 }
 
+// Purpose-based code-tool guidance shared by the compaction context and
+// the every-prompt system recall (issue #359). Introspection over a
+// hardcoded tool table: structural codegraph/callgraph tools first for
+// impact work, with a coverage check and an explicit fallback, plus the
+// retry-same-tool discipline for `retryable: true` errors.
+export const TOOL_GUIDANCE_LINES: readonly string[] = [
+  "For code navigation and impact analysis, introspect the code-search/graph tools on your tool list and prefer structural tools for relationship questions: the codegraph/callgraph tools (e.g. zvec_grep_codegraph_affected, zvec_grep_callgraph_blast_radius) for blast radius and dependency impact, checking their descriptions and zvec_grep_codegraph_capabilities for current per-language coverage; find_symbol/find_referencing_symbols for exact definitions and references when a Serena backend is present. Use search_for_pattern only for raw text/regex searches; keep regexes narrow and context limits small.",
+  "When a tool error carries retryable: true (e.g. error[ENGRAM.MANAGED_FRESHNESS.TIMEOUT], ZG.ENGINE.RESOURCE_BUSY), back off briefly and retry the SAME tool before switching tools — switching to grep under saturation trades a bounded wait for an unbounded one.",
+]
+
 export function buildCompactionContext(identity: CompactionIdentity): string {
   return [
     "## Engram Methodology Recall",
@@ -18,7 +28,7 @@ export function buildCompactionContext(identity: CompactionIdentity): string {
     `Project: ${identity.project} (family: ${identity.family}, line: ${identity.branchSuffix}).`,
     "Recall project methodology from Engram before continuing.",
     "Use Engram MCP (engram gateway) over CLI whenever possible for recall/retain/code-search.",
-    "For Serena code navigation, prefer find_symbol for exact definitions and find_referencing_symbols for callers/references. Use search_for_pattern only for raw text/regex searches; keep regexes narrow and context limits small.",
+    ...TOOL_GUIDANCE_LINES,
     "Preserve across compaction: active task + status, key decisions,",
     "files being modified, and next steps.",
   ].join("\n")

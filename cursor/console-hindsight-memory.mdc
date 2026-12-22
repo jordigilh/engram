@@ -75,7 +75,7 @@ Use `zvec_grep_search` when:
 - You need to find code by concept: `zvec_grep_search(query="how does the console plugin communicate with platform APIs")`
 - You need to locate an identifier: `zvec_grep_search(query="ParseConfig")`
 - You want to understand a subsystem before modifying it
-- You need to find callers or dependents of a function/type
+- For callers/dependents and blast-radius questions, first use the structural codegraph/callgraph tools (introspect; see the guidance after the phase table); fall back to `zvec_grep_search` only when they are absent or the language/relation is not covered
 
 Prefer `zvec_grep_search` over Grep/SemanticSearch when searching by meaning.
 Use Grep only when you need exact regex matching.
@@ -146,11 +146,25 @@ Call `recall` again if:
 | Pipeline monitoring | hindsight | pipeline monitoring protocol, must-gather RCA, confidence gates |
 | Implementation complete (final gate) | hindsight | GA readiness audit, multi-dimensional review, authoritative validation |
 | Exploring unfamiliar code | `zvec_grep_search` | semantic search for the feature/subsystem being investigated |
-| Understanding blast radius | `zvec_grep_search` | what depends on the function/type being changed |
-| Refactoring / renaming | `zvec_grep_search` | all references and callers of the target symbol |
+| Understanding blast radius | codegraph/callgraph tools (introspect) | what depends on the function/type being changed |
+| Refactoring / renaming | codegraph/callgraph tools (introspect) | all references and callers of the target symbol |
 
 These are NOT optional. When you transition into one of these phases, recall
 the indicated bank or call the indicated tool BEFORE writing code or proposing a plan.
+
+For impact/blast-radius and caller/dependency work, the structural
+codegraph/callgraph tools on your tool list are the first option: introspect
+their descriptions (and `zvec_grep_codegraph_capabilities`) for current
+per-language coverage rather than assuming a fixed tool set. When they are
+absent from your tool list or a language/relation is not covered, fall back
+to `zvec_grep_search` (or Serena symbol references when a Serena backend is
+exposed).
+
+Retry discipline: when a tool error carries `retryable: true` (e.g.
+`error[ENGRAM.MANAGED_FRESHNESS.TIMEOUT]`, `ZG.ENGINE.RESOURCE_BUSY`), back
+off briefly and retry the SAME tool before switching tools — switching to
+`search_for_pattern`/Grep under index saturation trades a bounded, retryable
+wait for an unbounded one.
 
 ## When to skip (OK)
 

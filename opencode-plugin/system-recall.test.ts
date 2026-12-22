@@ -8,7 +8,14 @@ describe("buildSystemRecall", () => {
     const text = buildSystemRecall(id)
     expect(text).toMatch(/recall.*methodology/i)
     expect(text).toMatch(/MCP.*over CLI|over CLI.*MCP/i)
-    expect(text).toMatch(/prefer find_symbol.*find_referencing_symbols/i)
+    // Introspection-first routing for impact work (issue #359): structural
+    // tools named with a coverage check, not a hardcoded tool table.
+    expect(text).toMatch(/introspect.*tool list/i)
+    expect(text).toMatch(/zvec_grep_codegraph_affected.*zvec_grep_callgraph_blast_radius|zvec_grep_callgraph_blast_radius.*zvec_grep_codegraph_affected/is)
+    expect(text).toMatch(/zvec_grep_codegraph_capabilities/)
+    expect(text).toMatch(/find_symbol\/find_referencing_symbols .*Serena backend is present/is)
+    // Retry discipline: retry the same tool before switching on retryable.
+    expect(text).toMatch(/retryable: true.*retry the SAME tool before switching/is)
     expect(text).toMatch(/search_for_pattern only for raw text\/regex/i)
     expect(text).toContain("engram")
   })

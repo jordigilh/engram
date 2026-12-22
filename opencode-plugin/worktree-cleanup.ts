@@ -988,7 +988,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
    * trash recovery carry the safety margin).
    */
   async function observeSession(sessionID: string): Promise<void> {
-    if (!sessionID || !getSession) return
+    if (disposed || !sessionID || !getSession) return
     await ensureSessionIndex()
     let info: { directory: string; updatedAtMs: number | undefined } | undefined
     try {
@@ -1648,6 +1648,17 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     return { proceed: true, reason: reverified.reason, decision: reverified }
   }
 
+  /**
+   * Heartbeat wrapper for evaluate: on ownership loss the evaluation aborts
+   * AND releases the minimum-interval stamp, so an aborted pass does not
+   * silently suppress the next trigger.
+   */
+  async function keepLockOrAbort(): Promise<boolean> {
+    if (await refreshLockMtime()) return true
+    lastEvaluationAtMs = 0
+    return false
+  }
+
   // -- evaluation ---------------------------------------------------------
   /** Registry-refresh retry state: a failed refresh must be retried on
    * later evaluations even with no new removals, so OpenCode's inventory
@@ -1743,19 +1754,19 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           continue
         }
         const built = await buildGitCandidate(entry, canonicalReal, repo)
-        if (!(await refreshLockMtime())) return
+        if (!(await keepLockOrAbort())) return
         if (!built) continue
         decisions.push({ candidate: built.candidate, decision: built.decision ?? decideWorktreeRemoval(built.candidate) })
       }
       for (const { candidate, decision } of await scanPools(knownGitPaths, canonicalReal)) {
-        if (!(await refreshLockMtime())) return
+        if (!(await keepLockOrAbort())) return
         decisions.push({ candidate, decision: decision ?? decideWorktreeRemoval(candidate) })
       }
 
       let removals = 0
       for (const { candidate, decision } of decisions) {
         if (disposed) return
-        if (!(await refreshLockMtime())) return
+        if (!(await keepLockOrAbort())) return
         if (decision.action === "keep") {
           log(`[engram-plugin] worktree-cleanup keep ${candidate.directory} (${decision.reason})`)
           continue
@@ -1793,6 +1804,10 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           log(`[engram-plugin] worktree-cleanup kept ${candidate.directory}: a live session appeared during confirmation`)
           continue
         }
+        // Heartbeat immediately before the destructive action: the
+        // confirmation above can take minutes of gh/git waits, long past
+        // the lock's staleness threshold.
+        if (!(await keepLockOrAbort())) return
         if (decision.action === "remove") {
           // Disposal must abort even an already-confirmed removal: no
           // destructive action outlives its owner.

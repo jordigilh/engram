@@ -574,11 +574,14 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
         }
       },
       loadSessionStores: async () => {
-        // Follow the scan cursor so no instance's store is missed, and
-        // prune keys whose owning PID is provably dead so plugin storage
-        // cannot grow without bound across restarts.
+        // Mutation-free read path: dead-PID keys are collected during the
+        // scan and removed only after the pagination loop completes, so a
+        // removal can never shift the cursor past a sibling's key. Follow
+        // the scan cursor so no instance's store is missed.
         const stores: Array<Record<string, StoredSession>> = []
+        const deadKeys: string[] = []
         let after: string | undefined = undefined
+        let capped = false
         for (let page = 0; page < 100; page += 1) {
           const scanned = await ctx.storage.scan({
             prefix: sessionStorePrefix,
@@ -592,9 +595,9 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
                 process.kill(pid, 0)
               } catch (error) {
                 if ((error as NodeJS.ErrnoException).code === "ESRCH") {
-                  // Confirmed dead instance: drop its store. EPERM means
-                  // the process exists; keep its entries.
-                  await ctx.storage.remove(entry.key)
+                  // Confirmed dead instance: drop its store after the scan.
+                  // EPERM means the process exists; keep its entries.
+                  deadKeys.push(entry.key)
                   continue
                 }
               }
@@ -605,6 +608,18 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
           }
           after = scanned.next
           if (!after) break
+          if (page === 99) capped = true
+        }
+        for (const key of deadKeys) {
+          await ctx.storage.remove(key)
+        }
+        if (capped) {
+          // The 100-page cap is an unlikely-but-possible truncation: keep it
+          // observable instead of silently dropping sibling stores.
+          console.error(
+            "[engram-plugin] worktree-cleanup session-store scan hit the 100-page cap; " +
+              "stores beyond the cap were not loaded this pass",
+          )
         }
         return stores
       },

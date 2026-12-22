@@ -1131,6 +1131,26 @@ describe("worktree cleaner lifecycle", () => {
     await rm(lockPath, { force: true })
   })
 
+  test("lock: a failed ps probe never steals from a live PID", async () => {
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: false },
+      {
+        runPs: async () => ({ ok: false, stdout: "", stderr: "ps unavailable" }),
+      },
+    )
+    const lockPath = cleaner.lockPath
+    await writeFile(lockPath, `${JSON.stringify({ pid: process.pid, startedAt: "whatever" })}\n`)
+    const old = new Date(Date.now() - 3600_000)
+    await utimes(lockPath, old, old)
+    await cleaner.evaluate("test-ps-failure")
+    cleaner.dispose()
+    // Unknown start time means no positive evidence of PID reuse: the lock
+    // is kept and nothing is stolen.
+    expect(await pathExists(lockPath)).toBe(true)
+    expect(harness.logs.some((line) => line.includes("stole stale lock"))).toBe(false)
+    expect(harness.logs.some((line) => line.includes("lock held by live pid"))).toBe(true)
+  })
+
   test("lock: steals from a dead PID and proceeds", async () => {
     const dir = await harness.makeWorktree("373-lock", "373-lock-dead")
     const sha = run("git", ["rev-parse", "HEAD"], dir).trim()

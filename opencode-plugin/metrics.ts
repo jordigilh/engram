@@ -5,6 +5,7 @@
 //   {kind:"nudge", ts, sessionID, cli, query, hits}
 //   {kind:"engram_tool_use", ts, sessionID, tool}
 //   {kind:"worktree_cleanup_gh_error", ts, directory?, message?, consecutiveFailures?}
+//   {kind:"worktree_cleanup_gh_truncated", ts, directory?, message?}
 //   {kind:"worktree_cleanup_lock_held", ts, lockPath?, holderPid?, mtimeAgeMs?}
 // Conversion = sessions with a nudge followed by an engram tool use.
 // Reads like: N nudges → M sessions converted (M/N %).

@@ -738,7 +738,13 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           pidDead = (error as NodeJS.ErrnoException).code === "ESRCH"
         }
         const currentStart = await readProcessStart(existing.pid, runPs).catch(() => undefined)
-        const startMismatch = existing.startedAt ? currentStart !== existing.startedAt : undefined
+        // A failed ps probe is UNKNOWN, not a mismatch: stealing requires
+        // positive evidence (dead PID or provable reuse). An empty recorded
+        // startedAt (legacy lockfile) is also unknown.
+        let startMismatch: boolean | undefined
+        if (existing.startedAt && currentStart !== undefined) {
+          startMismatch = currentStart !== existing.startedAt
+        }
         if (shouldStealLock({ mtimeAgeMs, pidDead, startMismatch }, lockStaleMs)) {
           await rm(lockPath, { force: true })
           try {

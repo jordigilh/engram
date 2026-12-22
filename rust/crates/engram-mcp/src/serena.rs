@@ -6482,7 +6482,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prewarm_exclusion_applies_before_the_budget_cap() {
+        // With max_processes = 1 and prewarm_roots = [beta], the cap must not
+        // select alpha first (take-before-filter would prewarm nothing, since
+        // alpha is excluded); beta must get the single budget slot.
+        let alpha = temp_dir("prewarm-cap-alpha");
+        let beta = temp_dir("prewarm-cap-beta");
+        let mut settings = two_root_spec(&alpha, &beta);
+        settings.max_processes = Some(1);
+        settings.prewarm_roots = Some(vec![beta.to_string_lossy().into_owned()]);
+        let launcher = FakeLauncher::new();
+        let supervisor = Arc::new(
+            SerenaSupervisor::new(
+                &settings,
+                launcher.clone(),
+                Arc::new(FakeProbe {
+                    alive: AtomicBool::new(true),
+                    ..Default::default()
+                }),
+                FakeClock::new(),
+            )
+            .unwrap(),
+        );
+        let adapter =
+            SerenaWorkspaceAdapter::with_supervisor(&settings, Arc::clone(&supervisor), 2.0)
+                .unwrap();
+        assert!(adapter.prewarm_workspaces().await.is_empty());
+        assert_eq!(supervisor.process_count().await, 1);
+        assert_eq!(
+            launcher
+                .launches()
+                .iter()
+                .map(|spec| spec.workspace.clone())
+                .collect::<Vec<_>>(),
+            vec![std::fs::canonicalize(&beta)
+                .unwrap_or_else(|_| beta.clone())
+                .to_string_lossy()
+                .into_owned()],
+            "the only budget slot must go to the allowlisted root, not the first allowed root"
+        );
+        supervisor.stop().await;
+    }
+
+    #[tokio::test]
     async fn prewarm_roots_empty_disables_startup_prewarm_entirely() {
+        // Scope: workspace prewarm only. The tools/list catalog probe on the
+        // first allowed root is not part of prewarm_workspaces and still
+        // spawns through Project::prewarm -> refresh() -> list_tools.
         let alpha = temp_dir("prewarm-none-alpha");
         let beta = temp_dir("prewarm-none-beta");
         let mut settings = two_root_spec(&alpha, &beta);

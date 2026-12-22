@@ -20,6 +20,7 @@
 //   trigger evaluation; event routing across sibling directories is not
 //   documented by OpenCode, so correctness never depends on it.
 import { execFile } from "node:child_process"
+import { createHash } from "node:crypto"
 import { mkdir, readFile, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import * as path from "node:path"
@@ -504,24 +505,30 @@ export function parseWorktreeList(output: string): GitWorktreeEntry[] {
 }
 
 /**
- * Parse `git status --porcelain -z` output into file paths. With `-z` every
- * record is `XY <path>` where X/Y are each a status letter, `?`, or a space
- * (unstaged modifications are ` M`), and a rename/copy record is followed by
- * a second NUL-separated entry holding the original path. Renames therefore
- * count as tracked dirt on the new path, and the continuation is paired so
- * it is never misread as a bare path.
+ * Parse `git status --porcelain -z` output into file paths. Two record
+ * shapes exist across git versions: `XY <path>` in one NUL-terminated
+ * record, or `XY\0<path>\0` where the space becomes a NUL. Rename/copy
+ * records carry the original path as one extra token after the new path.
+ * Renames therefore count as tracked dirt on the new path, and every
+ * continuation is paired so it is never misread as a bare path.
  */
 export function parsePorcelainZ(output: string): string[] {
   const tokens = output.split("\0").filter(Boolean)
   const paths: string[] = []
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index]!
-    if (/^[A-Z? ][A-Z? ] /.test(token)) {
+    if (/^[A-Z? ][A-Z? ] ./.test(token)) {
+      // `XY <path>` in one record.
       paths.push(token.slice(3))
-      const status = token.slice(0, 2)
-      if (status.includes("R") || status.includes("C")) {
-        index += 1 // original-path continuation of the rename/copy record
-      }
+      if (/[RC]/.test(token.slice(0, 2))) index += 1
+    } else if (/^[A-Z? ][A-Z? ]$/.test(token)) {
+      // `XY\0<path>\0`: status-only token, path in the next token.
+      const status = token
+      const next = tokens[index + 1]
+      if (next === undefined) break
+      paths.push(next)
+      index += 1
+      if (/[RC]/.test(status)) index += 1
     } else if (paths.length > 0) {
       // Unpaired continuation of a previous record: not a path of its own.
       continue
@@ -596,7 +603,14 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
   const lockDirectory =
     options.lockDirectory ||
     path.join(process.env["HOME"] || homedir(), ".engram", "locks")
-  const lockPath = path.join(lockDirectory, `worktree-cleanup-${project.replace(/[^a-z0-9-]/gi, "-")}.lock`)
+  const lockPath = path.join(
+    lockDirectory,
+    // Collision-free: sanitized name plus a short hash of the exact project.
+    `worktree-cleanup-${project.replace(/[^a-z0-9-]/gi, "-")}-${createHash("sha256")
+      .update(project)
+      .digest("hex")
+      .slice(0, 8)}.lock`,
+  )
 
   const cache = new Map<string, CachedGhFacts>()
   let lastEvaluationAtMs = 0
@@ -810,7 +824,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
    * not block removal (documented residual; the dirty/landing gates and
    * trash recovery carry the safety margin).
    */
-  async function observeSession(sessionID: string, _status?: string): Promise<void> {
+  async function observeSession(sessionID: string): Promise<void> {
     if (!sessionID || !getSession) return
     await ensureSessionIndex()
     let info: { directory: string; updatedAtMs: number | undefined } | undefined
@@ -883,14 +897,21 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     return match ? `${match[1]}/${match[2]}` : undefined
   }
 
+  // Session realpaths are resolved once per evaluation (the session set is
+  // fixed within one pass) instead of once per session x candidate pair.
+  const sessionRealCache = new Map<string, string>()
   async function liveSessionFor(candidateReal: string): Promise<boolean> {
     for (const session of sessionIndex.values()) {
       if (!session.directory || !session.directory.trim()) continue
-      let sessionReal = path.resolve(session.directory)
-      try {
-        sessionReal = await realpath(sessionReal)
-      } catch {
-        /* unresolvable session directory: fall back to the resolved path */
+      let sessionReal = sessionRealCache.get(session.directory)
+      if (sessionReal === undefined) {
+        sessionReal = path.resolve(session.directory)
+        try {
+          sessionReal = await realpath(sessionReal)
+        } catch {
+          /* unresolvable session directory: fall back to the resolved path */
+        }
+        sessionRealCache.set(session.directory, sessionReal)
       }
       if (isLiveSession(session, candidateReal, sessionReal)) return true
     }
@@ -1302,9 +1323,8 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     if (current - lastEvaluationAtMs < minEvaluationIntervalMs) return
     const acquired = await acquireLock()
     if (!acquired.held) return
-    // Record the evaluation start only once the lock is held so a skipped
-    // cycle (lock contention) does not consume the minimum interval.
-    lastEvaluationAtMs = current
+    // The interval is recorded after the viability check below, so neither
+    // a lock-contended cycle nor a transient git failure consumes it.
     const release = acquired.release
     try {
       await ensureSessionIndex()
@@ -1312,6 +1332,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       // index was built; in-memory entries stay authoritative.
       await mergeStoredSessions()
       pruneSessionIndex()
+      sessionRealCache.clear()
       const [worktreeList, repo] = await Promise.all([
         runGit(["worktree", "list", "--porcelain"], canonicalDirectory),
         resolveRepoSlug(),
@@ -1323,6 +1344,9 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         )
         return
       }
+      // Record the evaluation start only after the viability check so a
+      // transient git failure does not consume the minimum interval.
+      lastEvaluationAtMs = current
       const entries = parseWorktreeList(worktreeList.stdout)
       const canonicalReal = await realpath(canonicalDirectory).catch(() => path.resolve(canonicalDirectory))
       poolReals.length = 0

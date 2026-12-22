@@ -408,6 +408,12 @@ describe("helpers", () => {
     // Unstaged modifications carry a leading space in the status column.
     expect(parsePorcelainZ([" M modified.txt", ""].join("\0"))).toEqual(["modified.txt"])
     expect(parsePorcelainZ(["MM both.txt", ""].join("\0"))).toEqual(["both.txt"])
+    // git variants that NUL-separate status and path.
+    expect(parsePorcelainZ(["RM", "g", "f", "??", "untracked.txt", ""].join("\0"))).toEqual([
+      "g",
+      "untracked.txt",
+    ])
+    expect(parsePorcelainZ([" M", "unstaged.txt", ""].join("\0"))).toEqual(["unstaged.txt"])
   })
   test("toEpochMs", () => {
     expect(toEpochMs(1700000000000)).toBe(1700000000000)
@@ -942,13 +948,13 @@ describe("worktree cleaner lifecycle", () => {
     const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
     setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "372-lock-live", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "20"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
     setGhState(["issue", "view", "372", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 372 }))
-    const lockPath = path.join(harness.lockDir, "worktree-cleanup-engram.lock")
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    const lockPath = cleaner.lockPath
     const { execFileSync: ps } = await import("node:child_process")
     const startedAt = ps("ps", ["-o", "lstart=", "-p", String(process.pid)], { encoding: "utf8" }).trim()
     await writeFile(lockPath, `${JSON.stringify({ pid: process.pid, startedAt })}\n`)
     const old = new Date(Date.now() - 3600_000)
     await utimes(lockPath, old, old)
-    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
     await cleaner.evaluate("test-lock-live")
     cleaner.dispose()
     expect(await pathExists(dir)).toBe(true)
@@ -963,22 +969,22 @@ describe("worktree cleaner lifecycle", () => {
     const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
     setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "373-lock-dead", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "20"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
     setGhState(["issue", "view", "373", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 373 }))
-    const lockPath = path.join(harness.lockDir, "worktree-cleanup-engram.lock")
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    const lockPath = cleaner.lockPath
     await writeFile(lockPath, `${JSON.stringify({ pid: 999999, startedAt: "whenever" })}\n`)
     const old = new Date(Date.now() - 3600_000)
     await utimes(lockPath, old, old)
-    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
     await cleaner.evaluate("test-lock-dead")
     cleaner.dispose()
     expect(await pathExists(dir)).toBe(false)
   })
 
   test("lock: steals on start-time mismatch (PID reuse)", async () => {
-    const lockPath = path.join(harness.lockDir, "worktree-cleanup-engram.lock")
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: false })
+    const lockPath = cleaner.lockPath
     await writeFile(lockPath, `${JSON.stringify({ pid: process.pid, startedAt: "bogus old start" })}\n`)
     const old = new Date(Date.now() - 3600_000)
     await utimes(lockPath, old, old)
-    const cleaner = harness.cleaner({ projects: ["engram"], apply: false })
     await cleaner.evaluate("test-lock-reuse")
     cleaner.dispose()
     expect(harness.logs.some((line) => line.includes("stole stale lock"))).toBe(true)

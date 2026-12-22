@@ -826,7 +826,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
 
   /** Whether a stored entry is outside the recency window (or has no evidence). */
   function isExpiredEntry(entry: { updatedAtMs?: number; observedAtMs?: number }): boolean {
-    const reference = entry.updatedAtMs ?? entry.observedAtMs
+    const reference = sessionRecencyMs(entry as StoredSession)
     return reference === undefined || now() - reference >= windowMs
   }
 
@@ -873,25 +873,28 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     persistSessionIndex()
   }
 
+  /**
+   * The freshest liveness evidence wins: a session that just emitted an
+   * event (observedAtMs) is live even when its `time.updated` clock has
+   * aged past the window (a long-lived session between messages).
+   */
+  function sessionRecencyMs(session: StoredSession): number | undefined {
+    const candidates = [session.updatedAtMs, session.observedAtMs].filter(
+      (value): value is number => typeof value === "number" && Number.isFinite(value),
+    )
+    return candidates.length > 0 ? Math.max(...candidates) : undefined
+  }
+
   function isLiveSession(session: StoredSession, candidateReal: string, sessionReal: string): boolean {
-    // Liveness: active within the recency window (running sessions refresh
-    // their update time with message activity, so `busy`/`retry` counts as
-    // running only while the last update is still inside the window; a
-    // stale busy marker from a missed terminal event cannot block forever).
-    // The observation time is the recency proxy when the session reports no
-    // parsable update time, so unknown-recency entries are bounded too.
-    // Path containment only matters for live-ish sessions: a session in (or
-    // containing) the candidate.
-    const recency = session.updatedAtMs ?? session.observedAtMs
-    // An entry without any recency evidence is treated as untracked (it can
-    // only come from legacy persisted state; new entries always carry
-    // observedAtMs), so it cannot block removal forever.
+    // Liveness: active within the recency window. The freshest evidence
+    // (last event observation or last reported update time) governs, so a
+    // stale busy marker from a missed terminal event cannot block forever
+    // and a demonstrably-active session with a stalled update clock still
+    // blocks. Entries without any recency evidence (legacy persisted state)
+    // are untracked and cannot block forever either.
+    const recency = sessionRecencyMs(session)
     if (recency === undefined) return false
-    const recent = now() - recency < windowMs
-    // `busy`/`retry` counts as running only while recent (running implies
-    // recent), so a stale busy marker from a missed terminal event cannot
-    // block forever.
-    if (!recent) return false
+    if (now() - recency >= windowMs) return false
     // A live session blocks when it is in (or contains) the candidate.
     return isPathInside(candidateReal, sessionReal) || isPathInside(sessionReal, candidateReal)
   }

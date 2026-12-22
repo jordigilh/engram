@@ -557,7 +557,15 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
       },
       refreshWorktrees: async () => {
         const projectID = ctx.location.project?.id
-        if (projectID) await ctx.worktree.refresh({ projectID })
+        if (projectID) {
+          await ctx.worktree.refresh({ projectID })
+        } else {
+          // Degenerate location (no project id): tolerating it as an
+          // evaluator means the registry-refresh skip must be diagnosable.
+          console.error(
+            "[engram-plugin] worktree-cleanup skipped worktree refresh: no project id in location",
+          )
+        }
       },
     })
     worktreeCleaner.start()

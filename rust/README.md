@@ -123,13 +123,17 @@ Implemented:
   consults it, and an in-flight spawn is never cancelled (the pre-check
   runs before port allocation, refusing only callers that cannot afford one
   spawn). The restart-loop refusal is a cooldown (`ready_timeout_s +
-  TERMINATE_GRACE + 5 s`), not a latch: after it elapses exactly one spawn
-  attempt is permitted, its failure re-arms the window, and a successful
-  start clears the accounting. Only explicit `Spawn`/`NotReady` returns on
-  the tool-call path count toward the threshold — cancellation rollbacks,
-  `NoPortAvailable`, `Starting`, `EvictionRefused`, and `Stopped` never do,
-  and prewarm/`tools/list` (which keep the historical unbounded form) never
-  count. Wait-path enforcement parity: bounded — `tools/call` on both the
+  TERMINATE_GRACE + 5 s`), not a latch: after it elapses exactly one
+  budgeted spawn attempt is permitted (prewarm and `tools/list` keep the
+  historical always-attempt form), its failure re-arms the window, and a
+  successful start clears the accounting. Only explicit `Spawn`/`NotReady`
+  returns on the tool-call path count toward the threshold — cancellation
+  rollbacks, `NoPortAvailable`, `Starting`, `EvictionRefused`, and `Stopped`
+  never do, and prewarm/`tools/list` (which keep the historical unbounded
+  form) never count or check. The threshold counts failed *start attempts*,
+  not client calls: one call against a broken upstream spans several
+  internal start attempts and can trip the cooldown on its own.
+  Wait-path enforcement parity: bounded — `tools/call` on both the
   freshness and non-freshness Serena routes; unbounded by design — startup
   prewarm, `tools/list` catalog fetches, `stop()`, and lifecycle sweeps
   (the workspace auth check is separately bounded by `auth_timeout_s`).

@@ -687,6 +687,7 @@ struct RetiredLease {
 /// the activation lock, and the cold-spawn pre-check — never the warm fast
 /// path, and never by cancelling an in-flight spawn. The deadline spans the
 /// adapter's retry attempts for one client call.
+#[derive(Clone)]
 pub struct CallWaitBudget {
     deadline: tokio::time::Instant,
     /// The spawn's actual consumption for the pre-spawn check (issue #353):
@@ -717,6 +718,29 @@ impl CallWaitBudget {
     fn remaining(&self) -> Duration {
         self.deadline
             .saturating_duration_since(tokio::time::Instant::now())
+    }
+
+    /// A copy with the pre-spawn affordability cost reduced by the
+    /// termination grace: the caller has already recycled this workspace's
+    /// process, so a replacement spawn cannot charge the eviction grace
+    /// again (CodeRabbit, PR #354 — do not charge completed teardown
+    /// against the remaining spawn cost). Callers that did not recycle keep
+    /// the full cost: their cold start may still need to evict another
+    /// process.
+    ///
+    /// Overshoot bound: if the recycled process exited instantly (the grace
+    /// was never consumed) and the replacement then evicts a peer under cap
+    /// pressure, the call can overshoot its deadline by at most
+    /// 2 x TERMINATE_GRACE. This is accepted under the budget's documented
+    /// invariant: the budget is admission control, and a spawn that has
+    /// started is never cancelled; `retry_after_ms` still advertises the
+    /// full call-wait budget.
+    fn relaxed_after_teardown(&self) -> Self {
+        Self {
+            deadline: self.deadline,
+            spawn_cost: self.spawn_cost.saturating_sub(TERMINATE_GRACE),
+            retry_after_ms: self.retry_after_ms,
+        }
     }
 }
 
@@ -1416,7 +1440,10 @@ impl SerenaSupervisor {
             // is not a failed start, so the marker keeps precedence. Only
             // budgeted (tool-call) callers consult the gate: prewarm and
             // tools/list keep the historical always-attempt form and never
-            // count or check (issue #353 parity contract).
+            // count or check (issue #353 parity contract). A warm entry and
+            // an armed cooldown cannot coexist — a successful insert clears
+            // the accounting — so ordering before the entry fast path below
+            // is moot.
             if budget.is_some() {
                 if let Some(retry_after_ms) = self.restart_loop_refusal(&key).await {
                     return Err(SupervisorError::RestartLoop { retry_after_ms });
@@ -1511,7 +1538,9 @@ impl SerenaSupervisor {
             // key lock. A caller that cannot afford one full spawn
             // (eviction grace + readiness + settle are all inside
             // `spawn_cost`) fails fast; a peer's in-flight spawn is never
-            // cancelled.
+            // cancelled. A caller that has already completed its own
+            // teardown passes with the grace-relaxed cost
+            // (`CallWaitBudget::relaxed_after_teardown`).
             if let Some(budget) = budget {
                 if budget.remaining() < budget.spawn_cost {
                     return Err(SupervisorError::WaitBudgetExceeded {
@@ -2082,6 +2111,13 @@ struct UpstreamFailure {
     message: String,
     /// The request may have reached Serena before this failure.
     dispatched: bool,
+    /// A supervisor-computed recovery budget carried through the failure
+    /// (CodeRabbit, PR #354): the readiness lease's WaitBudgetExceeded,
+    /// RestartLoop, or EvictionRefused error knows its own honest retry
+    /// delay, which the freshness wrap must advertise instead of falling
+    /// back to the activation budget. `None` on failures that carry no
+    /// budget; callers fall back to `activation_retry_ms()`.
+    retry_after_ms: Option<u64>,
 }
 
 impl UpstreamFailure {
@@ -2089,6 +2125,7 @@ impl UpstreamFailure {
         Self {
             message: message.into(),
             dispatched: false,
+            retry_after_ms: None,
         }
     }
 
@@ -2096,6 +2133,15 @@ impl UpstreamFailure {
         Self {
             message: message.into(),
             dispatched: true,
+            retry_after_ms: None,
+        }
+    }
+
+    fn before_dispatch_with_retry(message: impl Into<String>, retry_after_ms: u64) -> Self {
+        Self {
+            message: message.into(),
+            dispatched: false,
+            retry_after_ms: Some(retry_after_ms),
         }
     }
 }
@@ -2326,11 +2372,15 @@ impl SerenaWorkspaceAdapter {
         // resolved call-wait budget is max(explicit, spawn cost + 5s probe
         // margin), so a budget smaller than one spawn is unexpressible by
         // design while a fresh caller always affords exactly one cold spawn.
-        // Defense-in-depth: registry validation bounds every component, but
-        // a pathological programmatic spec whose sum overflows Duration
-        // resolution falls back to ACTIVATION_DEADLINE for both values,
-        // collapsing the probe margin to zero — accepted because config
-        // files cannot express it.
+        // Defense-in-depth: registry validation caps every Duration-consuming
+        // component (settle_s and the queue/activation/barrier/readiness/
+        // probe/ready/liveness timeouts, plus the explicit call-wait, all at
+        // MAX_SUPERVISOR_TIMEOUT_S; `liveness_cache_s` and `lru_min_age_s`
+        // are float-compared and uncapped); only the floored sums below can
+        // exceed the cap, by amounts trivially Instant-safe. A pathological
+        // programmatic spec could still overflow Duration resolution; the
+        // fallback below degrades to ACTIVATION_DEADLINE — accepted, since
+        // only direct code construction can express it.
         let spawn_cost_s =
             spec.ready_timeout_s + TERMINATE_GRACE.as_secs_f64() + spec.freshness.settle_s;
         let spawn_cost = Duration::try_from_secs_f64(spawn_cost_s)
@@ -2494,12 +2544,28 @@ impl SerenaWorkspaceAdapter {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .remove(workspace);
+        let mut recycled = false;
         if !adopt_prewarm {
             self.prewarmed
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .remove(workspace);
-            let recycled = self
+            // Refuse before tearing down a live process: a caller that cannot
+            // afford the upcoming teardown + replacement must not strand the
+            // workspace cold (CodeRabbit PR #354, fresh-eyes round). The full
+            // spawn cost is charged here because the teardown grace is still
+            // upcoming; the post-teardown lease below charges the
+            // grace-relaxed cost.
+            if budget.remaining() < budget.spawn_cost {
+                return Err(PrepareError {
+                    message: SupervisorError::WaitBudgetExceeded {
+                        retry_after_ms: budget.retry_after_ms,
+                    }
+                    .message(),
+                    retry_after_ms: Some(budget.retry_after_ms),
+                });
+            }
+            recycled = self
                 .supervisor
                 .recycle_checked(workspace)
                 .await
@@ -2508,9 +2574,20 @@ impl SerenaWorkspaceAdapter {
                 runtime.runtime_lost();
             }
         }
+        // The recycle already spent the termination grace on this workspace's
+        // teardown, so the replacement spawn cannot charge the eviction grace
+        // again (CodeRabbit, PR #354): relax the pre-spawn affordability
+        // cost. Callers that did not recycle (recycled == false, or the
+        // adopt-prewarm path) keep the full cost — their cold start may
+        // still need to evict a peer.
+        let budget = if recycled {
+            budget.relaxed_after_teardown()
+        } else {
+            budget.clone()
+        };
         let (_url, _lease) = self
             .supervisor
-            .lease_with_budget(workspace, budget)
+            .lease_with_budget(workspace, &budget)
             .await
             .map_err(Self::prepare_error)?;
         if self.freshness.settle_s > 0.0 {
@@ -2527,6 +2604,17 @@ impl SerenaWorkspaceAdapter {
         let text = result_message(result);
         let text = text.trim();
         !text.is_empty() && !matches!(text, "[]" | "{}" | "null")
+    }
+
+    /// The retry budget for a readiness failure: the supervisor-computed
+    /// value carried through `UpstreamFailure` when there is one, the
+    /// activation budget otherwise (CodeRabbit, PR #354). Kept as a named
+    /// helper so the typed-response consumption is pinned by tests and its
+    /// absence is dead code the clippy gate catches.
+    fn readiness_retry_ms(&self, failure: &UpstreamFailure) -> u64 {
+        failure
+            .retry_after_ms
+            .unwrap_or_else(|| self.activation_retry_ms())
     }
 
     async fn readiness_call(
@@ -2793,7 +2881,16 @@ impl SerenaWorkspaceAdapter {
             .supervisor
             .lease_with_budget(workspace, budget)
             .await
-            .map_err(|error| UpstreamFailure::before_dispatch(error.message()))?;
+            .map_err(|error| {
+                // Carry the supervisor's own recovery budget (call-wait,
+                // restart-loop cooldown, or refused-eviction wait) so the
+                // freshness wrap advertises it instead of the activation
+                // budget (CodeRabbit, PR #354).
+                UpstreamFailure::before_dispatch_with_retry(
+                    error.message(),
+                    self.supervisor_retry_ms(&error),
+                )
+            })?;
         if self.observe_generation(runtime, workspace, lease.generation()) {
             return Err(UpstreamFailure::before_dispatch(
                 "Serena process was replaced during the readiness probe",
@@ -2951,11 +3048,17 @@ impl SerenaWorkspaceAdapter {
                     }
                     Ok(Err(error)) => {
                         runtime.mark_flushing();
+                        // A readiness failure that knows its recovery budget
+                        // (the readiness lease's supervisor error) advertises
+                        // it; every other readiness failure recovers via a
+                        // fresh activation, so the activation budget is the
+                        // honest fallback (CodeRabbit, PR #354).
+                        let retry_after_ms = self.readiness_retry_ms(&error);
                         return Err(BackendError::transient(error.message).typed(
                             TypedError::flushing()
                                 .in_workspace(workspace.to_string())
                                 .with_epoch(runtime.epoch())
-                                .with_retry_after_ms(self.activation_retry_ms()),
+                                .with_retry_after_ms(retry_after_ms),
                         ));
                     }
                     Err(_) => {
@@ -5556,6 +5659,251 @@ mod tests {
             "Retry-After is the resolved call-wait budget"
         );
         assert!(typed.kind.retryable());
+    }
+
+    /// A process whose `terminate` blocks for a configurable window,
+    /// simulating teardown that consumes the termination grace.
+    struct SlowTerminateProcess {
+        inner: FakeProcess,
+        terminate_delay: Duration,
+    }
+
+    #[async_trait]
+    impl ManagedProcess for SlowTerminateProcess {
+        fn pid(&self) -> u32 {
+            self.inner.pid()
+        }
+
+        fn has_exited(&mut self) -> bool {
+            self.inner.has_exited()
+        }
+
+        async fn terminate(&mut self) {
+            tokio::time::sleep(self.terminate_delay).await;
+            self.inner.terminate().await;
+        }
+    }
+
+    struct SlowTerminateLauncher {
+        delay: Duration,
+        launches: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ProcessLauncher for SlowTerminateLauncher {
+        async fn launch(&self, _spec: LaunchSpec) -> Result<Box<dyn ManagedProcess>, String> {
+            self.launches.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(SlowTerminateProcess {
+                inner: FakeProcess {
+                    pid: 11,
+                    alive: Arc::new(AtomicBool::new(true)),
+                    terminated: Arc::new(StdMutex::new(Vec::new())),
+                },
+                terminate_delay: self.delay,
+            }))
+        }
+    }
+
+    fn freshness_settings(root: &std::path::Path) -> SerenaSupervisorSpec {
+        let spool = temp_dir("freshness-spool");
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.allowed_roots = vec![root.to_string_lossy().into_owned()];
+        settings.ready_timeout_s = 30.0;
+        settings.freshness.settle_s = 0.0;
+        settings.freshness.spool_dir = Some(spool.to_string_lossy().into_owned());
+        settings.freshness.readiness_symbol = Some("Ready".into());
+        settings
+    }
+
+    // CodeRabbit, PR #354: a completed teardown must not be charged against
+    // the replacement spawn. Default resolution for ready=30, settle=0:
+    // spawn cost 35s, budget 40s. A 6s teardown leaves 34s remaining — below
+    // the full cost (pre-fix refusal) but above the grace-relaxed 30s.
+    #[tokio::test(start_paused = true)]
+    async fn a_completed_teardown_is_not_charged_against_the_replacement_spawn() {
+        let root = temp_dir("teardown-relax");
+        let settings = freshness_settings(&root);
+        let launcher = SlowTerminateLauncher {
+            delay: Duration::from_secs(6),
+            launches: Arc::new(AtomicUsize::new(0)),
+        };
+        let supervisor = Arc::new(supervised(
+            &settings,
+            Arc::new(launcher),
+            alive_probe(),
+            FakeClock::new(),
+        ));
+        let adapter =
+            SerenaWorkspaceAdapter::with_supervisor(&settings, Arc::clone(&supervisor), 5.0)
+                .unwrap();
+        let workspace = root.to_string_lossy().into_owned();
+        supervisor.ensure(&workspace).await.expect("warm start");
+
+        let runtime = adapter.runtime_for(&workspace);
+        let budget = CallWaitBudget::new(adapter.call_wait, adapter.spawn_cost);
+        assert_eq!(adapter.spawn_cost, Duration::from_secs(35));
+        assert_eq!(adapter.call_wait, Duration::from_secs(40));
+        adapter
+            .prepare_workspace(&runtime, &workspace, &budget)
+            .await
+            .expect("a completed teardown must not be charged against the replacement spawn");
+        assert_eq!(
+            supervisor.process_count().await,
+            1,
+            "the replacement spawn must have started"
+        );
+    }
+
+    // Guard cell for the relaxation: a teardown that outruns even the
+    // relaxed cost is still refused — the relaxation cannot degrade into
+    // "never refuse".
+    #[tokio::test(start_paused = true)]
+    async fn a_teardown_longer_than_the_relaxed_cost_is_still_refused() {
+        let root = temp_dir("teardown-guard");
+        let settings = freshness_settings(&root);
+        let launcher = SlowTerminateLauncher {
+            delay: Duration::from_secs(12),
+            launches: Arc::new(AtomicUsize::new(0)),
+        };
+        let supervisor = Arc::new(supervised(
+            &settings,
+            Arc::new(launcher),
+            alive_probe(),
+            FakeClock::new(),
+        ));
+        let adapter =
+            SerenaWorkspaceAdapter::with_supervisor(&settings, Arc::clone(&supervisor), 5.0)
+                .unwrap();
+        let workspace = root.to_string_lossy().into_owned();
+        supervisor.ensure(&workspace).await.expect("warm start");
+
+        let runtime = adapter.runtime_for(&workspace);
+        let budget = CallWaitBudget::new(adapter.call_wait, adapter.spawn_cost);
+        // 40s budget - 12s teardown = 28s remaining < relaxed 30s.
+        match adapter
+            .prepare_workspace(&runtime, &workspace, &budget)
+            .await
+        {
+            Err(failure) => assert_eq!(
+                failure.retry_after_ms,
+                Some(40_000),
+                "the refusal advertises the full call-wait budget"
+            ),
+            Ok(()) => panic!("a teardown that outruns the relaxed cost must still be refused"),
+        }
+        assert_eq!(
+            supervisor.process_count().await,
+            0,
+            "no replacement spawn may start from a refused caller"
+        );
+    }
+
+    // CodeRabbit PR #354 fresh-eyes round: a caller that cannot afford the
+    // upcoming teardown + replacement must refuse BEFORE tearing down the
+    // live process — the workspace stays warm for the next caller.
+    #[tokio::test(start_paused = true)]
+    async fn an_unaffordable_prepare_refuses_before_tearing_down_a_live_process() {
+        let root = temp_dir("prepare-prerefuse");
+        let settings = freshness_settings(&root);
+        let launcher = SlowTerminateLauncher {
+            delay: Duration::from_secs(6),
+            launches: Arc::new(AtomicUsize::new(0)),
+        };
+        let supervisor = Arc::new(supervised(
+            &settings,
+            Arc::new(launcher),
+            alive_probe(),
+            FakeClock::new(),
+        ));
+        let adapter =
+            SerenaWorkspaceAdapter::with_supervisor(&settings, Arc::clone(&supervisor), 5.0)
+                .unwrap();
+        let workspace = root.to_string_lossy().into_owned();
+        supervisor.ensure(&workspace).await.expect("warm start");
+
+        let runtime = adapter.runtime_for(&workspace);
+        let budget = CallWaitBudget::new(adapter.call_wait, adapter.spawn_cost);
+        // Spend 6s of the 40s budget: the remaining 34s cannot cover the
+        // full 35s spawn cost (teardown grace + readiness), so prepare must
+        // refuse without recycling the live process.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        match adapter
+            .prepare_workspace(&runtime, &workspace, &budget)
+            .await
+        {
+            Err(failure) => assert_eq!(failure.retry_after_ms, Some(40_000)),
+            Ok(()) => panic!("an unaffordable prepare must be refused"),
+        }
+        assert_eq!(
+            supervisor.process_count().await,
+            1,
+            "the live process must not be torn down by a refused caller"
+        );
+    }
+
+    // CodeRabbit, PR #354: the relaxed cost subtracts only the termination
+    // grace; the deadline and advertised budget are unchanged.
+    #[test]
+    fn relaxed_after_teardown_subtracts_only_the_grace() {
+        let budget = CallWaitBudget::new(Duration::from_secs(40), Duration::from_secs(35));
+        let relaxed = budget.relaxed_after_teardown();
+        assert_eq!(relaxed.spawn_cost, Duration::from_secs(30));
+        assert_eq!(relaxed.retry_after_ms, budget.retry_after_ms);
+        // The clone-everything-else path keeps the full cost.
+        assert_eq!(budget.clone().spawn_cost, Duration::from_secs(35));
+    }
+
+    // CodeRabbit, PR #354: a readiness lease failure carries the
+    // supervisor's own budget instead of falling back to the activation
+    // default. With an explicit 60s call budget, the activation fallback
+    // would advertise the wrong (40s) value.
+    #[tokio::test(start_paused = true)]
+    async fn readiness_lease_failure_carries_the_call_wait_budget() {
+        let root = temp_dir("readiness-budget");
+        let mut settings = freshness_settings(&root);
+        settings.call_wait_timeout_s = Some(60.0);
+        let supervisor = Arc::new(supervised(
+            &settings,
+            FakeLauncher::new(),
+            alive_probe(),
+            FakeClock::new(),
+        ));
+        let adapter =
+            SerenaWorkspaceAdapter::with_supervisor(&settings, Arc::clone(&supervisor), 5.0)
+                .unwrap();
+        let workspace = root.to_string_lossy().into_owned();
+        assert_eq!(adapter.call_wait, Duration::from_secs(60));
+
+        // A peer holds the workspace's key lock (keyed by the canonical
+        // path, exactly as ensure normalizes it): the readiness lease fails
+        // with WaitBudgetExceeded carrying the resolved call-wait budget.
+        let key = normalize_path(std::path::Path::new(&workspace))
+            .to_string_lossy()
+            .into_owned();
+        let lock = adapter.supervisor().key_lock(&key);
+        let _guard = lock.lock_owned().await;
+        let runtime = adapter.runtime_for(&workspace);
+        let budget = CallWaitBudget::new(adapter.call_wait, adapter.spawn_cost);
+        let failure = adapter
+            .readiness_for_workspace(&runtime, &workspace, &budget)
+            .await
+            .expect_err("a queued readiness lease must fail fast");
+        assert_eq!(
+            failure.retry_after_ms,
+            Some(60_000),
+            "the readiness lease's supervisor budget must be carried, not replaced by the activation default"
+        );
+        assert!(failure.message.contains("retry in 60s"));
+        // Second-layer pin: the typed-response consumption (not just the
+        // UpstreamFailure layer) prefers the carried budget and falls back
+        // to the activation budget for budgetless failures.
+        assert_eq!(adapter.readiness_retry_ms(&failure), 60_000);
+        let budgetless = UpstreamFailure::before_dispatch("Serena session lost");
+        assert_eq!(
+            adapter.readiness_retry_ms(&budgetless),
+            adapter.activation_retry_ms(),
+            "a budgetless readiness failure falls back to the activation budget"
+        );
     }
 
     #[test]

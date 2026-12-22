@@ -1076,9 +1076,11 @@ pub fn build_project_adapters_with_cache(
             // describe the same Serena deployment must share one instance or
             // they would spawn duplicate processes for the same workspace.
             // Key on deployment config only: per-adapter policy the supervisor
-            // never reads (`backend.timeout_seconds`, `auth_timeout_s`) may
-            // differ without splitting the supervisor, runtime maps, or
-            // freshness registries.
+            // never reads (`backend.timeout_seconds`, `auth_timeout_s`,
+            // `call_wait_timeout_s`) may differ without splitting the
+            // supervisor, runtime maps, or freshness registries. The
+            // normalization list is deliberately minimal (see
+            // `deployment_key`).
             let fingerprint = supervisor.deployment_key();
             let shared = if let Some(existing) = cache.serena_routers.get(&fingerprint) {
                 (

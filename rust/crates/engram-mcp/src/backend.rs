@@ -1587,6 +1587,7 @@ mod tests {
                         idle_ttl_s: 1_800.0,
                         lru_min_age_s: crate::registry::SerenaSupervisorSpec::DEFAULT_LRU_MIN_AGE_S,
                         max_processes: Some(3),
+                        prewarm_roots: None,
                         ready_timeout_s: 30.0,
                         liveness_timeout_s: 15.0,
                         liveness_cache_s: 30.0,

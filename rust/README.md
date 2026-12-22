@@ -36,6 +36,31 @@ max_processes = 3
 # restart_loop_threshold = 3
 ```
 
+Optional `prewarm_roots` (issue #355) narrows startup prewarm without touching
+authorization. By default (key absent) every `allowed_roots` entry is prewarmed
+at startup up to `max_processes`. List the roots that should receive a startup
+instance instead:
+
+```toml
+prewarm_roots = ["/path/to/my-project"]
+```
+
+An empty list (`prewarm_roots = []`) disables startup *workspace* prewarm
+entirely, for families that develop only on ephemeral linked worktrees and
+keep canonical checkouts as authorization boundaries. (The `tools/list`
+catalog probe still spawns its upstream at startup — on the first root in
+the allowlist when `prewarm_roots` is nonempty, otherwise the first
+allowed root — so the probe never spends the process budget on an
+excluded root; that probe is not part of workspace prewarm.) Every entry
+must also appear in `allowed_roots` (startup fails closed otherwise). The
+key is prewarm-only:
+`allowed_roots` still gates every `?workspace` request, and an excluded root
+spawns on demand at the first tool call. Excluded roots do not count against
+the prewarm budget — the allowlist filters before the `max_processes` cap is
+applied. Adding the field changes `SerenaSupervisorSpec`'s
+deployment fingerprint, so the first config reload after upgrading stands up a
+fresh shared supervisor (one-time on upgrade).
+
 To roll back during the #289 soak window, remove
 `command`/`args`/`allowed_roots` and set
 `url = "http://127.0.0.1:8893/mcp/my-project"` after restoring the Python

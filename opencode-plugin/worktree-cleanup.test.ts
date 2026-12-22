@@ -328,7 +328,7 @@ describe("classifyGhResult", () => {
   })
   test("not-found stderr is empty, not error", () => {
     expect(
-      classifyGhResult({ ok: false, stdout: "", stderr: "gh: Could not resolve to an issue: 9999" }, () => undefined),
+      classifyGhResult({ ok: false, stdout: "", stderr: "gh: Could not resolve to an issue: 9999" }, () => undefined, { notFoundIsEmpty: true }),
     ).toEqual({ status: "empty" })
   })
   test("auth failure is an error", () => {
@@ -341,6 +341,15 @@ describe("classifyGhResult", () => {
     expect(
       classifyGhResult({ ok: false, stdout: "", stderr: "fatal: could not resolve host: api.github.com" }, () => undefined),
     ).toEqual({ status: "error", message: "fatal: could not resolve host: api.github.com" })
+  })
+  test("not-found on a view call is empty; on a list call it is an error", () => {
+    const parse = () => 0
+    expect(
+      classifyGhResult({ ok: false, stdout: "", stderr: "gh: Could not resolve to an Issue: 9999" }, parse, { notFoundIsEmpty: true }),
+    ).toEqual({ status: "empty" })
+    expect(
+      classifyGhResult({ ok: false, stdout: "", stderr: "gh: Could not resolve to a Repository" }, parse),
+    ).toEqual({ status: "error", message: "gh: Could not resolve to a Repository" })
   })
   test("malformed JSON fails closed", () => {
     expect(classifyGhResult({ ok: true, stdout: "<html>not json", stderr: "" }, () => undefined)).toEqual({
@@ -932,8 +941,64 @@ describe("worktree cleaner lifecycle", () => {
     expect(await pathExists(foreign)).toBe(true)
   })
 
-  test("apply: never trashes plain files inside a configured pool", async () => {
-    const strayFile = path.join(harness.pool, "notes.txt")
+  test("truncated gh list results fail closed", async () => {
+    const dir = await harness.makeWorktree("379-truncated", "379-truncated-list")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    const full = Array.from({ length: 100 }, (_, i) => ({ state: "MERGED", headRefOid: sha, n: i }))
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "379-truncated-list", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify(full))
+    setGhState(["issue", "view", "379", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 379 }))
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    await cleaner.evaluate("test-truncated")
+    cleaner.dispose()
+    expect(await pathExists(dir)).toBe(true)
+    expect(harness.metrics.some((event) => event["kind"] === "worktree_cleanup_gh_error")).toBe(true)
+  })
+
+  test("referencing search counts only word-boundary matches", async () => {
+    const dir = await harness.makeWorktree("380-decoy", "380-decoy-number")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "380-decoy-number", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "380", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 380 }))
+    // A decoy: an open PR mentioning 1380, not 380.
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--state", "open", "--search", "380 in:title,body", "--json", "number,title,body", "--limit", "100"], JSON.stringify([{ number: 1, title: "fix 1380 regression", body: "" }]))
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    await cleaner.evaluate("test-decoy")
+    cleaner.dispose()
+    expect(await pathExists(dir)).toBe(false)
+
+    // A genuine open-PR reference blocks removal.
+    const dir2 = await harness.makeWorktree("381-blocked", "381-referenced-by-open-pr")
+    const sha2 = run("git", ["rev-parse", "HEAD"], dir2).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "381-referenced-by-open-pr", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha2 }]))
+    setGhState(["issue", "view", "381", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 381 }))
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--state", "open", "--search", "381 in:title,body", "--json", "number,title,body", "--limit", "100"], JSON.stringify([{ number: 2, title: "follow-up for #381", body: "see 381" }]))
+    const blocker = harness.cleaner({ projects: ["engram"], apply: true })
+    await blocker.evaluate("test-genuine-reference")
+    blocker.dispose()
+    expect(await pathExists(dir2)).toBe(true)
+  })
+
+  test("apply: a failed removal after cache clearing keeps the worktree tree", async () => {
+    const dir = await harness.makeWorktree("382-failclean", "382-failed-removal")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    await mkdir(path.join(dir, ".zvec-grep"), { recursive: true })
+    await writeFile(path.join(dir, ".zvec-grep", "manifest.json"), "{}\n")
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "382-failed-removal", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "382", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 382 }))
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true },
+      {
+        runRemovalGit: async () => ({ ok: false, stdout: "", stderr: "simulated removal failure" }),
+      },
+    )
+    await cleaner.evaluate("test-failed-removal")
+    cleaner.dispose()
+    // The tree survives (caches are tool-owned and rebuildable).
+    expect(await pathExists(path.join(dir, "README.md"))).toBe(true)
+    expect(harness.logs.some((line) => line.includes("failed to remove"))).toBe(true)
+  })
+
+  test("apply: never trashes plain files inside a configured pool", async () => {    const strayFile = path.join(harness.pool, "notes.txt")
     await writeFile(strayFile, "operator note\n")
     const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
     await cleaner.evaluate("test-pool-file")

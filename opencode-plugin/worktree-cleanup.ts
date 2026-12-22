@@ -213,16 +213,24 @@ export type GhResult<T> =
   | { status: "empty" }
   | { status: "error"; message: string }
 
-// gh's own not-found diagnostics. "Could not resolve host" (a network
-// failure) must NOT match — only gh's object-resolution failures are an
-// "empty" result; anything else fails closed as an error.
+// gh's own not-found diagnostics for object-view calls (issue view / pr
+// view): "Could not resolve to an Issue" means the object does not exist,
+// which is a legitimate empty result. List/search calls never legitimately
+// return these diagnostics with a non-zero exit (an empty list is a normal
+// `[]` with exit 0), so for them any non-zero exit — including a
+// not-found-looking message — fails closed as an error. "Could not resolve
+// host" (a network failure) must NOT match for either call shape.
 const NOT_FOUND_PATTERN = /not found|no pull requests|could not resolve to (?:an? |a )?(?:issue|pullrequest|pull request|user|repository)/i
 
-export function classifyGhResult<T>(result: ProcessResult, parse: (raw: string) => T | undefined): GhResult<T> {
+export function classifyGhResult<T>(
+  result: ProcessResult,
+  parse: (raw: string) => T | undefined,
+  options: { notFoundIsEmpty?: boolean } = {},
+): GhResult<T> {
   if (!result.ok) {
-    // Only stderr carries gh's own "not found" diagnostics; stdout text is
-    // untrusted (a proxy error page containing "not found" must be an error).
-    if (NOT_FOUND_PATTERN.test(result.stderr)) {
+    // Only stderr carries gh's own diagnostics; stdout text is untrusted (a
+    // proxy error page containing "not found" must be an error).
+    if (options.notFoundIsEmpty && NOT_FOUND_PATTERN.test(result.stderr)) {
       return { status: "empty" }
     }
     return { status: "error", message: result.stderr.trim() || result.stdout.trim() || "gh failed" }
@@ -306,6 +314,7 @@ export async function fetchGithubFacts(options: {
         if (number === undefined) return undefined
         return { number, state }
       },
+      { notFoundIsEmpty: true },
     )
     if (issue.status === "error") return { ...facts, error: issue.message }
     if (issue.status === "ok") facts.issue = issue.data
@@ -319,14 +328,20 @@ export async function fetchGithubFacts(options: {
         "--search",
         `${parsed.number} in:title,body`,
         "--json",
-        "number",
+        "number,title,body",
         "--limit",
         String(GH_LIST_LIMIT),
       ]),
       (raw) => {
-        const list = raw as Array<{ number?: unknown }>
+        const list = raw as Array<{ number?: unknown; title?: unknown; body?: unknown }>
         if (!Array.isArray(list)) return undefined
-        return list
+        // Word-boundary match: issue 302 must not be satisfied by "1302"
+        // or "3020" inside titles or bodies.
+        const token = new RegExp(`\\b${parsed.number}\\b`)
+        return list.filter(
+          (item) =>
+            token.test(String(item.title || "")) || token.test(String(item.body || "")),
+        )
       },
     )
     if (referencing.status === "ok" && referencing.data.length >= GH_LIST_LIMIT) {
@@ -344,6 +359,7 @@ export async function fetchGithubFacts(options: {
         if (state === undefined || number === undefined) return undefined
         return { number, state }
       },
+      { notFoundIsEmpty: true },
     )
     if (pr.status === "error") return { ...facts, error: pr.message }
     if (pr.status === "ok") facts.referencedPr = pr.data
@@ -1303,7 +1319,12 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
    * produces a logged failed removal and the worktree is kept (fail-safe,
    * recoverable). The decision pass's exclusion-based dirty flag is not
    * enough because it also excludes plugin-owned caches, which ARE deleted
-   * here (tool-owned, never user work) when they are the only dirt.
+   * here (tool-owned, never user work) when they are the only dirt. The
+   * deletion is conditional on the confirmed removal: only the apply branch
+   * passes cleanCaches=true, immediately before `git worktree remove` in
+   * the same loop iteration, and paths are child-scoped to this worktree.
+   * If the removal then fails, the worktree is kept and the caches rebuild
+   * on the next index pass.
    */
   async function isRemovalClean(directory: string, cleanCaches: boolean): Promise<boolean | undefined> {
     const statusArgs = ["status", "--porcelain", "-z", "--untracked-files=normal", "--", ":/"]
@@ -1448,7 +1469,10 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       for (const { candidate, decision } of decisions) {
         if (disposed) return
         await refreshLockMtime()
-        if (decision.action === "keep") continue
+        if (decision.action === "keep") {
+          log(`[engram-plugin] worktree-cleanup keep ${candidate.directory} (${decision.reason})`)
+          continue
+        }
         // Shared consume-time confirmation so the dry-run report always
         // equals what apply would do: the full gate re-runs with fresh
         // fetchers, then the authoritative cleanliness check runs with the

@@ -650,7 +650,7 @@ describe("worktree cleaner lifecycle", () => {
 
     harness.sessionInfos.set("ses_live", { directory: dir, updatedAtMs: Date.now() })
     const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
-    await cleaner.observeSession("ses_live", "busy")
+    await cleaner.observeSession("ses_live")
     // Persistence is best-effort (events never block): let the async
     // merge-on-save settle before loading it from a fresh instance.
     await new Promise((resolve) => setTimeout(resolve, 50))
@@ -674,7 +674,7 @@ describe("worktree cleaner lifecycle", () => {
       },
     }
     const aged = harness.cleaner({ projects: ["engram"], apply: true })
-    await aged.observeSession("ses_live", "idle")
+    await aged.observeSession("ses_live")
     await aged.evaluate("test-old-session")
     aged.dispose()
     expect(await pathExists(dir)).toBe(false)
@@ -686,7 +686,7 @@ describe("worktree cleaner lifecycle", () => {
     await mkdir(nested, { recursive: true })
     harness.sessionInfos.set("ses_nested", { directory: nested, updatedAtMs: Date.now() })
     const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
-    await cleaner.observeSession("ses_nested", "idle")
+    await cleaner.observeSession("ses_nested")
     await cleaner.evaluate("test-subdir-session")
     cleaner.dispose()
     expect(await pathExists(orphan)).toBe(true)

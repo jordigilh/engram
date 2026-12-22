@@ -1518,6 +1518,18 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     }
     const liveSession = await liveSessionFor(candidateReal)
     if (candidate.kind === "nongit") {
+      // Re-probe the classification instead of trusting the decision pass:
+      // a directory that gained a `.git` entry or became a bare repository
+      // between the pool scan and the trash move must not be trashed as an
+      // orphan shell.
+      try {
+        await stat(path.join(candidateReal, ".git"))
+        return undefined // classification changed: keep
+      } catch {
+        /* still no .git entry */
+      }
+      const bareProbe = await runGit(["rev-parse", "--is-bare-repository"], candidateReal)
+      if (bareProbe.ok && bareProbe.stdout.trim() === "true") return undefined
       const fresh: WorktreeCandidate = { ...candidate, liveSession }
       return decideWorktreeRemoval(fresh)
     }

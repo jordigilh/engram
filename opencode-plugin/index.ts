@@ -292,6 +292,14 @@ function readV2SessionID(event: unknown): string {
 type PluginContext = Parameters<Parameters<typeof Plugin.define>[0]["setup"]>[0]
 
 /** Initialize Engram hooks and workspace-aware zvec readiness for this checkout. */
+/** Session events that feed the cleanup observer (schema-verified names). */
+const CLEANUP_SESSION_EVENTS = new Set([
+  "session.idle",
+  "session.status",
+  "session.created",
+  "session.moved",
+])
+
 async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | void> {
   const directory = ctx.location.directory || ""
   logBuildLine()
@@ -572,11 +580,11 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
         // session.moved (session-event.js), session.status and session.idle
         // (session-status-event.js; session.idle is marked deprecated there
         // but still defined and emitted), and worktree.updated (worktree.js).
-        if ((type === "session.idle" || type === "worktree.updated") && worktreeCleaner) {
+        if (worktreeCleaner && (type === "session.idle" || type === "worktree.updated")) {
           worktreeCleaner.schedule(type)
         }
         const sessionID = readV2SessionID(event)
-        if (worktreeCleaner && (type === "session.idle" || type === "session.status" || type === "session.created" || type === "session.moved")) {
+        if (worktreeCleaner && CLEANUP_SESSION_EVENTS.has(type)) {
           if (sessionID) {
             // The busy/idle distinction is not needed: liveness is governed
             // by recency alone (see worktree-cleanup.ts observeSession).

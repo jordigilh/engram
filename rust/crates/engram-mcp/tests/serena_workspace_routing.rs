@@ -439,6 +439,9 @@ fn specification(roots: &[std::path::PathBuf], port_base: u16) -> SerenaSupervis
         ready_timeout_s: 5.0,
         liveness_timeout_s: 2.0,
         liveness_cache_s: 30.0,
+        call_wait_timeout_s: None,
+        restart_loop_threshold:
+            engram_mcp::registry::SerenaSupervisorSpec::DEFAULT_RESTART_LOOP_THRESHOLD,
         freshness: engram_mcp::registry::SerenaFreshnessSpec {
             probe_timeout_s: 5.0,
             ..Default::default()

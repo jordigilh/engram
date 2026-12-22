@@ -40,4 +40,6 @@ url = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }
+# test-util enables tokio::test(start_paused) for the call-wait budget cells.
+tokio = { workspace = true, features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }

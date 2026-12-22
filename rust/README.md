@@ -29,6 +29,11 @@ allowed_roots = ["/path/to/my-project", "/path/to/another-checkout"]
 port_base = 19000
 idle_ttl_s = 1800
 max_processes = 3
+# Optional (#353): per-call availability-wait bound and restart-loop
+# fail-fast threshold. Omitted values select one full restart+warmup cycle
+# and 3 consecutive failed starts.
+# call_wait_timeout_s = 60
+# restart_loop_threshold = 3
 ```
 
 To roll back during the #289 soak window, remove
@@ -103,6 +108,40 @@ Implemented:
   `ready_timeout_s + TERMINATE_GRACE (5 s) + settle_s + 5 s` so a cold spawn
   and the configured settle delay fit inside the activation budget. A planned supervisor recycle maps to a
   runtime-generation bump so a lost upstream is never served as ready.
+- Bounded Serena call waits, honest retry budgets, and restart-loop
+  fail-fast (#353): a caller queued behind a restarting/warming workspace
+  instance fails fast with a retryable `workspace_flushing` (503) envelope
+  whose `Retry-After` is the resolved per-call wait budget instead of
+  hanging through restart cycles. Optional config keys under
+  `[instances.*.backends.serena]`: `call_wait_timeout_s` (default
+  `max(explicit, ready_timeout_s + TERMINATE_GRACE (5 s) + settle_s + 5 s)`
+  — one full restart+warmup cycle; a budget smaller than one spawn is
+  unexpressible by design) and `restart_loop_threshold` (default 3
+  consecutive failed starts). The budget is a *wait* bound on availability —
+  the per-workspace key lock, the activation lock, and the cold-spawn
+  pre-check — not an end-to-end latency bound: the warm fast path never
+  consults it, and an in-flight spawn is never cancelled (the pre-check
+  runs before port allocation, refusing only callers that cannot afford one
+  spawn). The restart-loop refusal is a cooldown (`ready_timeout_s +
+  TERMINATE_GRACE + 5 s`), not a latch: after it elapses exactly one
+  budgeted spawn attempt is permitted (prewarm and `tools/list` keep the
+  historical always-attempt form), its failure re-arms the window, and a
+  successful start clears the accounting. Only explicit `Spawn`/`NotReady`
+  returns on the tool-call path count toward the threshold — cancellation
+  rollbacks, `NoPortAvailable`, `Starting`, `EvictionRefused`, and `Stopped`
+  never do, and prewarm/`tools/list` (which keep the historical unbounded
+  form) never count or check. The threshold counts failed *start attempts*,
+  not client calls: one call against a broken upstream spans several
+  internal start attempts and can trip the cooldown on its own.
+  Wait-path enforcement parity: bounded — `tools/call` on both the
+  freshness and non-freshness Serena routes; unbounded by design — startup
+  prewarm, `tools/list` catalog fetches, `stop()`, and lifecycle sweeps
+  (the workspace auth check is separately bounded by `auth_timeout_s`).
+  Both new budgets are carried verbatim through the typed envelope
+  (`retry_after_ms`) and the `Retry-After` header. Both are upper bounds —
+  one full recovery cycle, never shorter than actual recovery — not ETAs:
+  a caller refused just before a window expires is still told the full
+  budget.
 - Typed `-32002` envelopes: upstream `workspace_unbound` (409) and
   `workspace_flushing` (503 + `Retry-After`) are relayed unchanged;
   `outcome_unknown` (409, non-retryable) is gateway-owned for

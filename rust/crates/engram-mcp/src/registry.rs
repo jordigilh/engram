@@ -125,6 +125,19 @@ pub struct SerenaSupervisorSpec {
     pub ready_timeout_s: f64,
     pub liveness_timeout_s: f64,
     pub liveness_cache_s: f64,
+    /// Optional explicit per-call bound on how long a Serena tool call may
+    /// wait for workspace availability (issue #353). `None` selects the
+    /// floor: `ready_timeout_s + TERMINATE_GRACE + settle_s + 5` — one full
+    /// restart+warmup cycle. The adapter resolves `max(explicit, floor)`;
+    /// a budget smaller than one spawn is unexpressible by design because
+    /// it would refuse every cold spawn.
+    pub call_wait_timeout_s: Option<f64>,
+    /// Consecutive failed starts (launch error or not ready within
+    /// `ready_timeout_s`) before a workspace enters restart-loop refusal
+    /// (issue #353). The refusal is a cooldown, not a latch: after
+    /// `ready_timeout_s + TERMINATE_GRACE + 5` elapses, one spawn attempt
+    /// is permitted; success clears the counter.
+    pub restart_loop_threshold: u32,
     pub freshness: SerenaFreshnessSpec,
 }
 
@@ -138,13 +151,17 @@ impl SerenaSupervisorSpec {
     pub const DEFAULT_READY_TIMEOUT_S: f64 = 30.0;
     pub const DEFAULT_LIVENESS_TIMEOUT_S: f64 = 15.0;
     pub const DEFAULT_LIVENESS_CACHE_S: f64 = 30.0;
+    pub const DEFAULT_RESTART_LOOP_THRESHOLD: u32 = 3;
 
     /// Identity of the Serena deployment a project route describes. The
     /// process-wide supervisor, runtime maps, and freshness registries are
     /// shared by this key, so per-adapter policy that the supervisor never
-    /// reads (`auth_timeout_s`) must not split it. Normalizing only that field
-    /// before formatting keeps every other field, including future ones, in
-    /// the key without hand-maintaining a field list.
+    /// reads (`auth_timeout_s`, `call_wait_timeout_s`) must not split it.
+    /// The normalization list is deliberately minimal: freshness tuning
+    /// keys are also adapter-read but retained, so routes tuning them keep
+    /// distinct shared state. Normalizing only those fields before
+    /// formatting keeps every other field, including future ones, in the
+    /// key without hand-maintaining a field list.
     ///
     /// Adding a field changes this Debug key for every deployment, including
     /// ones that never set it: a mid-flight config reload that re-parses the
@@ -153,6 +170,7 @@ impl SerenaSupervisorSpec {
     pub fn deployment_key(&self) -> String {
         let mut deployment = self.clone();
         deployment.auth_timeout_s = Self::DEFAULT_AUTH_TIMEOUT_S;
+        deployment.call_wait_timeout_s = None;
         format!("{deployment:?}")
     }
 }
@@ -470,6 +488,8 @@ fn parse_supervisor(
             "barrier_timeout_s",
             "readiness_timeout_s",
             "recovery_command",
+            "call_wait_timeout_s",
+            "restart_loop_threshold",
         ] {
             if settings.contains_key(key) {
                 return Err(format!(
@@ -611,6 +631,50 @@ fn parse_supervisor(
         }
         None => Some(SerenaSupervisorSpec::DEFAULT_MAX_PROCESSES),
     };
+    // Same usable-duration guards as ready_timeout_s, applied to the explicit
+    // value BEFORE the adapter's max(explicit, floor) resolution so an
+    // unusable duration never silently becomes the floor.
+    let call_wait_timeout_s = match settings.get("call_wait_timeout_s") {
+        Some(value) => {
+            let value = value
+                .as_float()
+                .or_else(|| value.as_integer().map(|value| value as f64))
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .ok_or_else(|| {
+                    format!(
+                        "Backend {project:?}/{backend:?} call_wait_timeout_s must be a positive number"
+                    )
+                })?;
+            let duration = std::time::Duration::try_from_secs_f64(value).map_err(|_| {
+                format!(
+                    "Backend {project:?}/{backend:?} call_wait_timeout_s must be a usable duration"
+                )
+            })?;
+            if duration.is_zero() {
+                return Err(format!(
+                    "Backend {project:?}/{backend:?} call_wait_timeout_s must be greater than zero"
+                ));
+            }
+            if value > MAX_SUPERVISOR_TIMEOUT_S {
+                return Err(format!(
+                    "Backend {project:?}/{backend:?} call_wait_timeout_s must be at most {MAX_SUPERVISOR_TIMEOUT_S}s"
+                ));
+            }
+            Some(value)
+        }
+        None => None,
+    };
+    let restart_loop_threshold = match settings.get("restart_loop_threshold") {
+        Some(value) => value
+            .as_integer()
+            .filter(|value| *value >= 1 && *value <= 64)
+            .ok_or_else(|| {
+                format!(
+                    "Backend {project:?}/{backend:?} restart_loop_threshold must be an integer between 1 and 64"
+                )
+            })? as u32,
+        None => SerenaSupervisorSpec::DEFAULT_RESTART_LOOP_THRESHOLD,
+    };
     let freshness = parse_freshness(project, backend, settings)?;
     Ok(Some(SerenaSupervisorSpec {
         command: template,
@@ -626,6 +690,8 @@ fn parse_supervisor(
         ready_timeout_s,
         liveness_timeout_s,
         liveness_cache_s,
+        call_wait_timeout_s,
+        restart_loop_threshold,
         freshness,
     }))
 }
@@ -747,19 +813,34 @@ fn optional_non_negative_f64(
     default: f64,
 ) -> Result<f64, String> {
     match settings.get(key) {
-        Some(value) => value
-            .as_float()
-            .or_else(|| value.as_integer().map(|value| value as f64))
-            .filter(|value| {
-                value.is_finite()
-                    && *value >= 0.0
-                    && std::time::Duration::try_from_secs_f64(*value).is_ok()
-            })
-            .ok_or_else(|| {
-                format!(
-                    "Backend {project:?}/{backend:?} {key} must be a non-negative number representable as a duration"
-                )
-            }),
+        Some(value) => {
+            let value = value
+                .as_float()
+                .or_else(|| value.as_integer().map(|value| value as f64))
+                .filter(|value| {
+                    value.is_finite()
+                        && *value >= 0.0
+                        && std::time::Duration::try_from_secs_f64(*value).is_ok()
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "Backend {project:?}/{backend:?} {key} must be a non-negative number representable as a duration"
+                    )
+                })?;
+            // Capped like the positive-duration siblings: `Duration` accepts
+            // values far beyond `Instant`'s range, and this field feeds the
+            // spawn-cost/call-wait floors whose `Instant::now() + budget`
+            // arithmetic would panic on every call (CodeRabbit, PR #354).
+            // The cap bounds only the configured component; the adapter's
+            // post-floor resolved values (ready + grace + settle + margin)
+            // may legitimately exceed it.
+            if value > MAX_SUPERVISOR_TIMEOUT_S {
+                return Err(format!(
+                    "Backend {project:?}/{backend:?} {key} must be at most {MAX_SUPERVISOR_TIMEOUT_S}s"
+                ));
+            }
+            Ok(value)
+        }
         None => Ok(default),
     }
 }
@@ -802,7 +883,23 @@ fn optional_positive_f64(
             let duration = std::time::Duration::try_from_secs_f64(value).map_err(|_| {
                 format!("Backend {project:?}/{backend:?} {key} must be a usable duration")
             })?;
-            if matches!(key, "ready_timeout_s" | "liveness_timeout_s") {
+            // Duration-consuming supervisor/freshness timeouts share one cap:
+            // `Duration` accepts values far beyond `Instant`'s range, and
+            // every one of these feeds tokio timeout/deadline arithmetic
+            // that would panic on overflow (CodeRabbit, PR #354). The cap
+            // bounds only the configured component; floored sums (e.g. the
+            // activation deadline's ready + grace + settle + margin) may
+            // legitimately exceed it.
+            if matches!(
+                key,
+                "ready_timeout_s"
+                    | "liveness_timeout_s"
+                    | "activation_deadline_s"
+                    | "queue_timeout_s"
+                    | "barrier_timeout_s"
+                    | "readiness_timeout_s"
+                    | "probe_timeout_s"
+            ) {
                 if duration.is_zero() {
                     return Err(format!(
                         "Backend {project:?}/{backend:?} {key} must be greater than zero"
@@ -1211,6 +1308,166 @@ env = { SERENA_HOME = "/tmp/serena" }
             "{error}"
         );
         assert_eq!(supervisor.env["SERENA_HOME"], "/tmp/serena");
+        assert_eq!(supervisor.call_wait_timeout_s, None);
+        assert_eq!(
+            supervisor.restart_loop_threshold,
+            SerenaSupervisorSpec::DEFAULT_RESTART_LOOP_THRESHOLD
+        );
+    }
+
+    #[test]
+    fn call_wait_and_restart_loop_keys_parse_with_guards() {
+        let registry = parse(
+            r#"
+[instances.demo.backends.serena]
+kind = "http"
+workspace_routing = true
+command = "/opt/serena"
+args = ["--port", "{port}", "--project", "{workspace}"]
+allowed_roots = ["/checkout"]
+call_wait_timeout_s = 90
+restart_loop_threshold = 5
+"#,
+        )
+        .unwrap();
+        let supervisor = registry
+            .get("demo")
+            .unwrap()
+            .backend("serena")
+            .unwrap()
+            .supervisor
+            .as_ref()
+            .expect("supervisor");
+        assert_eq!(supervisor.call_wait_timeout_s, Some(90.0));
+        assert_eq!(supervisor.restart_loop_threshold, 5);
+
+        for (config, marker) in [
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/c\"]\ncall_wait_timeout_s=0\n",
+                "call_wait_timeout_s must be a positive number",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/c\"]\ncall_wait_timeout_s=1e30\n",
+                "call_wait_timeout_s must be a usable duration",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/c\"]\ncall_wait_timeout_s=1e19\n",
+                "call_wait_timeout_s must be at most",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/c\"]\nrestart_loop_threshold=0\n",
+                "restart_loop_threshold must be an integer between 1 and 64",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/c\"]\nrestart_loop_threshold=65\n",
+                "restart_loop_threshold must be an integer between 1 and 64",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\nurl=\"http://127.0.0.1:8912/mcp\"\ncall_wait_timeout_s=60\n",
+                "call_wait_timeout_s requires a supervisor command",
+            ),
+            (
+                "[instances.demo.backends.serena]\nkind=\"http\"\nurl=\"http://127.0.0.1:8912/mcp\"\nrestart_loop_threshold=3\n",
+                "restart_loop_threshold requires a supervisor command",
+            ),
+        ] {
+            let error = parse(config).unwrap_err();
+            assert!(error.contains(marker), "expected {marker:?} in {error:?}");
+        }
+    }
+
+    // CodeRabbit, PR #354: the adapter-resolved call-wait budget must not
+    // split the shared supervisor identity; the supervisor-consumed
+    // restart-loop threshold must.
+    #[test]
+    fn deployment_key_ignores_call_wait_but_keeps_restart_loop_threshold() {
+        let base = r#"
+[instances.demo.backends.serena]
+kind = "http"
+workspace_routing = true
+command = "/opt/serena"
+args = ["--port", "{port}", "--project", "{workspace}"]
+allowed_roots = ["/checkout"]
+"#;
+        let with_wait = format!("{base}call_wait_timeout_s = 60\n");
+        let with_other_wait = format!("{base}call_wait_timeout_s = 90\n");
+        let with_threshold = format!("{base}restart_loop_threshold = 5\n");
+
+        let key = |config: &str| {
+            let registry = parse(config).unwrap();
+            registry
+                .get("demo")
+                .unwrap()
+                .backend("serena")
+                .unwrap()
+                .supervisor
+                .as_ref()
+                .expect("supervisor")
+                .deployment_key()
+        };
+        assert_eq!(
+            key(base),
+            key(&with_wait),
+            "routes differing only in call_wait_timeout_s must share a supervisor"
+        );
+        assert_eq!(
+            key(&with_wait),
+            key(&with_other_wait),
+            "any two explicit call-wait values must share a supervisor"
+        );
+        assert_ne!(
+            key(base),
+            key(&with_threshold),
+            "restart_loop_threshold is supervisor-consumed and must stay in the key"
+        );
+    }
+
+    // CodeRabbit, PR #354: settle_s feeds the spawn-cost/call-wait floors
+    // whose Instant arithmetic overflows long before Duration does; cap it
+    // like its positive-duration siblings.
+    #[test]
+    fn settle_s_is_capped_at_the_supervisor_timeout_bound() {
+        let base = r#"
+[instances.demo.backends.serena]
+kind = "http"
+workspace_routing = true
+command = "/opt/serena"
+args = ["--port", "{port}", "--project", "{workspace}"]
+allowed_roots = ["/checkout"]
+"#;
+        let registry = parse(&format!("{base}settle_s = 86400\n")).unwrap();
+        let supervisor = registry
+            .get("demo")
+            .unwrap()
+            .backend("serena")
+            .unwrap()
+            .supervisor
+            .as_ref()
+            .expect("supervisor");
+        assert_eq!(supervisor.freshness.settle_s, 86_400.0);
+
+        let error = parse(&format!("{base}settle_s = 1e19\n")).unwrap_err();
+        assert!(
+            error.contains("settle_s must be at most"),
+            "expected the settle_s cap in {error:?}"
+        );
+
+        // The five Duration-consuming freshness timeouts share the same
+        // Instant-overflow class and the same cap (fresh-eyes round): one
+        // representative rejection plus the shared-code receipt above.
+        for key in [
+            "activation_deadline_s",
+            "queue_timeout_s",
+            "barrier_timeout_s",
+            "readiness_timeout_s",
+            "probe_timeout_s",
+        ] {
+            let error = parse(&format!("{base}{key} = 1e19\n")).unwrap_err();
+            assert!(
+                error.contains(&format!("{key} must be at most")),
+                "expected the {key} cap in {error:?}"
+            );
+        }
     }
 
     #[test]

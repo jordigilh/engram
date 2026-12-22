@@ -119,6 +119,14 @@ export interface GithubFacts {
    * endpoint failure: it must not advance the gh-failure backoff counter.
    */
   truncated?: boolean
+  /**
+   * Object-view calls that returned a not-found/empty result. GitHub
+   * answers 404 for both non-existent objects and access-denied ones (an
+   * unauthenticated evaluator on a private repository), so a steady stream
+   * of empties is reported as a metric: the common misconfiguration stays
+   * observable instead of silently disabling cleanup.
+   */
+  emptyResults?: number
 }
 
 export interface WorktreeCandidate {
@@ -335,6 +343,7 @@ export async function fetchGithubFacts(options: {
       { notFoundIsEmpty: true },
     )
     if (issue.status === "error") return { ...facts, error: issue.message }
+    if (issue.status === "empty") return { ...facts, emptyResults: (facts.emptyResults ?? 0) + 1 }
     if (issue.status === "ok") facts.issue = issue.data
     const referencing = classifyGhResult(
       await runGh([
@@ -351,23 +360,27 @@ export async function fetchGithubFacts(options: {
         String(GH_LIST_LIMIT),
       ]),
       (raw) => {
+        // Return the RAW list: truncation must be detected before the
+        // word-boundary filter drops entries.
         const list = raw as Array<{ number?: unknown; title?: unknown; body?: unknown }>
         if (!Array.isArray(list)) return undefined
-        // Word-boundary match: issue 302 must not be satisfied by "1302"
-        // or "3020" inside titles or bodies.
-        const token = new RegExp(`\\b${parsed.number}\\b`)
-        return list.filter(
-          (item) =>
-            token.test(String(item.title || "")) || token.test(String(item.body || "")),
-        )
+        return list
       },
     )
+    // Truncation on the raw page: a full page may hide a blocking PR beyond
+    // the first page, filtered or not.
     if (referencing.status === "ok" && referencing.data.length >= GH_LIST_LIMIT) {
-      // A full page may hide a blocking PR: report truncation, fail closed.
       return { ...facts, error: `open-pr search for issue ${parsed.number} truncated at ${GH_LIST_LIMIT} results`, truncated: true }
     }
     if (referencing.status === "error") return { ...facts, error: referencing.message }
-    if (referencing.status === "ok") facts.openPrsReferencingIssue = referencing.data.length
+    if (referencing.status === "ok") {
+      // Word-boundary match: issue 302 must not be satisfied by "1302"
+      // or "3020" inside titles or bodies.
+      const token = new RegExp(`\\b${parsed.number}\\b`)
+      facts.openPrsReferencingIssue = referencing.data.filter(
+        (item) => token.test(String(item.title || "")) || token.test(String(item.body || "")),
+      ).length
+    }
   } else if (parsed?.kind === "pr") {
     const pr = classifyGhResult(
       await runGh(["pr", "view", String(parsed.number), ...base, "--json", "state,number"]),
@@ -380,6 +393,7 @@ export async function fetchGithubFacts(options: {
       { notFoundIsEmpty: true },
     )
     if (pr.status === "error") return { ...facts, error: pr.message }
+    if (pr.status === "empty") return { ...facts, emptyResults: (facts.emptyResults ?? 0) + 1 }
     if (pr.status === "ok") facts.referencedPr = pr.data
   }
   return facts
@@ -552,28 +566,31 @@ export function parseWorktreeList(output: string): GitWorktreeEntry[] {
 /**
  * Parse `git status --porcelain -z` output into file paths. Two record
  * shapes exist across git versions: `XY <path>` in one NUL-terminated
- * record, or `XY\0<path>\0` where the space becomes a NUL. Rename/copy
- * records carry the original path as one extra token after the new path.
- * Renames therefore count as tracked dirt on the new path, and every
- * continuation is paired so it is never misread as a bare path.
+ * record, or `XY\0<path>\0` where the space becomes a NUL. Status letters
+ * may be lowercase too (submodule states: `m` modified content, `t`
+ * untracked content), so both cases are accepted. Rename/copy records carry
+ * the original path as one extra token after the new path, so renames count
+ * as tracked dirt on the new path and every continuation is paired.
  */
 export function parsePorcelainZ(output: string): string[] {
   const tokens = output.split("\0").filter(Boolean)
   const paths: string[] = []
+  const statusPrefix = /^[A-Za-z? ][A-Za-z? ] ./
+  const statusOnly = /^[A-Za-z? ][A-Za-z? ]$/
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index]!
-    if (/^[A-Z? ][A-Z? ] ./.test(token)) {
+    if (statusPrefix.test(token)) {
       // `XY <path>` in one record.
       paths.push(token.slice(3))
-      if (/[RC]/.test(token.slice(0, 2))) index += 1
-    } else if (/^[A-Z? ][A-Z? ]$/.test(token)) {
+      if (/[RCrc]/.test(token.slice(0, 2))) index += 1
+    } else if (statusOnly.test(token)) {
       // `XY\0<path>\0`: status-only token, path in the next token.
       const status = token
       const next = tokens[index + 1]
       if (next === undefined) break
       paths.push(next)
       index += 1
-      if (/[RC]/.test(status)) index += 1
+      if (/[RCrc]/.test(status)) index += 1
     } else if (paths.length > 0) {
       // Unpaired continuation of a previous record: not a path of its own.
       continue
@@ -1014,6 +1031,16 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
   /** Health bookkeeping for one gh result; shared by both evaluation phases. */
   function recordGhResult(github: GithubFacts | "unknown", directory: string): void {
     if (github === "unknown") return
+    if (github.emptyResults !== undefined && github.emptyResults > 0) {
+      // Steady empties can mean a broken token on a private repository
+      // (GitHub answers 404 for access-denied): keep them observable.
+      logMetric({
+        kind: "worktree_cleanup_gh_empty",
+        ts: new Date().toISOString(),
+        directory,
+        emptyResults: github.emptyResults,
+      })
+    }
     if (github.error !== undefined) {
       if (github.truncated) {
         // Data-volume truncation is a healthy endpoint reporting too much

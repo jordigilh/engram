@@ -523,7 +523,10 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
         // matching the plugin-storage Schema.Json contract.
         await ctx.storage.set(sessionStoreKey, JSON.parse(JSON.stringify(state)))
       },
-      refreshWorktrees: () => ctx.worktree.refresh({ projectID: ctx.location.project!.id }),
+      refreshWorktrees: async () => {
+        const projectID = ctx.location.project?.id
+        if (projectID) await ctx.worktree.refresh({ projectID })
+      },
     })
     worktreeCleaner.start()
   }

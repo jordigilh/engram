@@ -48,7 +48,7 @@ Use `zvec_grep_search` when:
 - You need to find code by concept: `zvec_grep_search(query="how does form validation work")`
 - You need to locate a symbol: `zvec_grep_search(query="useAuthContext")`
 - You want to understand a component tree before modifying it
-- You need to find consumers of a hook or component
+- For consumers of a hook/component (a relationship question), first use the structural codegraph/callgraph tools (introspect; see the guidance after the phase table); fall back to `zvec_grep_search` only when they are absent or the language/relation is not covered
 
 Prefer `zvec_grep_search` over Grep/SemanticSearch when searching by meaning.
 Use Grep only when you need exact regex matching.

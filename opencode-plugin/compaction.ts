@@ -17,7 +17,7 @@ export interface CompactionIdentity {
 // impact work, with a coverage check and an explicit fallback, plus the
 // retry-same-tool discipline for `retryable: true` errors.
 export const TOOL_GUIDANCE_LINES: readonly string[] = [
-  "For code navigation and impact analysis, introspect the code-search/graph tools on your tool list and prefer structural tools for relationship questions: the codegraph/callgraph tools (e.g. codegraph_affected, callgraph_blast_radius) for blast radius and dependency impact, checking their descriptions and zvec_grep_codegraph_capabilities for current per-language coverage; find_symbol/find_referencing_symbols for exact definitions and references when a Serena backend is present. Use search_for_pattern only for raw text/regex searches; keep regexes narrow and context limits small.",
+  "For code navigation and impact analysis, introspect the code-search/graph tools on your tool list and prefer structural tools for relationship questions: the codegraph/callgraph tools (e.g. zvec_grep_codegraph_affected, zvec_grep_callgraph_blast_radius) for blast radius and dependency impact, checking their descriptions and zvec_grep_codegraph_capabilities for current per-language coverage; find_symbol/find_referencing_symbols for exact definitions and references when a Serena backend is present. Use search_for_pattern only for raw text/regex searches; keep regexes narrow and context limits small.",
   "When a tool error carries retryable: true (e.g. error[ENGRAM.MANAGED_FRESHNESS.TIMEOUT], ZG.ENGINE.RESOURCE_BUSY), back off briefly and retry the SAME tool before switching tools — switching to grep under saturation trades a bounded wait for an unbounded one.",
 ]
 

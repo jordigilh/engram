@@ -48,7 +48,7 @@ Use `zvec_grep_search` when:
 - You need to find code by concept: `zvec_grep_search(query="how does the allocator work")`
 - You need to locate a symbol: `zvec_grep_search(query="impl ConnectionPool")`
 - You want to understand a module before modifying it
-- For callers/dependents and blast-radius questions, first use the structural codegraph/callgraph tools (introspect; see the guidance after the phase table); fall back to `zvec_grep_search` only when they are absent or the language is not covered
+- For callers/dependents and blast-radius questions, first use the structural codegraph/callgraph tools (introspect; see the guidance after the phase table); fall back to `zvec_grep_search` only when they are absent or the language/relation is not covered
 
 Prefer `zvec_grep_search` over Grep/SemanticSearch when searching by meaning.
 Use Grep only when you need exact regex matching.

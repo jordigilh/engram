@@ -11,7 +11,7 @@ describe("buildSystemRecall", () => {
     // Introspection-first routing for impact work (issue #359): structural
     // tools named with a coverage check, not a hardcoded tool table.
     expect(text).toMatch(/introspect.*tool list/i)
-    expect(text).toMatch(/codegraph_affected.*callgraph_blast_radius|callgraph_blast_radius.*codegraph_affected/is)
+    expect(text).toMatch(/zvec_grep_codegraph_affected.*zvec_grep_callgraph_blast_radius|zvec_grep_callgraph_blast_radius.*zvec_grep_codegraph_affected/is)
     expect(text).toMatch(/zvec_grep_codegraph_capabilities/)
     expect(text).toMatch(/find_symbol\/find_referencing_symbols .*Serena backend is present/is)
     // Retry discipline: retry the same tool before switching on retryable.

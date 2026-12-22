@@ -43,6 +43,7 @@ import {
   createWorktreeCleaner,
   shouldCleanupWorktrees,
   toEpochMs,
+  type StoredSession,
 } from "./worktree-cleanup"
 import {
   buildNudgeEvent,
@@ -493,7 +494,7 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
       canonicalDirectory,
       policy: cleanupPolicy,
       log: (message) => console.error(message),
-      logMetric: (event) => logMetric(event as never),
+      logMetric: (event) => logMetric(event),
       // OpenCode's plugin session domain has no enumeration API, so session
       // liveness is event-driven: every session event resolves the session
       // through get() and is recorded in a persisted index (plugin storage).
@@ -507,10 +508,12 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
       },
       loadSessions: async () => {
         const stored = await ctx.storage.get(sessionStoreKey)
-        return stored && typeof stored === "object" ? (stored as Record<string, never>) : undefined
+        return stored && typeof stored === "object" ? (stored as Record<string, StoredSession>) : undefined
       },
       saveSessions: async (state) => {
-        await ctx.storage.set(sessionStoreKey, state as never)
+        // JSON round-trip: StoredSession's optional fields become plain JSON,
+        // matching the plugin-storage Schema.Json contract.
+        await ctx.storage.set(sessionStoreKey, JSON.parse(JSON.stringify(state)))
       },
       refreshWorktrees: () => ctx.worktree.refresh({ projectID: cleanupProjectID }),
     })
@@ -538,13 +541,16 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
           if (sessionID) {
             const bag = (event as { properties?: Record<string, unknown>; data?: Record<string, unknown> })
             const statusInfo = (bag.properties?.["status"] ?? bag.data?.["status"]) as { type?: unknown } | undefined
-            const status =
-              type === "session.idle"
-                ? "idle"
-                : typeof statusInfo?.type === "string"
-                  ? statusInfo.type
-                  : undefined
-            void worktreeCleaner.observeSession(sessionID, status).catch(() => {})
+            let status: string | undefined
+            if (type === "session.idle") {
+              status = "idle"
+            } else if (typeof statusInfo?.type === "string") {
+              status = statusInfo.type
+            }
+            void worktreeCleaner.observeSession(sessionID, status).catch((error: unknown) => {
+              const message = error instanceof Error ? error.message : String(error)
+              console.error(`[engram-plugin] worktree-cleanup session observation failed: ${message}`)
+            })
           }
         }
         const line = buildCompactedLog(type, readV2SessionID(event))

@@ -23,6 +23,7 @@ import { execFile } from "node:child_process"
 import { mkdir, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import * as path from "node:path"
+import type { CleanupMetricEvent } from "./metrics"
 
 export interface WorktreeCleanupPolicy {
   enabled?: boolean
@@ -365,8 +366,8 @@ export interface LockStealInputs {
 export const LOCK_STEAL_STALE_MS = DEFAULT_LOCK_STALE_MS
 
 /** Steal exactly when `mtimeStale AND (pidDead OR startMismatch)`. */
-export function shouldStealLock(inputs: LockStealInputs): boolean {
-  if (inputs.mtimeAgeMs < LOCK_STEAL_STALE_MS) return false
+export function shouldStealLock(inputs: LockStealInputs, staleMs: number = LOCK_STEAL_STALE_MS): boolean {
+  if (inputs.mtimeAgeMs < staleMs) return false
   if (inputs.pidDead) return true
   return inputs.startMismatch === true
 }
@@ -394,7 +395,7 @@ export interface WorktreeCleanerOptions {
   policy: WorktreeCleanupPolicy
   now?: () => number
   log?: (message: string) => void
-  logMetric?: (event: Record<string, unknown>) => void
+  logMetric?: (event: CleanupMetricEvent) => void
   runGit?: (args: string[], cwd: string) => Promise<ProcessResult>
   runGh?: (args: string[]) => Promise<ProcessResult>
   runPs?: (args: string[]) => Promise<ProcessResult>
@@ -497,7 +498,6 @@ export function toEpochMs(value: unknown): number | undefined {
 }
 
 interface CachedGhFacts {
-  key: string
   github: GithubFacts | "unknown"
   fetchedAt: number
 }
@@ -547,30 +547,50 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     await mkdir(lockDirectory, { recursive: true })
     const record: LockRecord = { pid: process.pid, startedAt: await readProcessStart(process.pid, runPs).catch(() => undefined) || "" }
     const write = async () => writeFile(lockPath, `${JSON.stringify(record)}\n`, { flag: "wx" })
-    const ownLock = {
-      held: true,
-      release: async () => {
-        await rm(lockPath, { force: true })
-      },
+    // Release only a lock that still belongs to this holder: an unrelated
+    // evaluator must never have its lock unlinked by someone else's cleanup.
+    const ownRelease = async () => {
+      try {
+        const current = await (await import("node:fs/promises")).readFile(lockPath, "utf8")
+        const currentRecord = JSON.parse(current) as Partial<LockRecord>
+        if (currentRecord.pid !== process.pid || currentRecord.startedAt !== record.startedAt) return
+      } catch {
+        return
+      }
+      await rm(lockPath, { force: true })
     }
+    const ownLock = { held: true, release: ownRelease }
     try {
       await write()
       return ownLock
     } catch {
       // Lock exists: steal exactly when stale AND (pid dead OR start
       // mismatch). A live PID with a matching start time never loses it.
-      let existing: LockRecord | undefined
-      let mtimeMs = 0
+      let raw: string | undefined
+      let mtimeMs: number | undefined
       try {
-        const [raw, stats] = await Promise.all([
+        const [content, stats] = await Promise.all([
           (await import("node:fs/promises")).readFile(lockPath, "utf8"),
           stat(lockPath),
         ])
-        existing = JSON.parse(raw) as LockRecord
+        raw = content
         mtimeMs = stats.mtimeMs
+      } catch {
+        // The lock vanished (or is unstatable): race the fresh write.
+        try {
+          await write()
+          return ownLock
+        } catch {
+          return noLock
+        }
+      }
+      let existing: LockRecord | undefined
+      try {
+        existing = JSON.parse(raw || "") as LockRecord
       } catch {
         existing = undefined
       }
+      if (mtimeMs === undefined) return noLock
       const mtimeAgeMs = now() - mtimeMs
       if (existing && typeof existing.pid === "number") {
         let pidDead = false
@@ -581,7 +601,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         }
         const currentStart = await readProcessStart(existing.pid, runPs).catch(() => undefined)
         const startMismatch = existing.startedAt ? currentStart !== existing.startedAt : undefined
-        if (mtimeAgeMs >= lockStaleMs && (pidDead || startMismatch === true)) {
+        if (shouldStealLock({ mtimeAgeMs, pidDead, startMismatch }, lockStaleMs)) {
           await rm(lockPath, { force: true })
           try {
             await write()
@@ -608,7 +628,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         }
         return noLock
       }
-      // Unreadable or malformed lock: staleness decides.
+      // Malformed lock with a real mtime: staleness decides.
       if (mtimeAgeMs >= lockStaleMs) {
         await rm(lockPath, { force: true })
         try {
@@ -693,13 +713,14 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
   }
 
   function isLiveSession(session: StoredSession, candidateReal: string, sessionReal: string): boolean {
-    // Liveness: running (busy/retry) while its last update is still inside
-    // the recency window (a stale busy marker from a missed terminal event
-    // must not block forever), or active within the window. Unknown recency
-    // fails closed. Path containment only matters for live-ish sessions: a
-    // session in (or containing) the candidate.
+    // Liveness: active within the recency window (running sessions refresh
+    // their update time with message activity, so `busy`/`retry` counts as
+    // running only while the last update is still inside the window; a
+    // stale busy marker from a missed terminal event cannot block forever).
+    // Unknown recency fails closed. Path containment only matters for
+    // live-ish sessions: a session in (or containing) the candidate.
     const recent = session.updatedAtMs !== undefined && now() - session.updatedAtMs < windowMs
-    const running = (session.status === "busy" || session.status === "retry") && (recent || session.updatedAtMs === undefined)
+    const running = (session.status === "busy" || session.status === "retry") && recent
     if (!running && !recent && session.updatedAtMs !== undefined) return false
     return isPathInside(candidateReal, sessionReal) || isPathInside(sessionReal, candidateReal)
   }
@@ -768,7 +789,11 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       github = cached.github
     } else if (repo && branch) {
       github = await fetchGithubFacts({ runGh, repo, branch, parsed })
-      cache.set(localKey, { key: localKey, github, fetchedAt: now() })
+      // Errors are not cached: a transient gh failure must be retried on the
+      // next evaluation, not fail closed for a full TTL.
+      if (github === "unknown" || github.error === undefined) {
+        cache.set(localKey, { github, fetchedAt: now() })
+      }
     } else {
       github = "unknown"
     }
@@ -816,7 +841,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       } catch {
         continue
       }
-      poolReals.push(poolReal)
+      // poolReals is filled by evaluate() before the scan; do not duplicate.
       const trashReal = path.join(poolReal, TRASH_DIRECTORY_NAME)
       let entries: string[]
       try {
@@ -1001,9 +1026,11 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     if (disposed) return
     const current = now()
     if (current - lastEvaluationAtMs < minEvaluationIntervalMs) return
-    lastEvaluationAtMs = current
     const acquired = await acquireLock()
     if (!acquired.held) return
+    // Record the evaluation start only once the lock is held so a skipped
+    // cycle (lock contention) does not consume the minimum interval.
+    lastEvaluationAtMs = current
     const release = acquired.release
     try {
       await ensureSessionIndex()
@@ -1032,6 +1059,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       }
       const decisions: Array<{ candidate: WorktreeCandidate; decision: CleanupDecision }> = []
       for (const entry of entries) {
+        if (disposed) return
         if (entry.bare) {
           decisions.push({
             candidate: {
@@ -1060,6 +1088,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
 
       let removals = 0
       for (const { candidate, decision } of decisions) {
+        if (disposed) return
         await refreshLockMtime()
         if (decision.action === "keep") continue
         if (!apply) {

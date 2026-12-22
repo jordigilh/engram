@@ -23,7 +23,14 @@ export interface EngramToolUseEvent {
   tool: string
 }
 
-export type MetricEvent = NudgeEvent | EngramToolUseEvent
+/** Health events from the stale-worktree cleanup evaluator (#356). */
+export interface CleanupMetricEvent {
+  kind: "worktree_cleanup_gh_error" | "worktree_cleanup_lock_held"
+  ts: string
+  [key: string]: unknown
+}
+
+export type MetricEvent = NudgeEvent | EngramToolUseEvent | CleanupMetricEvent
 
 export function buildNudgeEvent(sessionID: string, cli: string, query: string, hits: number): NudgeEvent {
   return { kind: "nudge", ts: new Date().toISOString(), sessionID, cli, query: query.slice(0, 80), hits }

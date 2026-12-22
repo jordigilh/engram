@@ -174,11 +174,11 @@ export function validateWorktreeCleanupPolicy(
     "trashRetentionDays",
   ] as const) {
     if (value[key] === undefined) continue
-    const hours = value[key]
-    if (typeof hours !== "number" || !Number.isFinite(hours) || hours <= 0) {
+    const duration = value[key]
+    if (typeof duration !== "number" || !Number.isFinite(duration) || duration <= 0) {
       throw new EngramConfigValidationError(`${label}.${key} must be a positive number`)
     }
-    validated[key] = hours
+    validated[key] = duration
   }
   return validated
 }

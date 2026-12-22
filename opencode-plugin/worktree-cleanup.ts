@@ -48,6 +48,10 @@ export const DEFAULT_RECONCILE_INTERVAL_MINUTES = 60
 export const DEFAULT_TRASH_RETENTION_DAYS = 14
 export const TRASH_DIRECTORY_NAME = ".engram-trash"
 const GH_FACTS_TTL_MS = 10 * 60 * 1000
+/** Consecutive gh failures before the evaluator backs off gh calls. */
+const GH_FAILURE_BACKOFF_THRESHOLD = 3
+/** Backoff duration after repeated gh failures; candidates fail closed. */
+const GH_BACKOFF_MS = 5 * 60 * 1000
 const MIN_EVALUATION_INTERVAL_MS = 10 * 60 * 1000
 const DEBOUNCE_MS = 30_000
 const DEFAULT_LOCK_STALE_MS = 2 * 60 * 1000
@@ -254,6 +258,9 @@ export async function fetchGithubFacts(options: {
   const { runGh, repo, branch, parsed } = options
   const base = ["--repo", repo]
   const facts: GithubFacts = { prsByHead: [], openPrsReferencingIssue: 0 }
+  // A full page means the list may be truncated; truncated data must fail
+  // closed (error -> keep) instead of silently missing a blocking PR.
+  const GH_LIST_LIMIT = 100
   const prs = classifyGhResult(
     await runGh([
       "pr",
@@ -266,11 +273,12 @@ export async function fetchGithubFacts(options: {
       "--json",
       "state,headRefName,headRefOid",
       "--limit",
-      "20",
+      String(GH_LIST_LIMIT),
     ]),
     (raw) => {
       const list = raw as Array<{ state?: unknown; headRefOid?: unknown }>
       if (!Array.isArray(list)) return undefined
+      if (list.length >= GH_LIST_LIMIT) return undefined
       const mapped = list.map((item) => ({
         state: parseStateField(item),
         headRefOid: typeof item.headRefOid === "string" ? item.headRefOid : "",
@@ -306,11 +314,13 @@ export async function fetchGithubFacts(options: {
         "--json",
         "number",
         "--limit",
-        "20",
+        String(GH_LIST_LIMIT),
       ]),
       (raw) => {
         const list = raw as Array<{ number?: unknown }>
         if (!Array.isArray(list)) return undefined
+        // A full page may hide a blocking PR: fail closed.
+        if (list.length >= GH_LIST_LIMIT) return undefined
         return list.length
       },
     )
@@ -434,20 +444,20 @@ export interface WorktreeCleanerOptions {
   observeOnly?: boolean
 }
 
-function defaultRunGit(args: string[], cwd: string): Promise<ProcessResult> {
+function defaultRun(binary: string, args: string[], cwd: string | undefined, timeoutMs: number): Promise<ProcessResult> {
   return new Promise((resolve) => {
-    execFile("git", args, { cwd, timeout: 20_000 }, (error, stdout, stderr) => {
+    execFile(binary, args, { cwd, timeout: timeoutMs }, (error, stdout, stderr) => {
       resolve({ ok: !error, stdout: String(stdout || ""), stderr: String(stderr || "") })
     })
   })
 }
 
+function defaultRunGit(args: string[], cwd: string): Promise<ProcessResult> {
+  return defaultRun("git", args, cwd, 20_000)
+}
+
 function defaultRunGh(args: string[]): Promise<ProcessResult> {
-  return new Promise((resolve) => {
-    execFile("gh", args, { timeout: 30_000 }, (error, stdout, stderr) => {
-      resolve({ ok: !error, stdout: String(stdout || ""), stderr: String(stderr || "") })
-    })
-  })
+  return defaultRun("gh", args, undefined, 30_000)
 }
 
 /**
@@ -456,19 +466,11 @@ function defaultRunGh(args: string[]): Promise<ProcessResult> {
  * timeout, and a mid-removal SIGTERM would leave a half-removed worktree.
  */
 function defaultRunRemovalGit(args: string[], cwd: string): Promise<ProcessResult> {
-  return new Promise((resolve) => {
-    execFile("git", args, { cwd, timeout: 600_000 }, (error, stdout, stderr) => {
-      resolve({ ok: !error, stdout: String(stdout || ""), stderr: String(stderr || "") })
-    })
-  })
+  return defaultRun("git", args, cwd, 600_000)
 }
 
 function defaultRunPs(args: string[]): Promise<ProcessResult> {
-  return new Promise((resolve) => {
-    execFile("ps", args, { timeout: 5000 }, (error, stdout, stderr) => {
-      resolve({ ok: !error, stdout: String(stdout || ""), stderr: String(stderr || "") })
-    })
-  })
+  return defaultRun("ps", args, undefined, 5_000)
 }
 
 interface GitWorktreeEntry {
@@ -573,7 +575,16 @@ interface CachedGhFacts {
   fetchedAt: number
 }
 
-const GIT_ENVIRONMENT_EXCLUSIONS = [":(exclude).zvec-grep", ":(exclude).serena"]
+/** Plugin-owned cache directories: the only content the remover may delete. */
+export const PLUGIN_OWNED_CACHE_PATHS = [".zvec-grep", ".serena"] as const
+
+function isOwnedCachePath(filePath: string): boolean {
+  return PLUGIN_OWNED_CACHE_PATHS.some(
+    (name) => filePath === name || filePath.startsWith(`${name}/`),
+  )
+}
+
+const GIT_ENVIRONMENT_EXCLUSIONS = PLUGIN_OWNED_CACHE_PATHS.map((name) => `:(exclude)${name}`)
 
 export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
   const {
@@ -615,6 +626,8 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
   const cache = new Map<string, CachedGhFacts>()
   let lastEvaluationAtMs = 0
   let consecutiveGhFailures = 0
+  /** After repeated gh failures, skip gh calls until this timestamp. */
+  let ghBackoffUntil = 0
   let scheduledTimer: ReturnType<typeof setTimeout> | undefined
   let reconcileTimer: ReturnType<typeof setInterval> | undefined
   let pending = false
@@ -923,6 +936,9 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     if (github === "unknown") return
     if (github.error !== undefined) {
       consecutiveGhFailures += 1
+      if (consecutiveGhFailures >= GH_FAILURE_BACKOFF_THRESHOLD) {
+        ghBackoffUntil = now() + GH_BACKOFF_MS
+      }
       logMetric({
         kind: "worktree_cleanup_gh_error",
         ts: new Date().toISOString(),
@@ -932,6 +948,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       })
     } else {
       consecutiveGhFailures = 0
+      ghBackoffUntil = 0
     }
   }
 
@@ -939,7 +956,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     entry: GitWorktreeEntry,
     canonicalReal: string,
     repo: string | undefined,
-  ): Promise<WorktreeCandidate | undefined> {
+  ): Promise<{ candidate: WorktreeCandidate; decision?: CleanupDecision } | undefined> {
     let candidateReal = entry.directory
     try {
       candidateReal = await realpath(entry.directory)
@@ -951,21 +968,31 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     const headSha = entry.head
     const parsed = branch ? parseIssueOrPrNumber(branch) : undefined
     // Cheapest gates first: the canonical checkout, detached HEADs, and
-    // unparseable branches are kept by the decision matrix regardless of
-    // GitHub state, so no dirty/reachability/gh subprocess is spent on them.
+    // unparseable branches are kept regardless of GitHub state, so no
+    // dirty/reachability/gh subprocess is spent on them. The keep reason
+    // states the actual cause instead of routing through the generic
+    // "GitHub state unavailable" gate.
     if (candidateReal === canonicalReal || !branch || !parsed) {
+      const reason = candidateReal === canonicalReal
+        ? "canonical checkout"
+        : !branch
+          ? "detached HEAD or unresolvable branch"
+          : "branch does not reference an issue or PR"
       return {
-        directory: entry.directory,
-        kind: "git",
-        isCanonical: candidateReal === canonicalReal,
-        isBare: false,
-        isLocked: entry.locked === true,
-        branch,
-        headSha,
-        liveSession: await liveSessionFor(candidateReal),
-        insideConfiguredPool: false,
-        removeForeignRepositories: false,
-        github: "unknown",
+        candidate: {
+          directory: entry.directory,
+          kind: "git",
+          isCanonical: candidateReal === canonicalReal,
+          isBare: false,
+          isLocked: entry.locked === true,
+          branch,
+          headSha,
+          liveSession: branch ? await liveSessionFor(candidateReal) : false,
+          insideConfiguredPool: false,
+          removeForeignRepositories: false,
+          github: "unknown",
+        },
+        decision: keep(reason),
       }
     }
     const dirty = await gitIsDirty(entry.directory)
@@ -977,7 +1004,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     let github: GithubFacts | "unknown"
     if (cached && now() - cached.fetchedAt < GH_FACTS_TTL_MS) {
       github = cached.github
-    } else if (repo && branch) {
+    } else if (repo && branch && now() >= ghBackoffUntil) {
       github = await fetchGithubFacts({ runGh, repo, branch, parsed })
       // Errors are not cached: a transient gh failure must be retried on the
       // next evaluation, not fail closed for a full TTL.
@@ -985,24 +1012,28 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         cache.set(localKey, { github, fetchedAt: now() })
       }
     } else {
+      // Repeated gh failures back off: candidates fail closed (kept) until
+      // the cooldown expires instead of hammering a broken endpoint.
       github = "unknown"
     }
     recordGhResult(github, entry.directory)
     return {
-      directory: entry.directory,
-      kind: "git",
-      isCanonical: candidateReal === canonicalReal,
-      isBare: false,
-      isLocked: entry.locked === true,
-      branch,
-      headSha,
-      dirty,
-      commitsRemoteReachable: reachable,
-      github,
-      parsed,
-      liveSession: await liveSessionFor(candidateReal),
-      insideConfiguredPool: false,
-      removeForeignRepositories: false,
+      candidate: {
+        directory: entry.directory,
+        kind: "git",
+        isCanonical: candidateReal === canonicalReal,
+        isBare: false,
+        isLocked: entry.locked === true,
+        branch,
+        headSha,
+        dirty,
+        commitsRemoteReachable: reachable,
+        github,
+        parsed,
+        liveSession: await liveSessionFor(candidateReal),
+        insideConfiguredPool: false,
+        removeForeignRepositories: false,
+      },
     }
   }
 
@@ -1258,16 +1289,12 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     if (!result.ok) return undefined
     const entries = parsePorcelainZ(result.stdout)
     if (entries.length === 0) return true
-    const owned = entries.every((filePath) =>
-      filePath === ".zvec-grep" ||
-      filePath.startsWith(".zvec-grep/") ||
-      filePath === ".serena" ||
-      filePath.startsWith(".serena/"),
-    )
+    const owned = entries.every((filePath) => isOwnedCachePath(filePath))
     if (!owned) return false
     if (!cleanCaches) return true // dry-run: report the removal apply would perform
-    await rm(path.join(directory, ".zvec-grep"), { recursive: true, force: true })
-    await rm(path.join(directory, ".serena"), { recursive: true, force: true })
+    for (const name of PLUGIN_OWNED_CACHE_PATHS) {
+      await rm(path.join(directory, name), { recursive: true, force: true })
+    }
     const after = await runGit(statusArgs, directory)
     if (!after.ok) return undefined
     return parsePorcelainZ(after.stdout).length === 0
@@ -1384,10 +1411,10 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           })
           continue
         }
-        const candidate = await buildGitCandidate(entry, canonicalReal, repo)
+        const built = await buildGitCandidate(entry, canonicalReal, repo)
         await refreshLockMtime()
-        if (!candidate) continue
-        decisions.push({ candidate, decision: decideWorktreeRemoval(candidate) })
+        if (!built) continue
+        decisions.push({ candidate: built.candidate, decision: built.decision ?? decideWorktreeRemoval(built.candidate) })
       }
       for (const candidate of await scanPools(knownGitPaths, canonicalReal)) {
         await refreshLockMtime()

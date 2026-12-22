@@ -497,7 +497,7 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
   const cleanupPolicy = options.worktreeCleanup || {}
   const cleanupEnabled = shouldCleanupWorktrees(identity.project, cleanupPolicy)
     || shouldCleanupWorktrees(canonicalIdentity.project, cleanupPolicy)
-  if (cleanupEnabled) {
+  if (cleanupEnabled && directory.trim()) {
     // Every instance observes session events into the persisted liveness
     // index (session-event routing across sibling directories is not
     // documented by OpenCode); only the provably-canonical instance
@@ -505,12 +505,16 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
     // directory, so a non-canonical session can never become the evaluator.
     // realpath (not path.resolve) matches the cleanup module's canonical
     // comparisons, so a symlinked path component cannot leave every
-    // instance observing and none evaluating.
+    // instance observing and none evaluating. With no reported
+    // project.canonical (a degenerate location), the canonicalDirectory
+    // fallback equals this directory and the lockfile serializes any
+    // residual multi-instance evaluation.
     const projectCanonical = ctx.location.project?.canonical
     const realProjectCanonical = await realpathish(projectCanonical)
     const realDirectory = await realpathish(directory)
     const isCanonicalInstance =
-      Boolean(projectCanonical) && realProjectCanonical === realDirectory
+      Boolean(projectCanonical) ? realProjectCanonical === realDirectory
+        : path.resolve(canonicalDirectory) === path.resolve(directory)
     const sessionStoreKey = "engram.worktreeCleanup.sessions"
     worktreeCleaner = createWorktreeCleaner({
       project: identity.project,
@@ -563,6 +567,11 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
             console.error(`[engram-plugin] worktree indexer event failed: ${message}`)
           })
         }
+        // Session/worktree event names verified against the installed
+        // @opencode/schema definitions: session.created (session-event.js),
+        // session.moved (session-event.js), session.status and session.idle
+        // (session-status-event.js; session.idle is marked deprecated there
+        // but still defined and emitted), and worktree.updated (worktree.js).
         if ((type === "session.idle" || type === "worktree.updated") && worktreeCleaner) {
           worktreeCleaner.schedule(type)
         }

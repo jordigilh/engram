@@ -582,7 +582,7 @@ describe("worktree cleaner lifecycle", () => {
   test("dry-run default: reports what it would remove and does not act", async () => {
     const dir = await harness.makeWorktree("363-pr3", "363-pr3-lexical-residuals")
     const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
-    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "363-pr3-lexical-residuals", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "20"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "363-pr3-lexical-residuals", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
     setGhState(["issue", "view", "363", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 363 }))
     const cleaner = harness.cleaner({ projects: ["engram"], apply: false })
     await cleaner.evaluate("test-dry-run")
@@ -595,7 +595,7 @@ describe("worktree cleaner lifecycle", () => {
   test("apply: removes a merged-and-closed worktree, preserves the branch, refreshes once", async () => {
     const dir = await harness.makeWorktree("351-sealed", "351-sealed-hierarchy")
     const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
-    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "351-sealed-hierarchy", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "20"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "351-sealed-hierarchy", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
     setGhState(["issue", "view", "351", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 351 }))
     const before = harness.refreshes
     const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
@@ -611,7 +611,7 @@ describe("worktree cleaner lifecycle", () => {
   test("apply: squash-merge ancestry (no remotes) still removes via headRefOid match", async () => {
     const dir = await harness.makeWorktree("365-superseded", "feat/365-superseded-attempt")
     const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
-    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "feat/365-superseded-attempt", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "20"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "feat/365-superseded-attempt", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
     setGhState(["issue", "view", "365", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 365 }))
     const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
     await cleaner.evaluate("test-squash")
@@ -622,7 +622,7 @@ describe("worktree cleaner lifecycle", () => {
   test("apply: keeps a dirty worktree", async () => {
     const dir = await harness.makeWorktree("368-javac", "368-javac-parse-migration")
     const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
-    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "368-javac-parse-migration", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "20"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "368-javac-parse-migration", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
     setGhState(["issue", "view", "368", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 368 }))
     await writeFile(path.join(dir, "uncommitted.txt"), "dirty\n")
     const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
@@ -634,7 +634,7 @@ describe("worktree cleaner lifecycle", () => {
   test("apply: keeps an open issue even with a merged PR", async () => {
     const dir = await harness.makeWorktree("367-t6", "367-qualified-names")
     const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
-    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "367-qualified-names", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "20"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "367-qualified-names", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
     setGhState(["issue", "view", "367", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "OPEN", number: 367 }))
     const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
     await cleaner.evaluate("test-open-issue")
@@ -645,7 +645,7 @@ describe("worktree cleaner lifecycle", () => {
   test("apply: a live tracked session blocks removal; an old one does not", async () => {
     const dir = await harness.makeWorktree("370-s2a", "370-s2a-session")
     const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
-    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "370-s2a-session", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "20"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "370-s2a-session", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
     setGhState(["issue", "view", "370", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 370 }))
 
     harness.sessionInfos.set("ses_live", { directory: dir, updatedAtMs: Date.now() })
@@ -858,7 +858,7 @@ describe("worktree cleaner lifecycle", () => {
   test("apply: keeps a worktree locked with a reason", async () => {
     const dir = await harness.makeWorktree("375-locked", "375-locked-tree")
     const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
-    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "375-locked-tree", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "20"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "375-locked-tree", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
     setGhState(["issue", "view", "375", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 375 }))
     run("git", ["worktree", "lock", "--reason", "user pinned", dir], harness.canonical)
     const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
@@ -889,7 +889,7 @@ describe("worktree cleaner lifecycle", () => {
     await mkdir(path.join(dir, "node_modules", "pkg"), { recursive: true })
     await writeFile(path.join(dir, "node_modules", "pkg", "m.js"), "x\n")
     const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
-    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "376-ignored-dirt", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "20"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "376-ignored-dirt", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
     setGhState(["issue", "view", "376", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 376 }))
     const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
     await cleaner.evaluate("test-ignored-dirt")
@@ -943,10 +943,37 @@ describe("worktree cleaner lifecycle", () => {
     expect(await pathExists(strayFile)).toBe(true)
   })
 
+  test("gh failures back off after repeated consecutive errors", async () => {
+    const dir = await harness.makeWorktree("377-backoff", "377-gh-backoff")
+    setGhState(["issue", "view", "377", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 377 }))
+    let ghCalls = 0
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true },
+      {
+        runGh: async (args) => {
+          if (args.includes("--head")) {
+            ghCalls += 1
+            return { ok: false, stdout: "", stderr: "gh: rate limit exceeded" }
+          }
+          if (args[0] === "issue") return { ok: true, stdout: JSON.stringify({ state: "CLOSED", number: 377 }), stderr: "" }
+          return { ok: true, stdout: "[]", stderr: "" }
+        },
+      },
+    )
+    for (let round = 0; round < 4; round += 1) {
+      await cleaner.evaluate(`test-backoff-${round}`)
+    }
+    cleaner.dispose()
+    // Three consecutive failures arm the backoff; the fourth evaluation
+    // spends no gh call and the candidate fails closed (kept).
+    expect(ghCalls).toBe(3)
+    expect(await pathExists(dir)).toBe(true)
+  })
+
   test("lock: refuses to steal from a live PID with matching start time", async () => {
     const dir = await harness.makeWorktree("372-lock", "372-lock-live")
     const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
-    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "372-lock-live", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "20"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "372-lock-live", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
     setGhState(["issue", "view", "372", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 372 }))
     const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
     const lockPath = cleaner.lockPath
@@ -967,7 +994,7 @@ describe("worktree cleaner lifecycle", () => {
   test("lock: steals from a dead PID and proceeds", async () => {
     const dir = await harness.makeWorktree("373-lock", "373-lock-dead")
     const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
-    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "373-lock-dead", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "20"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "373-lock-dead", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
     setGhState(["issue", "view", "373", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 373 }))
     const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
     const lockPath = cleaner.lockPath

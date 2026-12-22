@@ -2338,6 +2338,25 @@ impl SerenaWorkspaceAdapter {
             }
             None => None,
         };
+        // Issue #355 / CodeRabbit PR #357: Project::prewarm runs the catalog
+        // refresh (list_tools leases this workspace) BEFORE workspace
+        // prewarm, so the probe's process holds a slot under
+        // `max_processes` with `lru_min_age_s` eviction protection while
+        // prewarm runs. With a nonempty allowlist, probe an allowlisted
+        // root so the catalog probe cannot strand the budget on an
+        // excluded root and refuse the allowlisted roots' prewarm. `None`
+        // and an empty allowlist keep the first allowed root, unchanged.
+        // The probe result is workspace-independent: the catalog is cached
+        // once per backend route and served for every workspace already.
+        let catalog_workspace = match &prewarm_roots {
+            Some(allowed) if !allowed.is_empty() => authorizer
+                .roots()
+                .iter()
+                .find(|root| allowed.contains(*root))
+                .map(|root| root.to_string_lossy().into_owned())
+                .unwrap_or(catalog_workspace),
+            _ => catalog_workspace,
+        };
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs_f64(timeout_seconds))
@@ -6204,6 +6223,7 @@ mod tests {
     struct ScriptedLauncher {
         state: ScriptState,
         next_pid: AtomicU32,
+        specs: StdMutex<Vec<LaunchSpec>>,
     }
 
     impl ScriptedLauncher {
@@ -6214,13 +6234,19 @@ mod tests {
                     posts: Arc::new(AtomicUsize::new(0)),
                 },
                 next_pid: AtomicU32::new(900),
+                specs: StdMutex::new(Vec::new()),
             })
+        }
+
+        fn launches(&self) -> Vec<LaunchSpec> {
+            self.specs.lock().unwrap().clone()
         }
     }
 
     #[async_trait]
     impl ProcessLauncher for ScriptedLauncher {
         async fn launch(&self, spec: LaunchSpec) -> Result<Box<dyn ManagedProcess>, String> {
+            self.specs.lock().unwrap().push(spec.clone());
             // Coverage instrumentation slows teardown enough that the previous
             // listener can still own the port for a few milliseconds after a
             // planned recycle. Retry briefly instead of failing the scenario.
@@ -6627,6 +6653,74 @@ mod tests {
             .unwrap();
         assert_eq!(result["content"][0]["text"], "found");
         assert_eq!(supervisor.process_count().await, 2);
+        supervisor.stop().await;
+    }
+
+    // CodeRabbit, PR #357: Project::prewarm runs the catalog refresh
+    // (list_tools leases the catalog workspace) BEFORE workspace prewarm.
+    // With a one-slot budget, eviction protection, and prewarm_roots=[beta],
+    // probing the first allowed root (alpha) would strand the only slot on
+    // an excluded root and refuse beta's prewarm. The probe must target an
+    // allowlisted root instead.
+    #[tokio::test]
+    async fn catalog_probe_cannot_strand_the_prewarm_allowlist_s_last_slot() {
+        let alpha = temp_dir("prewarm-catalog-alpha");
+        let beta = temp_dir("prewarm-catalog-beta");
+        let mut settings = two_root_spec(&alpha, &beta);
+        settings.prewarm_roots = Some(vec![beta.to_string_lossy().into_owned()]);
+        settings.max_processes = Some(1);
+        // Eviction protection ON: a probe-spawned alpha could never be
+        // evicted for beta's prewarm within the test window.
+        settings.lru_min_age_s = 900.0;
+        settings.port_base = next_script_port();
+        settings.port_span = 8;
+        let launcher = ScriptedLauncher::new(vec![
+            ok(1, json!({})),
+            raw(202, ""),
+            ok(2, json!({"tools": [{"name": "find_symbol"}]})),
+        ]);
+        let supervisor = Arc::new(
+            SerenaSupervisor::new(
+                &settings,
+                launcher.clone(),
+                Arc::new(FakeProbe {
+                    alive: AtomicBool::new(true),
+                    ..Default::default()
+                }),
+                FakeClock::new(),
+            )
+            .unwrap(),
+        );
+        let adapter =
+            SerenaWorkspaceAdapter::with_supervisor(&settings, Arc::clone(&supervisor), 2.0)
+                .unwrap();
+        let project = crate::server::Project::with_backends(
+            "demo",
+            vec![(
+                "serena".into(),
+                Arc::new(adapter) as Arc<dyn crate::backend::BackendAdapter>,
+            )],
+        );
+        // The full startup sequence: catalog refresh first, then workspace
+        // prewarm, at the one-slot budget.
+        project.prewarm().await;
+        let launched = launcher.launches();
+        assert_eq!(
+            launched
+                .iter()
+                .map(|spec| spec.workspace.clone())
+                .collect::<Vec<_>>(),
+            vec![std::fs::canonicalize(&beta)
+                .unwrap_or_else(|_| beta.clone())
+                .to_string_lossy()
+                .into_owned()],
+            "the catalog probe must use an allowlisted root, not alpha"
+        );
+        assert_eq!(
+            supervisor.process_count().await,
+            1,
+            "beta's prewarm must reuse the probe's process slot"
+        );
         supervisor.stop().await;
     }
 

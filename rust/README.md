@@ -48,9 +48,12 @@ prewarm_roots = ["/path/to/my-project"]
 An empty list (`prewarm_roots = []`) disables startup *workspace* prewarm
 entirely, for families that develop only on ephemeral linked worktrees and
 keep canonical checkouts as authorization boundaries. (The `tools/list`
-catalog probe on the first allowed root still spawns its upstream at startup;
-that probe is not part of workspace prewarm.) Every entry must also appear in
-`allowed_roots` (startup fails closed otherwise). The key is prewarm-only:
+catalog probe still spawns its upstream at startup — on the first root in
+the allowlist when `prewarm_roots` is nonempty, otherwise the first
+allowed root — so the probe never spends the process budget on an
+excluded root; that probe is not part of workspace prewarm.) Every entry
+must also appear in `allowed_roots` (startup fails closed otherwise). The
+key is prewarm-only:
 `allowed_roots` still gates every `?workspace` request, and an excluded root
 spawns on demand at the first tool call. Excluded roots do not count against
 the prewarm budget — the allowlist filters before the `max_processes` cap is

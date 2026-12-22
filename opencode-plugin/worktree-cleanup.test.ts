@@ -904,6 +904,15 @@ describe("worktree cleaner lifecycle", () => {
     expect(await pathExists(foreign)).toBe(true)
   })
 
+  test("apply: never trashes plain files inside a configured pool", async () => {
+    const strayFile = path.join(harness.pool, "notes.txt")
+    await writeFile(strayFile, "operator note\n")
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    await cleaner.evaluate("test-pool-file")
+    cleaner.dispose()
+    expect(await pathExists(strayFile)).toBe(true)
+  })
+
   test("lock: refuses to steal from a live PID with matching start time", async () => {
     const dir = await harness.makeWorktree("372-lock", "372-lock-live")
     const sha = run("git", ["rev-parse", "HEAD"], dir).trim()

@@ -16,6 +16,7 @@
 // checkout directory.
 import { Plugin } from "@opencode/plugin"
 import { execFile } from "node:child_process"
+import { realpath } from "node:fs/promises"
 import * as path from "node:path"
 import {
   buildMcpServerConfigV2,
@@ -219,8 +220,17 @@ function logProjectLine(identity: ResolvedIdentity, directory: string): void {
   )
 }
 
-function logBuildLine(): void {
-  console.error(
+/** realpath with a resolve fallback: matches the cleanup module's comparisons. */
+async function realpathish(target: string | undefined): Promise<string | undefined> {
+  if (!target) return undefined
+  try {
+    return await realpath(target)
+  } catch {
+    return path.resolve(target)
+  }
+}
+
+function logBuildLine(): void {  console.error(
     `[engram-plugin] package=${PLUGIN_BUILD_INFO.packageName} ` +
     `version=${PLUGIN_BUILD_INFO.version} revision=${PLUGIN_BUILD_INFO.revision} ` +
     `source=${PLUGIN_BUILD_INFO.source}`,
@@ -492,9 +502,14 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
     // documented by OpenCode); only the provably-canonical instance
     // evaluates — project.canonical must exist and resolve to this
     // directory, so a non-canonical session can never become the evaluator.
+    // realpath (not path.resolve) matches the cleanup module's canonical
+    // comparisons, so a symlinked path component cannot leave every
+    // instance observing and none evaluating.
     const projectCanonical = ctx.location.project?.canonical
+    const realProjectCanonical = await realpathish(projectCanonical)
+    const realDirectory = await realpathish(directory)
     const isCanonicalInstance =
-      Boolean(projectCanonical) && path.resolve(projectCanonical!) === path.resolve(directory)
+      Boolean(projectCanonical) && realProjectCanonical === realDirectory
     const sessionStoreKey = "engram.worktreeCleanup.sessions"
     worktreeCleaner = createWorktreeCleaner({
       project: identity.project,
@@ -508,6 +523,9 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
       // through get() and is recorded in a persisted index (plugin storage).
       getSession: async (sessionID) => {
         const session = await ctx.session.get({ sessionID })
+        // A late event for a deleted session resolves nothing: the port
+        // contract is { directory, updatedAtMs } | undefined.
+        if (!session) return undefined
         const updated = (session as unknown as { time?: { updated?: unknown } }).time?.updated
         return {
           directory: session.location?.directory ?? "",
@@ -547,8 +565,8 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
         if ((type === "session.idle" || type === "worktree.updated") && worktreeCleaner) {
           worktreeCleaner.schedule(type)
         }
+        const sessionID = readV2SessionID(event)
         if (worktreeCleaner && (type === "session.idle" || type === "session.status" || type === "session.created" || type === "session.moved")) {
-          const sessionID = readV2SessionID(event)
           if (sessionID) {
             const bag = (event as { properties?: Record<string, unknown>; data?: Record<string, unknown> })
             const statusInfo = (bag.properties?.["status"] ?? bag.data?.["status"]) as { type?: unknown } | undefined
@@ -564,7 +582,7 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
             })
           }
         }
-        const line = buildCompactedLog(type, readV2SessionID(event))
+        const line = buildCompactedLog(type, sessionID)
         if (line) console.error(line)
       }
     } catch {

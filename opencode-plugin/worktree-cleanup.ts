@@ -511,7 +511,8 @@ export function parsePorcelainZ(output: string): string[] {
 }
 
 /** Convert Session time fields (epoch, ISO, or Date-like) to epoch ms. */
-export function toEpochMs(value: unknown): number | undefined {  const normalize = (ms: number) => (ms < 1e12 ? ms * 1000 : ms)
+export function toEpochMs(value: unknown): number | undefined {
+  const normalize = (ms: number) => (ms < 1e12 ? ms * 1000 : ms)
   if (typeof value === "number" && Number.isFinite(value)) {
     // Second-precision timestamps normalize to milliseconds, matching
     // parseTrashEntryAgeMs; anything above 1e12 is already milliseconds.
@@ -978,6 +979,16 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         if (isPathInside(trashReal, entryReal)) continue
         if (!isPathInside(poolReal, entryReal) || entryReal === poolReal) continue
         if (knownGitPaths.has(entryReal) || entryReal === canonicalReal) continue
+        // Only directories are removal candidates: a stray file in the pool
+        // (lock file, note, .DS_Store) is user data and must never be
+        // classified as an orphan shell and trashed.
+        let isDirectory = false
+        try {
+          isDirectory = (await stat(entryReal)).isDirectory()
+        } catch {
+          continue
+        }
+        if (!isDirectory) continue
         const hasGit = await (async () => {
           try {
             await stat(path.join(entryReal, ".git"))
@@ -1211,6 +1222,38 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     }
   }
 
+  /**
+   * Shared consume-time confirmation for the dry-run and apply branches:
+   * re-run the full decision gate with fresh fetchers, then the
+   * authoritative removal-cleanliness check (dry-run reports, apply clears
+   * plugin-owned caches). `proceed` false means the candidate is kept, with
+   * a human-readable reason.
+   */
+  async function confirmRemoval(
+    candidate: WorktreeCandidate,
+    decision: CleanupDecision,
+    repo: string | undefined,
+    cleanCaches: boolean,
+  ): Promise<{ proceed: boolean; reason: string; decision?: CleanupDecision }> {
+    const reverified = await reverify(candidate, repo)
+    if (!reverified) {
+      return { proceed: false, reason: "re-verification failed" }
+    }
+    if (reverified.action !== decision.action) {
+      return { proceed: false, reason: `state changed during evaluation (${reverified.reason})` }
+    }
+    if (decision.action === "remove") {
+      const removalClean = await isRemovalClean(candidate.directory, cleanCaches)
+      if (removalClean === false) {
+        return { proceed: false, reason: "non-tool dirt present" }
+      }
+      if (removalClean === undefined) {
+        return { proceed: false, reason: "removal cleanliness unavailable" }
+      }
+    }
+    return { proceed: true, reason: reverified.reason, decision: reverified }
+  }
+
   // -- evaluation ---------------------------------------------------------
   async function evaluate(reason: string): Promise<void> {
     if (disposed || options.observeOnly) return
@@ -1291,60 +1334,26 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         if (disposed) return
         await refreshLockMtime()
         if (decision.action === "keep") continue
-        if (!apply) {
-          // Mirror the apply path exactly: consume-time re-verification with
-          // fresh fetchers, then the authoritative cleanliness check, so the
-          // dry-run report equals what apply would do.
-          const reverified = await reverify(candidate, repo)
-          if (!reverified || reverified.action !== decision.action) {
-            log(
-              `[engram-plugin] worktree-cleanup would keep ${candidate.directory}: ` +
-                `state changed during evaluation (${reverified ? reverified.reason : "re-verification failed"})`,
-            )
-            continue
-          }
-          const removalClean =
-            reverified.action === "remove" ? await isRemovalClean(candidate.directory, false) : true
-          if (removalClean === false) {
-            log(
-              `[engram-plugin] worktree-cleanup would keep ${candidate.directory}: non-tool dirt present`,
-            )
-            continue
-          }
-          if (removalClean === undefined) {
-            log(
-              `[engram-plugin] worktree-cleanup would keep ${candidate.directory}: removal cleanliness unavailable`,
-            )
-            continue
-          }
+        // Shared consume-time confirmation so the dry-run report always
+        // equals what apply would do: the full gate re-runs with fresh
+        // fetchers, then the authoritative cleanliness check runs with the
+        // branch's cache-clearing mode.
+        const confirmed = await confirmRemoval(candidate, decision, repo, apply)
+        if (!confirmed.proceed) {
           log(
-            `[engram-plugin] worktree-cleanup would ${reverified.action} ${candidate.directory} ` +
-              `(${reverified.reason}); enable worktreeCleanup.apply to act`,
+            `[engram-plugin] worktree-cleanup ${apply ? "kept" : "would keep"} ${candidate.directory}: ${confirmed.reason}`,
           )
           continue
         }
-        // Consume-time re-verification: the full gate re-runs immediately
-        // before the removal, with fresh fetchers and session facts.
-        const reverified = await reverify(candidate, repo)
-        if (!reverified || reverified.action !== decision.action) {
+        if (!apply) {
           log(
-            `[engram-plugin] worktree-cleanup kept ${candidate.directory}: ` +
-              `state changed during evaluation (${reverified ? reverified.reason : "re-verification failed"})`,
+            `[engram-plugin] worktree-cleanup would ${confirmed.decision?.action ?? decision.action} ` +
+              `${candidate.directory} (${confirmed.decision?.reason ?? decision.reason}); ` +
+              `enable worktreeCleanup.apply to act`,
           )
           continue
         }
         if (decision.action === "remove") {
-          // git worktree remove refuses untracked non-ignored files; the
-          // decision pass's exclusions would make apply diverge from the
-          // dry-run report without this authoritative check.
-          const removalClean = await isRemovalClean(candidate.directory, true)
-          if (removalClean !== true) {
-            log(
-              `[engram-plugin] worktree-cleanup kept ${candidate.directory}: ` +
-                `${removalClean === false ? "non-tool dirt present" : "removal cleanliness unavailable"}`,
-            )
-            continue
-          }
           const removed = await runGit(["worktree", "remove", candidate.directory], canonicalDirectory)
           if (removed.ok) {
             removals += 1
@@ -1458,7 +1467,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
 
   // -- triggers -----------------------------------------------------------
   function schedule(reason: string): void {
-    if (disposed || pending) return
+    if (disposed || pending || options.observeOnly) return
     pending = true
     scheduledTimer = setTimeout(() => {
       pending = false

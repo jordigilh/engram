@@ -8,7 +8,12 @@ describe("buildCompactionContext", () => {
     const ctx = buildCompactionContext(id)
     expect(ctx).toMatch(/recall project methodology/i)
     expect(ctx).toMatch(/MCP.*over CLI|over CLI.*MCP/i)
-    expect(ctx).toMatch(/prefer find_symbol.*find_referencing_symbols/i)
+    // Introspection-first routing for impact work (issue #359).
+    expect(ctx).toMatch(/introspect.*tool list/i)
+    expect(ctx).toMatch(/codegraph_affected.*callgraph_blast_radius|callgraph_blast_radius.*codegraph_affected/is)
+    expect(ctx).toMatch(/zvec_grep_codegraph_capabilities/)
+    expect(ctx).toMatch(/find_symbol\/find_referencing_symbols .*Serena backend is present/is)
+    expect(ctx).toMatch(/retryable: true.*retry the SAME tool before switching/is)
     expect(ctx).toMatch(/search_for_pattern only for raw text\/regex/i)
     expect(ctx).toContain("engram")
   })

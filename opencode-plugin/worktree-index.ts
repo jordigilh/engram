@@ -194,6 +194,37 @@ export function isZvecWorkspaceReadTool(tool: string): boolean {
 }
 
 /**
+ * The workspace-read tools that CONSUME the zvec index and therefore owe the
+ * full `ensureIndexed` freshness gate (#358). Managed ripgrep
+ * (`zvec_grep_rg` / `search_for_pattern`) is excluded: it scans the raw
+ * workspace and never reads the index, so gating it on index freshness blocks
+ * the one fallback that must stay available while the index queue is
+ * saturated. It keeps the authorization gate via `ensureAuthorized`.
+ */
+const ZVEC_INDEX_READ_TOOLS = [
+  "zvec_grep_search",
+  "zvec_grep_callgraph_blast_radius",
+  "zvec_grep_callgraph_shortest_path",
+  "zvec_grep_callgraph_cluster",
+  "zvec_grep_callgraph_communities",
+  "zvec_grep_codegraph_affected",
+  "zvec_grep_codegraph_node",
+  "zvec_grep_codegraph_neighbors",
+  "zvec_grep_codegraph_relation_path",
+  "zvec_grep_codegraph_explain",
+  "zvec_grep_codegraph_capabilities",
+  "zvec_search_code",
+] as const
+
+/** Whether a workspace-read tool owes the blocking index-freshness gate. */
+export function isZvecIndexReadTool(tool: string): boolean {
+  const normalized = tool.trim().toLowerCase()
+  return ZVEC_INDEX_READ_TOOLS.some((name) =>
+    normalized === name || normalized.endsWith(`_${name}`) || normalized.endsWith(`:${name}`),
+  )
+}
+
+/**
  * Whether a usable ZG manifest exists.
  *
  * `lstat` inspects the directory entry itself, matching the sidecar check. A
@@ -1115,6 +1146,19 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
     return result
   }
 
+  /**
+   * Authorize one checkout for a workspace-read tool that does NOT consume
+   * the index (#358: managed ripgrep scans the raw workspace). Authorization
+   * semantics are identical to `ensureIndexed`'s front half — fail closed on
+   * unauthorized roots — but the index-freshness wait is skipped entirely.
+   */
+  async function ensureAuthorized(directory: string, sessionID?: string): Promise<void> {
+    await authorizeRoot(directory, sessionID)
+    if (disposed) {
+      throw new ZvecReadinessError("ZVEC_READINESS_FAILED", "worktree indexer is disposed")
+    }
+  }
+
   /** Ensure one checkout has a complete index before prompt admission. */
   async function ensureIndexed(directory: string, sessionID?: string): Promise<void> {
     const authorization = await authorizeRoot(directory, sessionID)
@@ -1283,6 +1327,7 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
   return {
     refresh,
     handleEvent,
+    ensureAuthorized,
     ensureIndexed,
     waitForIdle: async () => {
       while (true) {

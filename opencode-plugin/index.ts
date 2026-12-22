@@ -48,6 +48,7 @@ import {
 import {
   createWorktreeIndexer,
   DEFAULT_ZVEC_EMBEDDING,
+  isZvecIndexReadTool,
   isZvecWorkspaceReadTool,
   allowedRootsForFamily,
   shouldGateSessions,
@@ -358,7 +359,17 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
       // aggregate worktree directories that are not returned by the
       // project-level worktree inventory. Keep unrelated hooks synchronous;
       // OpenCode treats an async return as a blocking hook.
-      return worktreeIndexer.ensureIndexed(requestedRoot, event.sessionID)
+      //
+      // #358: only the index-consuming tools owe the blocking index-freshness
+      // wait. Managed ripgrep (`zvec_grep_rg` / `search_for_pattern`) scans
+      // the raw workspace and never reads the index — it keeps the
+      // authorization gate (fail closed on unauthorized roots) but skips the
+      // freshness wait, so it stays available while the index queue is
+      // saturated.
+      const readinessGate = isZvecIndexReadTool(event.tool)
+        ? worktreeIndexer.ensureIndexed(requestedRoot, event.sessionID)
+        : worktreeIndexer.ensureAuthorized(requestedRoot, event.sessionID)
+      return readinessGate
         .catch((error: unknown) => {
           const message = error instanceof Error ? error.message : String(error)
           throw new EngramZvecReadinessError(

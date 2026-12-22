@@ -8,6 +8,7 @@ import {
   allowedRootsForFamily,
   getZvecGitRevision,
   hasZvecManifest,
+  isZvecIndexReadTool,
   isZvecWorkspaceReadTool,
   readZvecProvenance,
   shouldGateSessions,
@@ -56,6 +57,24 @@ describe("worktree indexing policy", () => {
     expect(isZvecWorkspaceReadTool("mcp:engram:zvec_grep_callgraph_cluster")).toBe(true)
     expect(isZvecWorkspaceReadTool("zvec_grep_index")).toBe(false)
     expect(isZvecWorkspaceReadTool("grep")).toBe(false)
+  })
+
+  test("only index-consuming tools owe the freshness gate (#358)", () => {
+    // Index consumers: the blocking ensureIndexed wait applies.
+    expect(isZvecIndexReadTool("zvec_grep_search")).toBe(true)
+    expect(isZvecIndexReadTool("engram_zvec_grep_codegraph_neighbors")).toBe(true)
+    expect(isZvecIndexReadTool("mcp:engram:zvec_grep_callgraph_blast_radius")).toBe(true)
+    expect(isZvecIndexReadTool("zvec_search_code")).toBe(true)
+    // Managed ripgrep scans the raw workspace: authorization-only gate.
+    expect(isZvecIndexReadTool("zvec_grep_rg")).toBe(false)
+    expect(isZvecIndexReadTool("engram_search_for_pattern")).toBe(false)
+    expect(isZvecIndexReadTool("mcp:engram:zvec_grep_rg")).toBe(false)
+    // Non-workspace-read tools and lifecycle tools stay out of both lists.
+    expect(isZvecIndexReadTool("zvec_grep_index")).toBe(false)
+    expect(isZvecIndexReadTool("grep")).toBe(false)
+    // The rg pair remains a workspace-read tool for the authorization gate.
+    expect(isZvecWorkspaceReadTool("engram_zvec_grep_rg")).toBe(true)
+    expect(isZvecWorkspaceReadTool("engram_search_for_pattern")).toBe(true)
   })
 
   test("inherits exact zvec roots from the resolved repository family", () => {
@@ -350,6 +369,52 @@ describe("createWorktreeIndexer", () => {
       activeDirectory = unrelated
       await expect(indexer.ensureIndexed(unrelated)).rejects.toThrow("not authorized")
       indexer.dispose()
+    } finally {
+      await rm(fixture, { recursive: true, force: true })
+    }
+  })
+
+  test("ensureAuthorized gates authorization only, never the index build (#358)", async () => {
+    const fixture = await mkdtemp(path.join(tmpdir(), "engram-zvec-rg-gate-"))
+    const configuredRoot = path.join(fixture, "kubernaut-console")
+    const revision: ZvecGitRevision = { branch: "feat/x", commit: "c1", dirty: true, digest: "D" }
+    try {
+      await initializeGitRepository(configuredRoot)
+      // The index build never settles: a saturated queue simulated as a
+      // pending promise. ensureAuthorized must return without awaiting it.
+      let indexCalls = 0
+      let manifestPresent = false
+      const indexer = createWorktreeIndexer({
+        projectID: "project-kubernaut",
+        canonicalDirectory: path.join(fixture, "kubernaut"),
+        allowedRoots: [configuredRoot],
+        listWorktrees: async () => [],
+        hasManifest: async () => manifestPresent,
+        getRevision: async () => revision,
+        readProvenance: async (directory) => ({ version: 2, root: directory, ...revision }),
+        runIndex: async () => {
+          indexCalls += 1
+          manifestPresent = true
+        },
+        log: () => {},
+      })
+
+      // Authorized root: returns promptly even though ensureIndexed on the
+      // same root would need a full index build (no manifest yet).
+      await indexer.ensureAuthorized(configuredRoot)
+      expect(indexCalls).toBe(0)
+
+      // The control: ensureIndexed on the same root DOES build the index.
+      await indexer.ensureIndexed(configuredRoot)
+      expect(indexCalls).toBe(1)
+
+      // Unauthorized root: authorization still fails closed for rg.
+      await expect(indexer.ensureAuthorized(path.join(fixture, "unrelated")))
+        .rejects.toThrow("not authorized")
+
+      // Disposed indexer: fail closed, same error class as ensureIndexed.
+      indexer.dispose()
+      await expect(indexer.ensureAuthorized(configuredRoot)).rejects.toThrow("disposed")
     } finally {
       await rm(fixture, { recursive: true, force: true })
     }

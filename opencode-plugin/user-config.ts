@@ -148,9 +148,6 @@ export function validateWorktreeIndexPolicy(
   return validated
 }
 
-/** Minimum spacing between full evaluations; the policy floor. */
-export const MIN_EVALUATION_INTERVAL_MINUTES = 10
-
 /** Validate the cleanup policy before it reaches the evaluator (#356). */
 export function validateWorktreeCleanupPolicy(
   value: unknown,

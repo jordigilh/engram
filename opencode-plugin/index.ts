@@ -521,10 +521,31 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
     const projectCanonical = ctx.location.project?.canonical
     const realProjectCanonical = await realpathish(projectCanonical)
     const realDirectory = await realpathish(directory)
-    const isCanonicalInstance =
-      Boolean(projectCanonical) ? realProjectCanonical === realDirectory
-        : path.resolve(canonicalDirectory) === path.resolve(directory)
-    const sessionStoreKey = "engram.worktreeCleanup.sessions"
+    let isCanonicalInstance: boolean
+    if (projectCanonical) {
+      isCanonicalInstance = realProjectCanonical === realDirectory
+    } else {
+      // Degenerate location (no project.canonical): canonicalDirectory fell
+      // back to this directory, so this instance evaluates and the lockfile
+      // serializes any residual multi-instance evaluation.
+      isCanonicalInstance = true
+    }
+    // Per-instance storage keys: each plugin instance writes only its own
+    // key, so cross-instance observation merges without a lost-update race;
+    // the evaluator reads every instance's key through the prefix scan.
+    const sessionStorePrefix = "engram.worktreeCleanup.sessions."
+    const sessionStoreKey = `${sessionStorePrefix}${process.pid}`
+    // Cross-route protection: a candidate branch may map to a different
+    // gateway route than this project (release routes, sibling mappings);
+    // such a worktree is only cleaned when THAT route opted in.
+    const resolveRouteForBranch = (branch: string): string => {
+      const resolved = deriveIdentity({
+        directoryBasename: repositoryDirectoryBasename(canonicalDirectory),
+        branch,
+        options,
+      })
+      return resolved.project
+    }
     worktreeCleaner = createWorktreeCleaner({
       project: identity.project,
       canonicalDirectory,
@@ -546,14 +567,42 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
           updatedAtMs: toEpochMs(updated),
         }
       },
-      loadSessions: async () => {
-        const stored = await ctx.storage.get(sessionStoreKey)
-        return stored && typeof stored === "object" ? (stored as Record<string, StoredSession>) : undefined
+      loadSessionStores: async () => {
+        // Follow the scan cursor so no instance's store is missed.
+        const stores: Array<Record<string, StoredSession>> = []
+        let after: string | undefined = undefined
+        for (let page = 0; page < 100; page += 1) {
+          const scanned = await ctx.storage.scan({
+            prefix: sessionStorePrefix,
+            ...(after ? { after } : {}),
+            limit: 100,
+          })
+          for (const entry of scanned.entries) {
+            if (entry.value && typeof entry.value === "object") {
+              stores.push(entry.value as Record<string, StoredSession>)
+            }
+          }
+          after = scanned.next
+          if (!after) break
+        }
+        return stores
       },
       saveSessions: async (state) => {
         // JSON round-trip: StoredSession's optional fields become plain JSON,
-        // matching the plugin-storage Schema.Json contract.
-        await ctx.storage.set(sessionStoreKey, JSON.parse(JSON.stringify(state)))
+        // matching the plugin-storage Schema.Json contract. Merge with this
+        // instance's previously persisted key so a same-PID restart does not
+        // drop still-recent entries from the dead instance.
+        const previous = await ctx.storage.get(sessionStoreKey)
+        const previousEntries =
+          previous && typeof previous === "object"
+            ? (previous as Record<string, StoredSession>)
+            : {}
+        const merged = { ...previousEntries, ...state }
+        await ctx.storage.set(sessionStoreKey, JSON.parse(JSON.stringify(merged)))
+      },
+      isBranchRouteEnabled: (branch: string) => {
+        const route = resolveRouteForBranch(branch)
+        return shouldCleanupWorktrees(route, cleanupPolicy)
       },
       refreshWorktrees: async () => {
         const projectID = ctx.location.project?.id

@@ -21,7 +21,7 @@
 //   documented by OpenCode, so correctness never depends on it.
 import { execFile } from "node:child_process"
 import { createHash } from "node:crypto"
-import { mkdir, readFile, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises"
+import { lstat, mkdir, readFile, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import * as path from "node:path"
 import type { CleanupMetricEvent } from "./metrics"
@@ -74,31 +74,36 @@ export type ParsedReference =
   | { kind: "pr"; number: number }
 
 /**
+ * Validate a parsed number against the date/version-shape guards: more than
+ * five digits, or a `-MM-DD` remainder, is not an issue/PR reference.
+ * Applies to every parse form (pr-, prefixed, leading) so no branch shape
+ * bypasses the guard.
+ */
+function parseReferenceNumber(kind: "issue" | "pr", number: string, remainder: string): ParsedReference | undefined {
+  if (number.length > 5) return undefined
+  if (/^-\d{1,2}-\d{1,2}($|[-_])/.test(remainder)) return undefined
+  return { kind, number: Number(number) }
+}
+
+/**
  * Extract the referenced issue or PR from a branch name. A `pr-`/`pr/`
  * prefix marks a PR number; fix/feat/… prefixes and a leading number mark an
- * issue. Date- and version-shaped leading numbers are deliberately rejected
- * (`2026-12-22-release`, `20260122-hotfix`): more than five digits, a
- * `-MM-DD` suffix, or a digit-leading remainder is not an issue reference.
- * Other ambiguous names return undefined and the candidate is kept —
- * unparseable stale worktrees are a documented residual. The parsed number
- * must still resolve to a real issue via gh before any removal (fail closed
- * on coincidental numbers).
+ * issue. Date- and version-shaped numbers are deliberately rejected in every
+ * form (`2026-12-22-release`, `20260122-hotfix`, `pr-20260122-hotfix`,
+ * `fix-2026-12-22-release`): more than five digits or a `-MM-DD` remainder
+ * is not a reference. Other ambiguous names return undefined and the
+ * candidate is kept — unparseable stale worktrees are a documented residual.
+ * The parsed number must still resolve to a real issue via gh before any
+ * removal (fail closed on coincidental numbers).
  */
 export function parseIssueOrPrNumber(branch: string): ParsedReference | undefined {
   const pr = /^pr[-/](\d+)(?=$|[-_/])/i.exec(branch)
-  if (pr) return { kind: "pr", number: Number(pr[1]) }
+  if (pr) return parseReferenceNumber("pr", pr[1], branch.slice(pr[1].length + 3))
   const prefixed =
     /(?:^|\/)(?:fix|feat|chore|refactor|bugfix|issue|close|patch)[-/](\d+)(?=$|[-_/.])/i.exec(branch)
-  if (prefixed) return { kind: "issue", number: Number(prefixed[1]) }
+  if (prefixed) return parseReferenceNumber("issue", prefixed[1], branch.slice(prefixed.index! + prefixed[0].length))
   const leading = /^(\d+)(?=$|[-_])/i.exec(branch)
-  if (leading) {
-    const number = leading[1]
-    if (number.length <= 5) {
-      const remainder = branch.slice(number.length)
-      const dateShaped = /^-\d{1,2}-\d{1,2}($|[-_])/.test(remainder)
-      if (!dateShaped) return { kind: "issue", number: Number(number) }
-    }
-  }
+  if (leading) return parseReferenceNumber("issue", leading[1], branch.slice(leading[1].length))
   return undefined
 }
 
@@ -135,6 +140,13 @@ export interface WorktreeCandidate {
   isCanonical: boolean
   isBare: boolean
   isLocked: boolean
+  /** The lock state could not be probed: fail closed (keep). */
+  lockUnknown?: boolean
+  /**
+   * The candidate's branch maps to a gateway route whose deployment policy
+   * did not opt into cleanup: cross-route protection (docs/OPENCODE.md).
+   */
+  routeEnabled?: boolean
   branch?: string
   headSha?: string
   /** undefined when Git enumeration failed (fail closed). */
@@ -171,8 +183,12 @@ export function decideWorktreeRemoval(candidate: WorktreeCandidate): CleanupDeci
   // git / foreign candidates share the local cleanliness gates.
   if (candidate.dirty === undefined) return keep("Git status unavailable")
   if (candidate.dirty) return keep("dirty worktree")
+  if (candidate.lockUnknown) return keep("lock state unavailable")
+  if (candidate.isLocked) return keep("locked worktree")
+  if (candidate.routeEnabled === false) {
+    return keep("branch route did not opt into worktreeCleanup")
+  }
   if (candidate.kind === "foreign") {
-    if (candidate.isLocked) return keep("locked worktree")
     if (!candidate.insideConfiguredPool) return keep("foreign repository outside a configured pool")
     if (!candidate.removeForeignRepositories) {
       return keep("foreign repository clone; removeForeignRepositories disabled")
@@ -450,6 +466,19 @@ function readProcessStart(pid: number, runPs: (args: string[]) => Promise<Proces
   )
 }
 
+/**
+ * Parse a GitHub `owner/repo` slug from a git remote URL. Host-anchored:
+ * `https://github.com/o/r`, scp-style `git@github.com:o/r`, or
+ * `ssh://git@github.com/o/r`. Dots are legal in repository names
+ * (`my.repo`); only a trailing `.git` is stripped. Any other host
+ * (gitlab, internal mirrors) or an unparseable URL yields undefined, so
+ * candidates fail closed (kept).
+ */
+export function parseGitHubSlug(url: string): string | undefined {
+  const match = /(?:^|[/@])github\.com[/:]([^/\s]+)\/([^\s/]+?)(?:\.git)?$/i.exec(url)
+  return match ? `${match[1]}/${match[2]}` : undefined
+}
+
 // ---------------------------------------------------------------------------
 // Orchestrator
 // ---------------------------------------------------------------------------
@@ -482,10 +511,21 @@ export interface WorktreeCleanerOptions {
    * this port and records it in a persisted index.
    */
   getSession?: (sessionID: string) => Promise<{ directory: string; updatedAtMs: number | undefined } | undefined>
-  /** Load the persisted session index (plugin storage); missing data is empty. */
-  loadSessions?: () => Promise<Record<string, StoredSession> | undefined>
-  /** Persist the session index (best effort). */
+  /**
+   * Load every persisted per-instance session store (plugin storage). Each
+   * plugin instance writes only its own storage key, so cross-instance
+   * observation merges without a lost-update race; the evaluator reads all
+   * instances' stores through this port.
+   */
+  loadSessionStores?: () => Promise<Array<Record<string, StoredSession>>>
+  /** Persist this instance's session map to its own storage key (best effort). */
   saveSessions?: (state: Record<string, StoredSession>) => Promise<void>
+  /**
+   * Whether a candidate branch's gateway route opted into cleanup. Branches
+   * that resolve to a route without `worktreeCleanup` enabled are kept
+   * (cross-route protection, docs/OPENCODE.md).
+   */
+  isBranchRouteEnabled?: (branch: string) => boolean
   refreshWorktrees?: () => Promise<void>
   realpath?: (target: string) => Promise<string>
   lockDirectory?: string
@@ -659,8 +699,9 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
   const runPs = options.runPs || defaultRunPs
   const runRemovalGit = options.runRemovalGit || defaultRunRemovalGit
   const getSession = options.getSession
-  const loadSessions = options.loadSessions
+  const loadSessionStores = options.loadSessionStores
   const saveSessions = options.saveSessions
+  const isBranchRouteEnabled = options.isBranchRouteEnabled
   const refreshWorktrees = options.refreshWorktrees || (async () => {})
   const realpath = options.realpath || ((target: string) => import("node:fs/promises").then((fs) => fs.realpath(target)))
   const now = options.now || (() => Date.now())
@@ -694,6 +735,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
   let disposed = false
 
   // -- lock --------------------------------------------------------------
+  let ownRecord: LockRecord | undefined
   async function acquireLock(): Promise<{ held: boolean; release: () => Promise<void> }> {
     const noLock = { held: false, release: async () => {} }
     await mkdir(lockDirectory, { recursive: true })
@@ -712,6 +754,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       await rm(lockPath, { force: true })
     }
     const ownLock = { held: true, release: ownRelease }
+    ownRecord = record
     try {
       await write()
       return ownLock
@@ -763,6 +806,18 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           startMismatch = currentStart !== existing.startedAt
         }
         if (shouldStealLock({ mtimeAgeMs, pidDead, startMismatch }, lockStaleMs)) {
+          // Re-verify the victim immediately before unlinking: a contender
+          // may have replaced the stale holder's lock with a fresh one since
+          // the check. Unlinking a different record than the one judged
+          // stale would destroy a live holder's lock.
+          const recheck = await readLockRecord()
+          if (
+            !recheck ||
+            recheck.pid !== existing.pid ||
+            recheck.startedAt !== existing.startedAt
+          ) {
+            return noLock
+          }
           await rm(lockPath, { force: true })
           try {
             await write()
@@ -791,8 +846,12 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         )
         return noLock
       }
-      // Malformed lock with a real mtime: staleness decides.
+      // Malformed lock with a real mtime: staleness decides, re-verified
+      // immediately before the unlink so a fresh replacement lock written
+      // by a contender in the interim is never destroyed.
       if (mtimeAgeMs >= lockStaleMs) {
+        const recheck = await stat(lockPath).catch(() => undefined)
+        if (!recheck || now() - recheck.mtimeMs < lockStaleMs) return noLock
         await rm(lockPath, { force: true })
         try {
           await write()
@@ -805,43 +864,59 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     }
   }
 
+  /** Read and parse the current lock record, or undefined when unavailable. */
+  async function readLockRecord(): Promise<LockRecord | undefined> {
+    try {
+      const raw = await readFile(lockPath, "utf8")
+      const parsed = JSON.parse(raw) as LockRecord
+      return typeof parsed.pid === "number" ? parsed : undefined
+    } catch {
+      return undefined
+    }
+  }
+
   // -- helpers -----------------------------------------------------------
   const sessionIndex = new Map<string, StoredSession>()
   let sessionIndexLoaded = false
 
   async function ensureSessionIndex(): Promise<void> {
-    if (sessionIndexLoaded || !loadSessions) return
+    if (sessionIndexLoaded || !loadSessionStores) return
     sessionIndexLoaded = true
     await mergeStoredSessions()
   }
 
   /**
-   * Merge entries persisted by other plugin instances into the in-memory
-   * index. In-memory entries win (they are the most recent observation);
-   * stored-only entries are adopted so a restarting evaluator does not lose
-   * what sibling instances observed.
+   * Merge entries persisted by every plugin instance into the in-memory
+   * index. Each instance writes only its own storage key (single-writer per
+   * key), so cross-instance observation merges without a lost-update race;
+   * in-memory entries win (they are the most recent observation) and
+   * stored-only entries are adopted so a restarting evaluator sees what
+   * sibling instances observed.
    */
   async function mergeStoredSessions(): Promise<void> {
-    if (!loadSessions) return
+    if (!loadSessionStores) return
     try {
-      const stored = await loadSessions()
-      if (!stored || typeof stored !== "object") return
-      for (const [id, entry] of Object.entries(stored)) {
-        if (sessionIndex.has(id)) continue
-        if (
-          entry &&
-          typeof entry === "object" &&
-          typeof entry.directory === "string" &&
-          (typeof entry.updatedAtMs === "number" || typeof entry.observedAtMs === "number")
-        ) {
-          // Expired stored entries are never adopted: pruning must stick
-          // across the merge, or the index would grow without bound.
-          if (isExpiredEntry(entry as StoredSession)) continue
-          sessionIndex.set(id, {
-            directory: entry.directory,
-            updatedAtMs: typeof entry.updatedAtMs === "number" ? entry.updatedAtMs : undefined,
-            observedAtMs: typeof entry.observedAtMs === "number" ? entry.observedAtMs : undefined,
-          })
+      const stores = await loadSessionStores()
+      if (!Array.isArray(stores)) return
+      for (const stored of stores) {
+        if (!stored || typeof stored !== "object") continue
+        for (const [id, entry] of Object.entries(stored)) {
+          if (sessionIndex.has(id)) continue
+          if (
+            entry &&
+            typeof entry === "object" &&
+            typeof entry.directory === "string" &&
+            (typeof entry.updatedAtMs === "number" || typeof entry.observedAtMs === "number")
+          ) {
+            // Expired stored entries are never adopted: pruning must stick
+            // across the merge, or the index would grow without bound.
+            if (isExpiredEntry(entry as StoredSession)) continue
+            sessionIndex.set(id, {
+              directory: entry.directory,
+              updatedAtMs: typeof entry.updatedAtMs === "number" ? entry.updatedAtMs : undefined,
+              observedAtMs: typeof entry.observedAtMs === "number" ? entry.observedAtMs : undefined,
+            })
+          }
         }
       }
     } catch {
@@ -875,30 +950,14 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
   }
 
   function writeSessionIndex(): Promise<void> {
-    // Merge-on-write: several plugin instances observe concurrently and a
-    // whole-map overwrite would lose their entries (lost-update race). The
-    // merged map is the union of stored and local entries; pruned entries
-    // absent from both sides stay gone.
-    const merged: Record<string, StoredSession> = {}
+    // Single-writer semantics: this instance's storage key receives exactly
+    // its in-memory map (pruned), so no cross-instance merge is needed on
+    // write; the evaluator's read path merges all instances' keys.
+    const state: Record<string, StoredSession> = {}
+    for (const [id, entry] of sessionIndex) state[id] = entry
     return (async () => {
       try {
-        const stored = (await loadSessions?.()) || {}
-        for (const [id, entry] of Object.entries(stored)) {
-          if (
-            entry &&
-            typeof entry === "object" &&
-            typeof entry.directory === "string" &&
-            !isExpiredEntry(entry as StoredSession)
-          ) {
-            merged[id] = entry as StoredSession
-          }
-        }
-      } catch {
-        /* unreadable storage: persist the local view alone */
-      }
-      for (const [id, entry] of sessionIndex) merged[id] = entry
-      try {
-        await saveSessions(merged)
+        await saveSessions(state)
       } catch {
         /* persistence is best effort */
       }
@@ -992,6 +1051,23 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     return result.stdout.replace(/\0/g, "").trim() !== ""
   }
 
+  /**
+   * Tri-state `.git` entry probe. lstat (not stat): a DANGLING symlink still
+   * proves an entry exists — classifying it as absent would trash a
+   * repository whose `.git` link is temporarily broken. Only a confirmed
+   * ENOENT is "absent"; any other error is "unknown" and fails closed.
+   */
+  async function probeGitEntry(directory: string): Promise<"present" | "absent" | "unknown"> {
+    try {
+      await lstat(path.join(directory, ".git"))
+      return "present"
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === "ENOENT") return "absent"
+      return "unknown"
+    }
+  }
+
   async function commitsRemoteReachable(branch: string, directory: string): Promise<boolean | undefined> {
     const result = await runGit(["rev-list", "--count", `${branch}`, "--not", "--remotes", "--"], directory)
     if (!result.ok) return undefined
@@ -1002,9 +1078,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
   async function resolveRepoSlug(): Promise<string | undefined> {
     const result = await runGit(["remote", "get-url", "origin"], canonicalDirectory)
     if (!result.ok) return undefined
-    const url = result.stdout.trim()
-    const match = /github\.com[/:]([^/\s]+)\/([^\s./]+?)(?:\.git)?$/i.exec(url)
-    return match ? `${match[1]}/${match[2]}` : undefined
+    return parseGitHubSlug(result.stdout.trim())
   }
 
   // Session realpaths are resolved once per evaluation (the session set is
@@ -1120,6 +1194,9 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     }
     const dirty = await gitIsDirty(entry.directory)
     const reachable = await commitsRemoteReachable(branch, entry.directory)
+    // Cross-route protection: a branch mapping to a gateway route whose
+    // deployment policy did not opt into cleanup is kept.
+    const routeEnabled = isBranchRouteEnabled ? isBranchRouteEnabled(branch) : true
     // Anti-storm cache: gh facts keyed by local facts, reused inside their
     // own TTL so unchanged candidates cost no gh subprocess.
     const localKey = `${branch}|${headSha}|${dirty}`
@@ -1149,6 +1226,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         isCanonical: candidateReal === canonicalReal,
         isBare: false,
         isLocked: entry.locked === true,
+        routeEnabled,
         branch,
         headSha,
         dirty,
@@ -1178,6 +1256,21 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       }
       // poolReals is filled by evaluate() before the scan; do not duplicate.
       const trashReal = path.join(poolReal, TRASH_DIRECTORY_NAME)
+      // The resolved trash root must sit strictly inside the resolved pool:
+      // a symlinked `.engram-trash` that escapes the pool must never be
+      // scanned from or written to.
+      let trashResolvedInside = false
+      try {
+        const resolvedTrash = await realpath(trashReal)
+        trashResolvedInside = isPathInside(poolReal, resolvedTrash) && resolvedTrash !== poolReal
+      } catch {
+        // No trash directory yet: the join-path containment holds.
+        trashResolvedInside = isPathInside(poolReal, trashReal) && trashReal !== poolReal
+      }
+      if (!trashResolvedInside) {
+        log(`[engram-plugin] worktree-cleanup skips pool ${poolReal}: trash root escapes the pool`)
+        continue
+      }
       let entries: string[]
       try {
         entries = await readdir(poolReal)
@@ -1207,6 +1300,26 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           continue
         }
         if (knownGitPaths.has(entryReal) || entryReal === canonicalReal) continue
+        // A pool entry that CONTAINS the canonical checkout or a registered
+        // worktree (e.g. `/pool/group` when canonical is
+        // `/pool/group/repo`) is an ancestor of live data: trashing it
+        // would destroy everything beneath. Direct orphan siblings stay
+        // eligible.
+        if (isPathInside(entryReal, canonicalReal) && entryReal !== canonicalReal) {
+          log(`[engram-plugin] worktree-cleanup keep ${entryPath}: contains the canonical checkout`)
+          continue
+        }
+        let containsRegistered = false
+        for (const known of knownGitPaths) {
+          if (isPathInside(entryReal, known) && entryReal !== known) {
+            containsRegistered = true
+            break
+          }
+        }
+        if (containsRegistered) {
+          log(`[engram-plugin] worktree-cleanup keep ${entryPath}: contains a registered worktree`)
+          continue
+        }
         // Only directories are removal candidates: a stray file in the pool
         // (lock file, note, .DS_Store) is user data and must never be
         // classified as an orphan shell and trashed.
@@ -1217,15 +1330,12 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           continue
         }
         if (!isDirectory) continue
-        const hasGit = await (async () => {
-          try {
-            await stat(path.join(entryReal, ".git"))
-            return true
-          } catch {
-            return false
-          }
-        })()
-        if (!hasGit) {
+        const gitEntry = await probeGitEntry(entryReal)
+        if (gitEntry === "unknown") {
+          log(`[engram-plugin] worktree-cleanup keep ${entryPath}: .git probe inconclusive`)
+          continue
+        }
+        if (gitEntry === "absent") {
           // A bare repository has no `.git` entry but is data, not an
           // orphan shell: detect it and fail closed to keep.
           const bareProbe = await runGit(["rev-parse", "--is-bare-repository"], entryReal)
@@ -1306,6 +1416,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
             isCanonical: false,
             isBare: false,
             isLocked: locked === true,
+            lockUnknown: locked === undefined,
             dirty,
             liveSession: await liveSessionFor(entryReal),
             insideConfiguredPool: true,
@@ -1344,10 +1455,24 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
 
   // -- trash -------------------------------------------------------------
   async function trashEntry(candidate: WorktreeCandidate): Promise<boolean> {
+    if (disposed) return false
     const pool = poolReals.find((p) => isPathInside(p, candidate.directory))
     if (!pool) return false
     const trashDir = path.join(pool, TRASH_DIRECTORY_NAME)
     await mkdir(trashDir, { recursive: true })
+    // The created destination must be strictly inside the resolved pool: a
+    // symlinked `.engram-trash` that escapes the pool must never receive
+    // trashed entries.
+    let trashResolved: string
+    try {
+      trashResolved = await realpath(trashDir)
+    } catch {
+      return false
+    }
+    if (!isPathInside(pool, trashResolved) || trashResolved === pool) {
+      log(`[engram-plugin] worktree-cleanup refused to trash into ${trashDir}: escapes the pool`)
+      return false
+    }
     // Trashed names must be unique: two same-basename candidates trashed in
     // the same millisecond would otherwise collide.
     let name = `${now()}-${path.basename(candidate.directory)}`
@@ -1361,6 +1486,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         break
       }
     }
+    if (disposed) return false
     await rename(candidate.directory, target)
     log(`[engram-plugin] worktree-cleanup trashed ${candidate.directory} -> ${target}`)
     return true
@@ -1408,6 +1534,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
 
   async function purgeTrash(): Promise<void> {
     for (const targetReal of await listPurgeableTrash()) {
+      if (disposed) return
       await rm(targetReal, { recursive: true, force: true })
       log(`[engram-plugin] worktree-cleanup purged trash entry ${targetReal}`)
     }
@@ -1443,6 +1570,8 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     const owned = entries.every((filePath) => isOwnedCachePath(filePath))
     if (!owned) return false
     if (!cleanCaches) return true // dry-run: report the removal apply would perform
+    // Disposal must abort before the destructive cache deletion.
+    if (disposed) return undefined
     for (const name of PLUGIN_OWNED_CACHE_PATHS) {
       await rm(path.join(directory, name), { recursive: true, force: true })
     }
@@ -1452,13 +1581,28 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
   }
 
 
-  /** Heartbeat: a live holder refreshes the lock mtime after each candidate. */
-  async function refreshLockMtime(): Promise<void> {
+  /** Heartbeat: a live holder refreshes the lock mtime after each candidate.
+   * Returns false when the lock no longer belongs to this holder (a
+   * contender replaced it mid-evaluation), so the caller aborts before any
+   * further mutation — two evaluators must never act concurrently. */
+  async function refreshLockMtime(): Promise<boolean> {
     try {
+      const current = await readFile(lockPath, "utf8")
+      const currentRecord = JSON.parse(current) as Partial<LockRecord>
+      if (
+        !ownRecord ||
+        currentRecord.pid !== ownRecord.pid ||
+        currentRecord.startedAt !== ownRecord.startedAt
+      ) {
+        log("[engram-plugin] worktree-cleanup aborted evaluation: lock no longer belongs to this holder")
+        return false
+      }
       const stamp = new Date(now())
       await utimes(lockPath, stamp, stamp)
+      return true
     } catch {
       /* best effort: the steal logic still protects a live PID */
+      return true
     }
   }
 
@@ -1495,6 +1639,21 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
   }
 
   // -- evaluation ---------------------------------------------------------
+  /** Registry-refresh retry state: a failed refresh must be retried on
+   * later evaluations even with no new removals, so OpenCode's inventory
+   * cannot drift stale. */
+  let refreshPending = false
+  async function refreshRegistry(): Promise<void> {
+    try {
+      await refreshWorktrees()
+      refreshPending = false
+    } catch (error) {
+      refreshPending = true
+      const message = error instanceof Error ? error.message : String(error)
+      log(`[engram-plugin] worktree-cleanup worktree refresh failed (will retry): ${message}`)
+    }
+  }
+
   async function evaluate(reason: string): Promise<void> {
     if (disposed || options.observeOnly) return
     const current = now()
@@ -1505,6 +1664,9 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     // a lock-contended cycle nor a transient git failure consumes it.
     const release = acquired.release
     try {
+      // Retry a previously failed registry refresh even when this pass makes
+      // no removals, so OpenCode's inventory cannot drift stale.
+      if (refreshPending) await refreshRegistry()
       // First load and sibling merge share one storage read: the merge is
       // only needed to adopt entries observed since this instance loaded.
       const wasLoaded = sessionIndexLoaded
@@ -1571,19 +1733,19 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           continue
         }
         const built = await buildGitCandidate(entry, canonicalReal, repo)
-        await refreshLockMtime()
+        if (!(await refreshLockMtime())) return
         if (!built) continue
         decisions.push({ candidate: built.candidate, decision: built.decision ?? decideWorktreeRemoval(built.candidate) })
       }
       for (const { candidate, decision } of await scanPools(knownGitPaths, canonicalReal)) {
-        await refreshLockMtime()
+        if (!(await refreshLockMtime())) return
         decisions.push({ candidate, decision: decision ?? decideWorktreeRemoval(candidate) })
       }
 
       let removals = 0
       for (const { candidate, decision } of decisions) {
         if (disposed) return
-        await refreshLockMtime()
+        if (!(await refreshLockMtime())) return
         if (decision.action === "keep") {
           log(`[engram-plugin] worktree-cleanup keep ${candidate.directory} (${decision.reason})`)
           continue
@@ -1608,6 +1770,19 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           )
           continue
         }
+        // Final liveness boundary: the confirmation queries above can take
+        // minutes (gh subprocess waits), so session liveness is re-read
+        // immediately before the destructive action.
+        let finalReal: string
+        try {
+          finalReal = await realpath(candidate.directory)
+        } catch {
+          continue
+        }
+        if (await liveSessionFor(finalReal)) {
+          log(`[engram-plugin] worktree-cleanup kept ${candidate.directory}: a live session appeared during confirmation`)
+          continue
+        }
         if (decision.action === "remove") {
           // Disposal must abort even an already-confirmed removal: no
           // destructive action outlives its owner.
@@ -1616,11 +1791,8 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           if (removed.ok) {
             removals += 1
             // A refresh hiccup must not abort the remaining confirmed
-            // removals of this pass; the periodic reconcile retries it.
-            await refreshWorktrees().catch((error: unknown) => {
-              const message = error instanceof Error ? error.message : String(error)
-              log(`[engram-plugin] worktree-cleanup worktree refresh failed after removal: ${message}`)
-            })
+            // removals of this pass; the pending flag retries it later.
+            await refreshRegistry()
             log(`[engram-plugin] worktree-cleanup removed worktree ${candidate.directory} (${decision.reason})`)
           } else {
             log(
@@ -1676,13 +1848,10 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       // Re-probe the classification instead of trusting the decision pass:
       // a directory that gained a `.git` entry or became a bare repository
       // between the pool scan and the trash move must not be trashed as an
-      // orphan shell.
-      try {
-        await stat(path.join(candidateReal, ".git"))
-        return undefined // classification changed: keep
-      } catch {
-        /* still no .git entry */
-      }
+      // orphan shell. lstat semantics: a dangling `.git` symlink still
+      // proves an entry; only confirmed absence continues.
+      const gitEntry = await probeGitEntry(candidateReal)
+      if (gitEntry !== "absent") return undefined
       const bareProbe = await runGit(["rev-parse", "--is-bare-repository"], candidateReal)
       if (bareProbe.ok && bareProbe.stdout.trim() === "true") return undefined
       const fresh: WorktreeCandidate = { ...candidate, liveSession }
@@ -1690,6 +1859,21 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     }
     const dirty = await gitIsDirty(candidate.directory)
     if (candidate.kind === "foreign") {
+      // Re-probe the foreign classification at consume time: a directory
+      // re-initialized as a same-repo worktree between the scan and the
+      // trash move must not be trashed on the minutes-stale scan verdict.
+      const commonDirResult = await runGit(["rev-parse", "--git-common-dir"], candidateReal)
+      if (!commonDirResult.ok) return undefined
+      const commonDir = commonDirResult.stdout.trim()
+      if (!commonDir) return undefined
+      const absolute = path.isAbsolute(commonDir) ? commonDir : path.resolve(candidateReal, commonDir)
+      let commonReal: string
+      try {
+        commonReal = await realpath(absolute)
+      } catch {
+        commonReal = absolute
+      }
+      if ((await sameCommonDir(commonReal)) !== "different") return undefined
       // Mirror the git branch's symmetric lock re-check: foreign removal is
       // a raw rename-to-trash, so git's own lock refusal is no backstop.
       const locked = await isWorktreeLocked(candidate.directory)
@@ -1697,7 +1881,10 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         ...candidate,
         dirty,
         liveSession,
-        isLocked: locked === undefined ? candidate.isLocked : locked,
+        isLocked: locked === true,
+        // An unavailable probe stays unknown and keeps the candidate;
+        // never reuse the decision-pass value.
+        lockUnknown: locked === undefined,
       })
     }
     // Re-read HEAD and branch from the worktree itself: the decision-pass
@@ -1720,10 +1907,10 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       ...candidate,
       dirty,
       liveSession,
-      // Note: a worktree locked between decision and removal is kept here;
-      // `git worktree remove` (never --force) would also refuse it, but the
-      // symmetric gate keeps the report honest.
-      isLocked: locked === undefined ? candidate.isLocked : locked,
+      isLocked: locked === true,
+      // An unavailable probe stays unknown and keeps the candidate; never
+      // reuse the decision-pass value.
+      lockUnknown: locked === undefined,
       branch,
       headSha,
       github,

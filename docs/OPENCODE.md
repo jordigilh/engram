@@ -553,9 +553,13 @@ long-interval scheduled tasks. Branches that
 reference no issue or PR number (for example `t6-qualified-name-resolution`),
 and date- or version-shaped leading numbers (for example
 `2026-12-22-release`, `20260122-hotfix`), are never removed automatically.
-Same-repo worktrees belonging to a different
-project route are invisible to this project's inventory; each pool-sharing
-project needs its own `worktreeCleanup` entry.
+A branch that maps to a different gateway route is only cleaned when that
+route also opts in (cross-route protection). Same-repo worktrees belonging
+to a different project route are invisible to this project's inventory;
+each pool-sharing project needs its own `worktreeCleanup` entry. On hosts
+without a `ps` that reports process start times (non-POSIX Windows), a
+PID-reused lock holder is never stolen from — the skip is logged until the
+reusing process exits.
 
 ## Project Identity
 

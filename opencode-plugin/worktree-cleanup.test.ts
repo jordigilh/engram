@@ -12,6 +12,7 @@ import {
   createWorktreeCleaner,
   decideWorktreeRemoval,
   isPathInside,
+  parseGitHubSlug,
   parseIssueOrPrNumber,
   parsePorcelainZ,
   parseTrashEntryAgeMs,
@@ -286,6 +287,57 @@ describe("decideWorktreeRemoval gate matrix", () => {
       }).action,
     ).toBe("keep")
   })
+
+  test("keeps when the lock state is unknown", () => {
+    const base = {
+      directory: "/pool/363",
+      kind: "git" as const,
+      isCanonical: false,
+      isBare: false,
+      isLocked: false,
+      lockUnknown: true,
+      branch: "363-pr3",
+      headSha: "abc",
+      dirty: false,
+      commitsRemoteReachable: true,
+      github: {
+        prsByHead: [{ state: "merged" as const, headRefOid: "abc" }],
+        openPrsReferencingIssue: 0,
+        issue: { number: 363, state: "closed" as const },
+      },
+      parsed: { kind: "issue" as const, number: 363 },
+      liveSession: false,
+      insideConfiguredPool: false,
+      removeForeignRepositories: false,
+    }
+    expect(decideWorktreeRemoval(base).action).toBe("keep")
+    expect(decideWorktreeRemoval({ ...base, lockUnknown: false }).action).toBe("remove")
+  })
+
+  test("keeps when the candidate's route did not opt into cleanup", () => {
+    const base = {
+      directory: "/pool/release",
+      kind: "git" as const,
+      isCanonical: false,
+      isBare: false,
+      isLocked: false,
+      branch: "gateway-parseback-350",
+      headSha: "abc",
+      dirty: false,
+      commitsRemoteReachable: true,
+      github: {
+        prsByHead: [{ state: "merged" as const, headRefOid: "abc" }],
+        openPrsReferencingIssue: 0,
+        issue: { number: 350, state: "closed" as const },
+      },
+      parsed: { kind: "issue" as const, number: 350 },
+      liveSession: false,
+      insideConfiguredPool: false,
+      removeForeignRepositories: false,
+    }
+    expect(decideWorktreeRemoval({ ...base, routeEnabled: false }).action).toBe("keep")
+    expect(decideWorktreeRemoval({ ...base, routeEnabled: true }).action).toBe("remove")
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -318,6 +370,24 @@ describe("parseIssueOrPrNumber", () => {
       expect(parseIssueOrPrNumber(branch)).toBeUndefined()
     },
   )
+
+  test.each(["pr-20260122-hotfix", "pr-2026-12-22-release", "fix-2026-12-22-release", "feat-20260122-hotfix"])(
+    "%s is a date/version shape in every prefix form",
+    (branch) => {
+      expect(parseIssueOrPrNumber(branch)).toBeUndefined()
+    },
+  )
+
+  test("parseGitHubSlug anchors the host and allows dotted repo names", () => {
+    expect(parseGitHubSlug("https://github.com/jordigilh/engram.git")).toBe("jordigilh/engram")
+    expect(parseGitHubSlug("git@github.com:jordigilh/engram.git")).toBe("jordigilh/engram")
+    expect(parseGitHubSlug("ssh://git@github.com/jordigilh/engram")).toBe("jordigilh/engram")
+    expect(parseGitHubSlug("https://github.com/jordigilh/my.repo.git")).toBe("jordigilh/my.repo")
+    expect(parseGitHubSlug("https://gitlab.com/jordigilh/engram.git")).toBeUndefined()
+    expect(parseGitHubSlug("https://evilgithub.com/o/r")).toBeUndefined()
+    expect(parseGitHubSlug("https://github.com/single")).toBeUndefined()
+    expect(parseGitHubSlug("")).toBeUndefined()
+  })
 })
 
 describe("classifyGhResult", () => {
@@ -550,7 +620,8 @@ beforeAll(async () => {
         lockStaleMs: 1,
         runGh: harness_.runGh,
         getSession: async (sessionID) => harness_.sessionInfos.get(sessionID),
-        loadSessions: async () => harness_.storedSessions as Record<string, never> | undefined,
+        loadSessionStores: async () =>
+          harness_.storedSessions ? [harness_.storedSessions as Record<string, never>] : [],
         saveSessions: async (state) => {
           harness_.storedSessions = state as Record<string, unknown>
         },
@@ -991,7 +1062,7 @@ describe("worktree cleaner lifecycle", () => {
     // Four evaluations, four live gh calls: truncation never armed backoff.
     expect(headCalls).toBe(4)
     expect(await pathExists(dir)).toBe(true)
-  })
+  }, 30_000)
 
   test("referencing search counts only word-boundary matches", async () => {
     const dir = await harness.makeWorktree("380-decoy", "380-decoy-number")
@@ -1090,7 +1161,7 @@ describe("worktree cleaner lifecycle", () => {
     // spends no gh call and the candidate fails closed (kept).
     expect(ghCalls).toBe(3)
     expect(await pathExists(dir)).toBe(true)
-  })
+  }, 30_000)
 
   test("apply: clears plugin-owned caches and removes when they are the only dirt", async () => {
     const dir = await harness.makeWorktree("378-caches", "378-owned-caches")
@@ -1108,6 +1179,209 @@ describe("worktree cleaner lifecycle", () => {
     await cleaner.evaluate("test-owned-caches")
     cleaner.dispose()
     expect(await pathExists(dir)).toBe(false)
+  })
+
+  test("apply: keeps a pool entry with a dangling .git symlink", async () => {
+    const orphan = path.join(harness.pool, "dangling-git")
+    await mkdir(orphan, { recursive: true })
+    await writeFile(path.join(orphan, "data.txt"), "x\n")
+    // A dangling .git link still proves an entry exists (lstat, not stat):
+    // classifying it as absent would trash a repository with a temporarily
+    // broken .git link.
+    await (await import("node:fs/promises")).symlink("../nowhere/.git", path.join(orphan, ".git"))
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    await cleaner.evaluate("test-dangling-git")
+    cleaner.dispose()
+    expect(await pathExists(path.join(orphan, "data.txt"))).toBe(true)
+  })
+
+  test("apply: keeps a pool entry that contains a registered worktree", async () => {
+    // A nested group whose entry directory contains a registered worktree:
+    // trashing the group would destroy everything beneath it. Direct
+    // orphan siblings of the worktree stay eligible (covered by the other
+    // pool cells).
+    const pool2 = path.join(harness.root, "ancestor-pool")
+    const group = path.join(pool2, "group")
+    await mkdir(group, { recursive: true })
+    run("git", ["worktree", "add", "-q", "-b", "384-inside-group", path.join(group, "wt")], harness.canonical)
+    const cleaner = createWorktreeCleaner({
+      project: "engram",
+      canonicalDirectory: harness.canonical,
+      policy: { poolDirectories: [pool2], apply: true, projects: ["engram"] },
+      log: (message) => harness.logs.push(message),
+      lockDirectory: harness.lockDir,
+      minEvaluationIntervalMs: 0,
+      lockStaleMs: 1,
+      loadSessionStores: async () => [],
+      runGh: async () => ({ ok: true, stdout: "[]", stderr: "" }),
+    })
+    await cleaner.evaluate("test-ancestor-pool-entry")
+    cleaner.dispose()
+    expect(await pathExists(group)).toBe(true)
+    expect(harness.logs.some((line) => line.includes("contains a registered worktree"))).toBe(true)
+    // The worktree itself is a registered worktree, untouched by the scan.
+    expect(await pathExists(path.join(group, "wt"))).toBe(true)
+    run("git", ["worktree", "remove", "--force", path.join(group, "wt")], harness.canonical)
+  }, 30_000)
+
+  test("apply: skips a pool whose trash root escapes the pool", async () => {
+    const outside = path.join(harness.root, "escaped-trash")
+    await mkdir(outside, { recursive: true })
+    const pool2 = path.join(harness.root, "pool2")
+    await mkdir(pool2, { recursive: true })
+    const orphan = path.join(pool2, "orphan-shell")
+    await mkdir(orphan, { recursive: true })
+    await (await import("node:fs/promises")).symlink(outside, path.join(pool2, ".engram-trash"))
+    const cleaner2 = createWorktreeCleaner({
+      project: "engram",
+      canonicalDirectory: harness.canonical,
+      policy: { poolDirectories: [pool2], apply: true, projects: ["engram"] },
+      log: (message) => harness.logs.push(message),
+      lockDirectory: harness.lockDir,
+      minEvaluationIntervalMs: 0,
+      lockStaleMs: 1,
+      loadSessionStores: async () => [],
+      runGh: async () => ({ ok: true, stdout: "[]", stderr: "" }),
+    })
+    await cleaner2.evaluate("test-escaping-trash-root")
+    cleaner2.dispose()
+    expect(await pathExists(orphan)).toBe(true)
+    expect(harness.logs.some((line) => line.includes("trash root escapes the pool"))).toBe(true)
+  })
+
+  test("evaluation aborts when the lock is replaced mid-flight", async () => {
+    const dir = await harness.makeWorktree("385-lostlock", "385-lost-lock")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "385-lost-lock", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "385", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 385 }))
+    let replaced = false
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true },
+      {
+        runGh: async (args) => {
+          // Simulate a contender replacing our lock during the gh wait.
+          if (!replaced && args.includes("--head")) {
+            replaced = true
+            await writeFile(cleaner.lockPath, `${JSON.stringify({ pid: 424242, startedAt: "contender" })}\n`)
+          }
+          return harness.runGh(args)
+        },
+      },
+    )
+    await cleaner.evaluate("test-lost-lock")
+    cleaner.dispose()
+    expect(await pathExists(dir)).toBe(true)
+    expect(harness.logs.some((line) => line.includes("lock no longer belongs to this holder"))).toBe(true)
+    // The aborted evaluation's release correctly refuses to unlink the
+    // contender's lock, so remove it here so later tests can acquire.
+    await rm(cleaner.lockPath, { force: true })
+  }, 30_000)
+
+  test("a failed registry refresh is retried on the next evaluation", async () => {
+    const dir = await harness.makeWorktree("386-refresh", "386-refresh-retry")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "386-refresh-retry", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "386", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 386 }))
+    let refreshCalls = 0
+    let failNext = true
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true },
+      {
+        refreshWorktrees: async () => {
+          refreshCalls += 1
+          if (failNext) {
+            failNext = false
+            throw new Error("refresh hiccup")
+          }
+        },
+      },
+    )
+    await cleaner.evaluate("test-refresh-fail")
+    // First evaluation: refresh failed after the removal; pending retry set.
+    expect(refreshCalls).toBe(1)
+    expect(harness.logs.some((line) => line.includes("refresh failed (will retry)"))).toBe(true)
+    // Second evaluation makes no removals but must retry the refresh.
+    await cleaner.evaluate("test-refresh-retry")
+    cleaner.dispose()
+    expect(refreshCalls).toBe(2)
+  }, 30_000)
+
+  test("a foreign entry re-initialized as same-repo mid-flight is kept at consume time", async () => {
+    const foreign = path.join(harness.pool, "reinitialized")
+    run("git", ["init", "-q", foreign], harness.root)
+    run("git", ["config", "user.email", "t@t"], foreign)
+    run("git", ["config", "user.name", "t"], foreign)
+    await writeFile(path.join(foreign, "app.txt"), "app\n")
+    run("git", ["add", "."], foreign)
+    run("git", ["commit", "-qm", "app"], foreign)
+    let consumeProbes = 0
+    // A same-repo worktree reports the CANONICAL common dir (absolute) for
+    // `git rev-parse --git-common-dir`; simulate that at consume time.
+    const canonicalCommon = path.resolve(
+      harness.canonical,
+      run("git", ["rev-parse", "--git-common-dir"], harness.canonical).trim(),
+    )
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true, removeForeignRepositories: true },
+      {
+        runGit: async (args, cwd) => {
+          if (args[0] === "rev-parse" && args[1] === "--git-common-dir" && cwd === foreign) {
+            consumeProbes += 1
+            if (consumeProbes > 1) {
+              return { ok: true, stdout: canonicalCommon, stderr: "" }
+            }
+          }
+          return execGit(args, cwd ?? harness.canonical)
+        },
+      },
+    )
+    await cleaner.evaluate("test-foreign-reinit")
+    cleaner.dispose()
+    expect(await pathExists(foreign)).toBe(true)
+  })
+
+  test("a live session appearing during confirmation keeps the worktree", async () => {
+    const dir = await harness.makeWorktree("387-late-session", "387-late-session")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "387-late-session", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "387", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 387 }))
+    let cleanerRef: ReturnType<typeof createWorktreeCleaner> | undefined
+    let headCalls = 0
+    harness.sessionInfos.set("ses_late", { directory: dir, updatedAtMs: Date.now() })
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true },
+      {
+        runGh: async (args) => {
+          // The decision pass and the consume-time re-verification each
+          // read liveness BEFORE their gh calls; the live session is
+          // observed during the SECOND (re-verify) gh call, so only the
+          // final removal boundary can catch it.
+          if (args.includes("--head") && args.includes("387-late-session")) {
+            headCalls += 1
+            if (headCalls === 2) {
+              await cleanerRef?.observeSession("ses_late")
+            }
+          }
+          return harness.runGh(args)
+        },
+      },
+    )
+    cleanerRef = cleaner
+    await cleaner.evaluate("test-late-session")
+    cleaner.dispose()
+    expect(await pathExists(dir)).toBe(true)
+    expect(harness.logs.some((line) => line.includes("live session appeared during confirmation"))).toBe(true)
+  })
+
+  test("a non-GitHub origin keeps every candidate and logs the slug failure", async () => {
+    run("git", ["remote", "set-url", "origin", "https://gitlab.com/jordigilh/engram.git"], harness.canonical)
+    const dir = await harness.makeWorktree("388-gitlab", "388-non-github-origin")
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    await cleaner.evaluate("test-non-github-origin")
+    cleaner.dispose()
+    expect(await pathExists(dir)).toBe(true)
+    expect(harness.logs.some((line) => line.includes("cannot resolve a GitHub repository slug"))).toBe(true)
+    run("git", ["remote", "set-url", "origin", "https://github.com/jordigilh/engram.git"], harness.canonical)
   })
 
   test("lock: refuses to steal from a live PID with matching start time", async () => {

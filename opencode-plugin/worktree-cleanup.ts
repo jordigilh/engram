@@ -895,7 +895,9 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
   /** Dirty semantics: true when tracked content differs; undefined on failure. */
   async function gitIsDirty(directory: string): Promise<boolean | undefined> {
     const result = await runGit(
-      ["status", "--porcelain", "-z", "--untracked-files=normal", "--", ":(top)", ...GIT_ENVIRONMENT_EXCLUSIONS],
+      // ":/" scopes the check to the top of the working tree; the classic
+      // form is portable across git versions where ":(top)" is not.
+      ["status", "--porcelain", "-z", "--untracked-files=normal", "--", ":/", ...GIT_ENVIRONMENT_EXCLUSIONS],
       directory,
     )
     if (!result.ok) return undefined
@@ -1296,7 +1298,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
    * here (tool-owned, never user work) when they are the only dirt.
    */
   async function isRemovalClean(directory: string, cleanCaches: boolean): Promise<boolean | undefined> {
-    const statusArgs = ["status", "--porcelain", "-z", "--untracked-files=normal", "--", ":(top)"]
+    const statusArgs = ["status", "--porcelain", "-z", "--untracked-files=normal", "--", ":/"]
     const result = await runGit(statusArgs, directory)
     if (!result.ok) return undefined
     const entries = parsePorcelainZ(result.stdout)
@@ -1443,6 +1445,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         // fetchers, then the authoritative cleanliness check runs with the
         // branch's cache-clearing mode.
         const confirmed = await confirmRemoval(candidate, decision, repo, apply)
+        if (disposed) return
         if (!confirmed.proceed) {
           log(
             `[engram-plugin] worktree-cleanup ${apply ? "kept" : "would keep"} ${candidate.directory}: ${confirmed.reason}`,

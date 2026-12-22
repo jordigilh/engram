@@ -970,6 +970,24 @@ describe("worktree cleaner lifecycle", () => {
     expect(await pathExists(dir)).toBe(true)
   })
 
+  test("apply: clears plugin-owned caches and removes when they are the only dirt", async () => {
+    const dir = await harness.makeWorktree("378-caches", "378-owned-caches")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    // No gitignore: .zvec-grep content is untracked non-ignored, so the
+    // decision pass excludes it (not dirty) and the authoritative
+    // removal-cleanliness check deletes it before git worktree remove.
+    await mkdir(path.join(dir, ".zvec-grep"), { recursive: true })
+    await writeFile(path.join(dir, ".zvec-grep", "manifest.json"), "{}\n")
+    await mkdir(path.join(dir, ".serena"), { recursive: true })
+    await writeFile(path.join(dir, ".serena", "cache.bin"), "x\n")
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "378-owned-caches", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "378", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 378 }))
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    await cleaner.evaluate("test-owned-caches")
+    cleaner.dispose()
+    expect(await pathExists(dir)).toBe(false)
+  })
+
   test("lock: refuses to steal from a live PID with matching start time", async () => {
     const dir = await harness.makeWorktree("372-lock", "372-lock-live")
     const sha = run("git", ["rev-parse", "HEAD"], dir).trim()

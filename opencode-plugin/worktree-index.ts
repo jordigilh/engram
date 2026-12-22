@@ -194,6 +194,37 @@ export function isZvecWorkspaceReadTool(tool: string): boolean {
 }
 
 /**
+ * The workspace-read tools that CONSUME the zvec index and therefore owe the
+ * full `ensureIndexed` freshness gate (#358). Managed ripgrep
+ * (`zvec_grep_rg` / `search_for_pattern`) is excluded: it scans the raw
+ * workspace and never reads the index, so gating it on index freshness blocks
+ * the one fallback that must stay available while the index queue is
+ * saturated. It keeps the authorization gate via `ensureAuthorized`.
+ */
+const ZVEC_INDEX_READ_TOOLS = [
+  "zvec_grep_search",
+  "zvec_grep_callgraph_blast_radius",
+  "zvec_grep_callgraph_shortest_path",
+  "zvec_grep_callgraph_cluster",
+  "zvec_grep_callgraph_communities",
+  "zvec_grep_codegraph_affected",
+  "zvec_grep_codegraph_node",
+  "zvec_grep_codegraph_neighbors",
+  "zvec_grep_codegraph_relation_path",
+  "zvec_grep_codegraph_explain",
+  "zvec_grep_codegraph_capabilities",
+  "zvec_search_code",
+] as const
+
+/** Whether a workspace-read tool owes the blocking index-freshness gate. */
+export function isZvecIndexReadTool(tool: string): boolean {
+  const normalized = tool.trim().toLowerCase()
+  return ZVEC_INDEX_READ_TOOLS.some((name) =>
+    normalized === name || normalized.endsWith(`_${name}`) || normalized.endsWith(`:${name}`),
+  )
+}
+
+/**
  * Whether a usable ZG manifest exists.
  *
  * `lstat` inspects the directory entry itself, matching the sidecar check. A
@@ -892,6 +923,10 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
         // Their own zvec manifest is the readiness/freshness contract.
         return { shouldIndex: false, rebuild: false, reason: "non-git-manifest" }
       }
+      // NOTE: the bare/revision/worktree probe blocks above and in
+      // ensureAuthorized are intentionally parallel — keep them in sync;
+      // the parity cells in worktree-index.test.ts pin the rejection
+      // outcomes of both paths to identical code and message.
       log(`could not determine Git revision for ${directory}; rebuilding from the current worktree`)
       return { shouldIndex: true, rebuild: true, reason: "git-revision-unavailable" }
     }
@@ -1115,6 +1150,70 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
     return result
   }
 
+  /**
+   * Authorize one checkout for a workspace-read tool that does NOT consume
+   * the index (#358: managed ripgrep scans the raw workspace). Authorization
+   * semantics are identical to `ensureIndexed`'s front half — fail closed on
+   * unauthorized roots — plus the same root-eligibility checks `decideIndex`
+   * enforces for index-gated tools: bare repositories and non-Git roots not
+   * declared in aggregateRoots are refused with ZVEC_ROOT_NOT_AUTHORIZED
+   * (#360 review). The probe blocks are parallel to `decideIndex`'s — keep
+   * them in sync (see the NOTE there). The freshness wait — manifest,
+   * provenance, and the index queue — stays excluded so ripgrep remains
+   * available during index saturation.
+   */
+  async function ensureAuthorized(directory: string, sessionID?: string): Promise<void> {
+    const authorization = await authorizeRoot(directory, sessionID)
+    if (disposed) {
+      throw new ZvecReadinessError("ZVEC_READINESS_FAILED", "worktree indexer is disposed")
+    }
+    const normalized = authorization.normalized
+    let bareRepository = false
+    try {
+      bareRepository = await isBareRepository(normalized)
+    } catch (error) {
+      rethrowReadinessError(error)
+      const message = error instanceof Error ? error.message : String(error)
+      log(`could not determine whether ${normalized} is a bare Git repository: ${message}`)
+    }
+    if (bareRepository) {
+      throw new ZvecReadinessError(
+        "ZVEC_ROOT_NOT_AUTHORIZED",
+        `bare Git repository ${normalized} is not an authorized zvec workspace; use a non-bare checkout`,
+      )
+    }
+    let revision: ZvecGitRevision | undefined
+    try {
+      revision = await getRevision(normalized)
+    } catch (error) {
+      rethrowReadinessError(error)
+      const message = error instanceof Error ? error.message : String(error)
+      log(`could not inspect Git revision for ${normalized}: ${message}`)
+    }
+    if (!revision && !authorization.aggregate) {
+      let gitWorktree = true
+      try {
+        gitWorktree = await isGitWorktree(normalized)
+      } catch (error) {
+        rethrowReadinessError(error)
+        const message = error instanceof Error ? error.message : String(error)
+        log(`could not determine whether ${normalized} is a Git worktree: ${message}`)
+      }
+      if (!gitWorktree) {
+        // Deliberate, receipted divergence from decideIndex (#360 review):
+        // the index path only reaches the non-Git rejection after a manifest
+        // exists (missing-manifest short-circuits into a doomed build first,
+        // then ZVEC_FRESHNESS_UNPROVEN); this path rejects immediately.
+        // Fail-closed, same steady state — a root that would never serve
+        // ripgrep is refused one round earlier.
+        throw new ZvecReadinessError(
+          "ZVEC_ROOT_NOT_AUTHORIZED",
+          `non-Git zvec root ${normalized} is not authorized; declare it in worktreeIndex.aggregateRoots`,
+        )
+      }
+    }
+  }
+
   /** Ensure one checkout has a complete index before prompt admission. */
   async function ensureIndexed(directory: string, sessionID?: string): Promise<void> {
     const authorization = await authorizeRoot(directory, sessionID)
@@ -1283,6 +1382,7 @@ export function createWorktreeIndexer(options: WorktreeIndexerOptions) {
   return {
     refresh,
     handleEvent,
+    ensureAuthorized,
     ensureIndexed,
     waitForIdle: async () => {
       while (true) {

@@ -8,6 +8,7 @@ import {
   allowedRootsForFamily,
   getZvecGitRevision,
   hasZvecManifest,
+  isZvecIndexReadTool,
   isZvecWorkspaceReadTool,
   readZvecProvenance,
   shouldGateSessions,
@@ -56,6 +57,24 @@ describe("worktree indexing policy", () => {
     expect(isZvecWorkspaceReadTool("mcp:engram:zvec_grep_callgraph_cluster")).toBe(true)
     expect(isZvecWorkspaceReadTool("zvec_grep_index")).toBe(false)
     expect(isZvecWorkspaceReadTool("grep")).toBe(false)
+  })
+
+  test("only index-consuming tools owe the freshness gate (#358)", () => {
+    // Index consumers: the blocking ensureIndexed wait applies.
+    expect(isZvecIndexReadTool("zvec_grep_search")).toBe(true)
+    expect(isZvecIndexReadTool("engram_zvec_grep_codegraph_neighbors")).toBe(true)
+    expect(isZvecIndexReadTool("mcp:engram:zvec_grep_callgraph_blast_radius")).toBe(true)
+    expect(isZvecIndexReadTool("zvec_search_code")).toBe(true)
+    // Managed ripgrep scans the raw workspace: authorization-only gate.
+    expect(isZvecIndexReadTool("zvec_grep_rg")).toBe(false)
+    expect(isZvecIndexReadTool("engram_search_for_pattern")).toBe(false)
+    expect(isZvecIndexReadTool("mcp:engram:zvec_grep_rg")).toBe(false)
+    // Non-workspace-read tools and lifecycle tools stay out of both lists.
+    expect(isZvecIndexReadTool("zvec_grep_index")).toBe(false)
+    expect(isZvecIndexReadTool("grep")).toBe(false)
+    // The rg pair remains a workspace-read tool for the authorization gate.
+    expect(isZvecWorkspaceReadTool("engram_zvec_grep_rg")).toBe(true)
+    expect(isZvecWorkspaceReadTool("engram_search_for_pattern")).toBe(true)
   })
 
   test("inherits exact zvec roots from the resolved repository family", () => {
@@ -350,6 +369,163 @@ describe("createWorktreeIndexer", () => {
       activeDirectory = unrelated
       await expect(indexer.ensureIndexed(unrelated)).rejects.toThrow("not authorized")
       indexer.dispose()
+    } finally {
+      await rm(fixture, { recursive: true, force: true })
+    }
+  })
+
+  test("ensureAuthorized rejects bare repositories with ensureIndexed parity (#360 review)", async () => {
+    const indexer = createWorktreeIndexer({
+      projectID: "project-service-api",
+      canonicalDirectory: "/repos/service-api",
+      // The bare root is BOTH an allowed root and an aggregate: decideIndex
+      // rejects bare repositories before the aggregate logic, and the
+      // ripgrep path must refuse the same root with the same code.
+      allowedRoots: ["/repos/bare"],
+      aggregateRoots: ["/repos/bare"],
+      listWorktrees: async () => [],
+      hasManifest: async () => true,
+      getRevision: async () => undefined,
+      isBareRepository: async () => true,
+      isGitWorktree: async () => false,
+      log: () => {},
+    })
+    const rejection = await indexer.ensureAuthorized("/repos/bare").then(
+      () => {
+        throw new Error("expected ensureAuthorized to reject a bare repository")
+      },
+      (error: unknown) => error,
+    )
+    expect(rejection).toMatchObject({
+      code: "ZVEC_ROOT_NOT_AUTHORIZED",
+    })
+    expect((rejection as Error).message).toContain("bare Git repository")
+    // Parity control: the index path refuses the same root with the same
+    // code and message.
+    const control = await indexer.ensureIndexed("/repos/bare").then(
+      () => {
+        throw new Error("expected ensureIndexed to reject a bare repository")
+      },
+      (error: unknown) => error,
+    )
+    expect(control).toMatchObject({ code: (rejection as { code: string }).code })
+    expect((control as Error).message).toBe((rejection as Error).message)
+    indexer.dispose()
+  })
+
+  test("ensureAuthorized rejects non-aggregate non-Git roots with ensureIndexed parity (#360 review)", async () => {
+    let revisionProbes = 0
+    let indexCalls = 0
+    const indexer = createWorktreeIndexer({
+      projectID: "project-service-api",
+      canonicalDirectory: "/repos/service-api",
+      allowedRoots: ["/repos/plain"],
+      listWorktrees: async () => [],
+      // The finding's exact scenario: an existing manifest on a non-Git root
+      // that is NOT declared in aggregateRoots.
+      hasManifest: async () => true,
+      getRevision: async () => {
+        revisionProbes += 1
+        return undefined
+      },
+      isBareRepository: async () => false,
+      isGitWorktree: async () => false,
+      runIndex: async () => {
+        indexCalls += 1
+      },
+      log: () => {},
+    })
+    const rejection = await indexer.ensureAuthorized("/repos/plain").then(
+      () => {
+        throw new Error("expected ensureAuthorized to reject a non-Git non-aggregate root")
+      },
+      (error: unknown) => error,
+    )
+    expect(rejection).toMatchObject({ code: "ZVEC_ROOT_NOT_AUTHORIZED" })
+    expect((rejection as Error).message).toContain("non-Git zvec root")
+    // The eligibility path consults the revision and never builds an index.
+    expect(revisionProbes).toBeGreaterThan(0)
+    expect(indexCalls).toBe(0)
+    const control = await indexer.ensureIndexed("/repos/plain").then(
+      () => {
+        throw new Error("expected ensureIndexed to reject a non-Git non-aggregate root")
+      },
+      (error: unknown) => error,
+    )
+    expect(control).toMatchObject({ code: (rejection as { code: string }).code })
+    expect((control as Error).message).toBe((rejection as Error).message)
+    indexer.dispose()
+  })
+
+  test("ensureAuthorized still admits declared aggregate non-Git roots (#360 review)", async () => {
+    let indexCalls = 0
+    let bareProbes = 0
+    const indexer = createWorktreeIndexer({
+      projectID: "project-service-api",
+      canonicalDirectory: "/repos/service-api",
+      aggregateRoots: ["/repos/plain"],
+      listWorktrees: async () => [],
+      hasManifest: async () => true,
+      getRevision: async () => undefined,
+      isBareRepository: async () => {
+        bareProbes += 1
+        return false
+      },
+      isGitWorktree: async () => false,
+      runIndex: async () => {
+        indexCalls += 1
+      },
+      log: () => {},
+    })
+    await indexer.ensureAuthorized("/repos/plain")
+    // The eligibility path ran (bare probe consulted) and built nothing.
+    expect(bareProbes).toBeGreaterThan(0)
+    expect(indexCalls).toBe(0)
+    indexer.dispose()
+  })
+
+  test("ensureAuthorized gates authorization only, never the index build (#358)", async () => {
+    const fixture = await mkdtemp(path.join(tmpdir(), "engram-zvec-rg-gate-"))
+    const configuredRoot = path.join(fixture, "kubernaut-console")
+    const revision: ZvecGitRevision = { branch: "feat/x", commit: "c1", dirty: true, digest: "D" }
+    try {
+      await initializeGitRepository(configuredRoot)
+      // No manifest exists yet: ensureAuthorized returns without any index
+      // build (indexCalls stays 0 below). The control call, ensureIndexed,
+      // would need a full build — proving the wait is genuinely skipped.
+      let indexCalls = 0
+      let manifestPresent = false
+      const indexer = createWorktreeIndexer({
+        projectID: "project-kubernaut",
+        canonicalDirectory: path.join(fixture, "kubernaut"),
+        allowedRoots: [configuredRoot],
+        listWorktrees: async () => [],
+        hasManifest: async () => manifestPresent,
+        getRevision: async () => revision,
+        readProvenance: async (directory) => ({ version: 2, root: directory, ...revision }),
+        runIndex: async () => {
+          indexCalls += 1
+          manifestPresent = true
+        },
+        log: () => {},
+      })
+
+      // Authorized root: returns promptly even though ensureIndexed on the
+      // same root would need a full index build (no manifest yet).
+      await indexer.ensureAuthorized(configuredRoot)
+      expect(indexCalls).toBe(0)
+
+      // The control: ensureIndexed on the same root DOES build the index.
+      await indexer.ensureIndexed(configuredRoot)
+      expect(indexCalls).toBe(1)
+
+      // Unauthorized root: authorization still fails closed for rg.
+      await expect(indexer.ensureAuthorized(path.join(fixture, "unrelated")))
+        .rejects.toThrow("not authorized")
+
+      // Disposed indexer: fail closed, same error class as ensureIndexed.
+      indexer.dispose()
+      await expect(indexer.ensureAuthorized(configuredRoot)).rejects.toThrow("disposed")
     } finally {
       await rm(fixture, { recursive: true, force: true })
     }

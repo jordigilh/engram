@@ -467,6 +467,94 @@ describe("v2 setup", () => {
     }
   })
 
+  test("routes managed ripgrep through the authorization-only gate (#358)", async () => {
+    const fixture = await mkdtemp(path.join(tmpdir(), "engram-zvec-rg-routing-"))
+    const canonical = path.join(fixture, "kubernaut")
+    const sessionRoot = path.join(fixture, "opencode", "console-168-identity-session")
+    await initializeGitIdentity(canonical, "main")
+    await mkdir(path.dirname(sessionRoot), { recursive: true })
+    const worktree = Bun.spawn(
+      ["git", "-C", canonical, "worktree", "add", "--detach", sessionRoot],
+      { stdout: "ignore", stderr: "ignore" },
+    )
+    expect(await worktree.exited).toBe(0)
+
+    const { ctx, toolHooks } = fakeV2Ctx()
+    ctx.location = {
+      directory: canonical,
+      project: { id: "project-kubernaut", canonical },
+    }
+    ctx.options = {
+      project: "kubernaut",
+      gatewayUrl: "http://127.0.0.1:8896",
+      worktreeIndex: {
+        projects: ["kubernaut"],
+        mcpUrl: "http://zvec.test/mcp",
+      },
+    }
+    ctx.worktree = { list: async () => [] }
+    ctx.session.get = async ({ sessionID }: { sessionID: string }) => {
+      void sessionID
+      return { location: { directory: sessionRoot } }
+    }
+
+    const def = pluginDefault as unknown as { setup: (ctx: any) => Promise<(() => void) | void> }
+    let cleanup: (() => void) | void = undefined
+    const previousFetch = globalThis.fetch
+    globalThis.fetch = (async (_input, init) => {
+      const request = JSON.parse(String(init?.body)) as {
+        method: string
+        params?: { arguments?: { root?: string } }
+      }
+      if (request.method === "initialize") {
+        return new Response('data: {"jsonrpc":"2.0","id":1,"result":{}}\n\n', {
+          headers: { "content-type": "text/event-stream", "mcp-session-id": "session-rg-routing" },
+        })
+      }
+      if (request.method === "notifications/initialized") return new Response(null, { status: 202 })
+      const root = request.params?.arguments?.root || sessionRoot
+      await mkdir(path.join(root, ".zvec-grep"), { recursive: true })
+      await writeFile(path.join(root, ".zvec-grep", "manifest.json"), "{}\n")
+      return new Response('data: {"jsonrpc":"2.0","id":2,"result":{"structuredContent":{"state":"succeeded"}}}\n\n', {
+        headers: { "content-type": "text/event-stream", "mcp-session-id": "session-rg-routing" },
+      })
+    }) as typeof fetch
+    try {
+      cleanup = await def.setup(ctx)
+
+      // The ripgrep pair must pass the hook WITHOUT triggering the index
+      // build: the manifest must not exist after the rg gate resolves. A
+      // ternary swap (rg -> ensureIndexed) creates it via the fetch mock and
+      // fails this assertion.
+      await toolHooks["execute.before"][0]({
+        tool: "engram_zvec_grep_rg",
+        sessionID: "session-rg-routing",
+        input: { root: sessionRoot, command: "rg x" },
+      })
+      expect(await Bun.file(path.join(sessionRoot, ".zvec-grep", "manifest.json")).exists()).toBe(false)
+
+      // The search_for_pattern alias routes the same authorization-only way.
+      await toolHooks["execute.before"][0]({
+        tool: "engram_search_for_pattern",
+        sessionID: "session-rg-routing",
+        input: { root: sessionRoot, substring_pattern: "x" },
+      })
+      expect(await Bun.file(path.join(sessionRoot, ".zvec-grep", "manifest.json")).exists()).toBe(false)
+
+      // The index-consuming tool on the same root DOES build the index.
+      await toolHooks["execute.before"][0]({
+        tool: "engram_zvec_grep_search",
+        sessionID: "session-rg-routing",
+        input: { root: sessionRoot, query: "worktree" },
+      })
+      expect(await Bun.file(path.join(sessionRoot, ".zvec-grep", "manifest.json")).exists()).toBe(true)
+    } finally {
+      globalThis.fetch = previousFetch
+      if (typeof cleanup === "function") cleanup()
+      await rm(fixture, { recursive: true, force: true })
+    }
+  })
+
   test("resolves the active zvec checkout from the executing session", async () => {
     const fixture = await mkdtemp(path.join(tmpdir(), "engram-zvec-session-worktree-"))
     const canonical = path.join(fixture, "kubernaut")

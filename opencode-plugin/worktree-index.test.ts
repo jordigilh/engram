@@ -380,8 +380,9 @@ describe("createWorktreeIndexer", () => {
     const revision: ZvecGitRevision = { branch: "feat/x", commit: "c1", dirty: true, digest: "D" }
     try {
       await initializeGitRepository(configuredRoot)
-      // The index build never settles: a saturated queue simulated as a
-      // pending promise. ensureAuthorized must return without awaiting it.
+      // No manifest exists yet: ensureAuthorized returns without any index
+      // build (indexCalls stays 0 below). The control call, ensureIndexed,
+      // would need a full build — proving the wait is genuinely skipped.
       let indexCalls = 0
       let manifestPresent = false
       const indexer = createWorktreeIndexer({

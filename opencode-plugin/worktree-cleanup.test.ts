@@ -612,7 +612,17 @@ describe("worktree cleaner lifecycle", () => {
     expect(await pathExists(dir)).toBe(true)
 
     // An old inactive session no longer blocks (pinned residual behavior).
+    // Age both the live lookup and the persisted entry; the persisted copy
+    // from the previous part would otherwise be resurrected by the merge.
     harness.sessionInfos.set("ses_live", { directory: dir, updatedAtMs: Date.now() - 90 * 24 * 3600 * 1000 })
+    harness.storedSessions = {
+      ses_live: {
+        directory: dir,
+        updatedAtMs: Date.now() - 90 * 24 * 3600 * 1000,
+        observedAtMs: Date.now() - 90 * 24 * 3600 * 1000,
+        status: "idle",
+      },
+    }
     const aged = harness.cleaner({ projects: ["engram"], apply: true })
     await aged.observeSession("ses_live", "idle")
     await aged.evaluate("test-old-session")

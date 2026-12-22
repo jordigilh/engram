@@ -270,6 +270,22 @@ describe("decideWorktreeRemoval gate matrix", () => {
       }).action,
     ).toBe("keep")
   })
+
+  test("keeps a locked foreign clone even when enabled", () => {
+    expect(
+      decideWorktreeRemoval({
+        directory: "/pool/demo-app",
+        kind: "foreign",
+        isCanonical: false,
+        isBare: false,
+        isLocked: true,
+        dirty: false,
+        liveSession: false,
+        insideConfiguredPool: true,
+        removeForeignRepositories: true,
+      }).action,
+    ).toBe("keep")
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -320,6 +336,11 @@ describe("classifyGhResult", () => {
       status: "error",
       message: "gh: auth token expired",
     })
+  })
+  test("network failure is an error, not not-found", () => {
+    expect(
+      classifyGhResult({ ok: false, stdout: "", stderr: "fatal: could not resolve host: api.github.com" }, () => undefined),
+    ).toEqual({ status: "error", message: "fatal: could not resolve host: api.github.com" })
   })
   test("malformed JSON fails closed", () => {
     expect(classifyGhResult({ ok: true, stdout: "<html>not json", stderr: "" }, () => undefined)).toEqual({
@@ -384,6 +405,9 @@ describe("helpers", () => {
     // A rename whose target is plugin-owned still counts as dirt on the
     // new path (the original path continuation is not misread).
     expect(parsePorcelainZ(["R  .zvec-grep/idx", "src/idx", ""].join("\0"))).toEqual([".zvec-grep/idx"])
+    // Unstaged modifications carry a leading space in the status column.
+    expect(parsePorcelainZ([" M modified.txt", ""].join("\0"))).toEqual(["modified.txt"])
+    expect(parsePorcelainZ(["MM both.txt", ""].join("\0"))).toEqual(["both.txt"])
   })
   test("toEpochMs", () => {
     expect(toEpochMs(1700000000000)).toBe(1700000000000)

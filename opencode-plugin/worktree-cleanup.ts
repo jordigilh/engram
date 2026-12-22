@@ -140,6 +140,7 @@ export function decideWorktreeRemoval(candidate: WorktreeCandidate): CleanupDeci
   if (candidate.dirty === undefined) return keep("Git status unavailable")
   if (candidate.dirty) return keep("dirty worktree")
   if (candidate.kind === "foreign") {
+    if (candidate.isLocked) return keep("locked worktree")
     if (!candidate.insideConfiguredPool) return keep("foreign repository outside a configured pool")
     if (!candidate.removeForeignRepositories) {
       return keep("foreign repository clone; removeForeignRepositories disabled")
@@ -205,7 +206,10 @@ export type GhResult<T> =
   | { status: "empty" }
   | { status: "error"; message: string }
 
-const NOT_FOUND_PATTERN = /not found|could not resolve|no pull requests/i
+// gh's own not-found diagnostics. "Could not resolve host" (a network
+// failure) must NOT match — only gh's object-resolution failures are an
+// "empty" result; anything else fails closed as an error.
+const NOT_FOUND_PATTERN = /not found|no pull requests|could not resolve to (?:an? |a )?(?:issue|pullrequest|pull request|user|repository)/i
 
 export function classifyGhResult<T>(result: ProcessResult, parse: (raw: string) => T | undefined): GhResult<T> {
   if (!result.ok) {
@@ -389,8 +393,6 @@ export interface StoredSession {
    * reports no parsable update time, so unknown-recency entries cannot block
    * forever. */
   observedAtMs: number | undefined
-  /** Last observed session status; "busy"/"retry" counts as running. */
-  status?: string
 }
 
 export interface WorktreeCleanerOptions {
@@ -487,19 +489,26 @@ export function parseWorktreeList(output: string): GitWorktreeEntry[] {
 }
 
 /**
- * Parse `git status --porcelain -z` output into file paths. With `-z`, a
- * rename record is two NUL-separated entries (`R  <newpath>` then the
- * original path with no status prefix); the trailing continuation must be
- * paired with its record so renames count as (tracked) dirt on the new path.
+ * Parse `git status --porcelain -z` output into file paths. With `-z` every
+ * record is `XY <path>` where X/Y are each a status letter, `?`, or a space
+ * (unstaged modifications are ` M`), and a rename/copy record is followed by
+ * a second NUL-separated entry holding the original path. Renames therefore
+ * count as tracked dirt on the new path, and the continuation is paired so
+ * it is never misread as a bare path.
  */
 export function parsePorcelainZ(output: string): string[] {
   const tokens = output.split("\0").filter(Boolean)
   const paths: string[] = []
-  for (const token of tokens) {
-    if (/^[A-Z?]{1,2} /.test(token)) {
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index]!
+    if (/^[A-Z? ][A-Z? ] /.test(token)) {
       paths.push(token.slice(3))
+      const status = token.slice(0, 2)
+      if (status.includes("R") || status.includes("C")) {
+        index += 1 // original-path continuation of the rename/copy record
+      }
     } else if (paths.length > 0) {
-      // Continuation of the previous rename record: the original path.
+      // Unpaired continuation of a previous record: not a path of its own.
       continue
     } else {
       // Bare path with no status prefix should not occur with -z; treat it
@@ -714,11 +723,13 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           typeof entry.directory === "string" &&
           (typeof entry.updatedAtMs === "number" || typeof entry.observedAtMs === "number")
         ) {
+          // Expired stored entries are never adopted: pruning must stick
+          // across the merge, or the index would grow without bound.
+          if (isExpiredEntry(entry as StoredSession)) continue
           sessionIndex.set(id, {
             directory: entry.directory,
             updatedAtMs: typeof entry.updatedAtMs === "number" ? entry.updatedAtMs : undefined,
             observedAtMs: typeof entry.observedAtMs === "number" ? entry.observedAtMs : undefined,
-            status: typeof entry.status === "string" ? entry.status : undefined,
           })
         }
       }
@@ -738,7 +749,12 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       try {
         const stored = (await loadSessions?.()) || {}
         for (const [id, entry] of Object.entries(stored)) {
-          if (entry && typeof entry === "object" && typeof entry.directory === "string") {
+          if (
+            entry &&
+            typeof entry === "object" &&
+            typeof entry.directory === "string" &&
+            !isExpiredEntry(entry as StoredSession)
+          ) {
             merged[id] = entry as StoredSession
           }
         }
@@ -754,13 +770,18 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     })()
   }
 
+  /** Whether a stored entry is outside the recency window (or has no evidence). */
+  function isExpiredEntry(entry: { updatedAtMs?: number; observedAtMs?: number }): boolean {
+    const reference = entry.updatedAtMs ?? entry.observedAtMs
+    return reference === undefined || now() - reference >= windowMs
+  }
+
   function pruneSessionIndex(): void {
     for (const [id, entry] of sessionIndex) {
-      const reference = entry.updatedAtMs ?? entry.observedAtMs
-      // Recency-bound every entry, running or not: isLiveSession already
-      // discounts stale busy markers, so the index must not keep them (or
-      // recency-less legacy entries) forever.
-      if (reference === undefined || now() - reference >= windowMs) {
+      // Recency-bound every entry: isLiveSession already discounts stale
+      // busy markers, so the index must not keep them (or recency-less
+      // legacy entries) forever.
+      if (isExpiredEntry(entry)) {
         sessionIndex.delete(id)
       }
     }
@@ -773,7 +794,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
    * not block removal (documented residual; the dirty/landing gates and
    * trash recovery carry the safety margin).
    */
-  async function observeSession(sessionID: string, status?: string): Promise<void> {
+  async function observeSession(sessionID: string, _status?: string): Promise<void> {
     if (!sessionID || !getSession) return
     await ensureSessionIndex()
     let info: { directory: string; updatedAtMs: number | undefined } | undefined
@@ -785,11 +806,14 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     const existing = sessionIndex.get(sessionID)
     const directory = info?.directory || existing?.directory
     if (!directory) return
+    // The busy/idle distinction is deliberately not persisted: liveness is
+    // governed by recency alone (a running session refreshes its update
+    // time with message activity, so status is redundant with recency and
+    // a stale busy marker must not block forever).
     sessionIndex.set(sessionID, {
       directory,
       updatedAtMs: info?.updatedAtMs ?? existing?.updatedAtMs,
       observedAtMs: now(),
-      status: status ?? existing?.status,
     })
     pruneSessionIndex()
     persistSessionIndex()
@@ -1062,12 +1086,13 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           continue
         }
         const dirty = await gitIsDirty(entryReal)
+        const locked = await isWorktreeLocked(entryReal)
         candidates.push({
           directory: entryReal,
           kind: "foreign",
           isCanonical: false,
           isBare: false,
-          isLocked: false,
+          isLocked: locked === true,
           dirty,
           liveSession,
           insideConfiguredPool: true,

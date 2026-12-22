@@ -230,7 +230,8 @@ async function realpathish(target: string | undefined): Promise<string | undefin
   }
 }
 
-function logBuildLine(): void {  console.error(
+function logBuildLine(): void {
+  console.error(
     `[engram-plugin] package=${PLUGIN_BUILD_INFO.packageName} ` +
     `version=${PLUGIN_BUILD_INFO.version} revision=${PLUGIN_BUILD_INFO.revision} ` +
     `source=${PLUGIN_BUILD_INFO.source}`,

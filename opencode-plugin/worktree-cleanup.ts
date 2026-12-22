@@ -196,7 +196,6 @@ export function decideWorktreeRemoval(candidate: WorktreeCandidate): CleanupDeci
     return { action: "remove-directory", reason: "foreign repository clone in a configured pool" }
   }
   // kind === "git"
-  if (candidate.isLocked) return keep("locked worktree")
   if (candidate.branch === undefined) return keep("detached HEAD or unresolvable branch")
   if (candidate.headSha === undefined) return keep("HEAD unavailable")
   if (candidate.github === undefined || candidate.github === "unknown") {
@@ -1911,6 +1910,9 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       // An unavailable probe stays unknown and keeps the candidate; never
       // reuse the decision-pass value.
       lockUnknown: locked === undefined,
+      // The branch may have changed since the decision pass: re-resolve the
+      // route opt-in from the re-read branch, not the stale value.
+      routeEnabled: isBranchRouteEnabled && branch ? isBranchRouteEnabled(branch) : candidate.routeEnabled,
       branch,
       headSha,
       github,

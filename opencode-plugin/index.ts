@@ -589,16 +589,13 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
       },
       saveSessions: async (state) => {
         // JSON round-trip: StoredSession's optional fields become plain JSON,
-        // matching the plugin-storage Schema.Json contract. Merge with this
-        // instance's previously persisted key so a same-PID restart does not
-        // drop still-recent entries from the dead instance.
-        const previous = await ctx.storage.get(sessionStoreKey)
-        const previousEntries =
-          previous && typeof previous === "object"
-            ? (previous as Record<string, StoredSession>)
-            : {}
-        const merged = { ...previousEntries, ...state }
-        await ctx.storage.set(sessionStoreKey, JSON.parse(JSON.stringify(merged)))
+        // matching the plugin-storage Schema.Json contract. Single-writer
+        // semantics: the key receives exactly this instance's current
+        // (pruned) map — merging with the previous content would resurrect
+        // entries pruned from memory. A same-PID restart drops the dead
+        // instance's recent observations; entries are recency-bounded and
+        // re-observed on the next session event.
+        await ctx.storage.set(sessionStoreKey, JSON.parse(JSON.stringify(state)))
       },
       isBranchRouteEnabled: (branch: string) => {
         const route = resolveRouteForBranch(branch)

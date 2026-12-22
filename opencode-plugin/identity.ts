@@ -12,6 +12,7 @@
 // and https://github.com/jordigilh/engram/issues/22 for the design spikes
 // this implements.
 import type { WorktreeIndexPolicy } from "./worktree-index"
+import type { WorktreeCleanupPolicy } from "./worktree-cleanup"
 import type { PluginArtifactExpectation } from "./build-info"
 
 /** Query parameter carried by every generated or explicit Engram MCP URL. */
@@ -40,6 +41,8 @@ export interface EngramPluginOptions extends RepositoryIdentityOptions {
   pluginArtifact?: PluginArtifactExpectation
   /** Deployment-local worktree indexing policy; projects must be explicitly listed. */
   worktreeIndex?: WorktreeIndexPolicy
+  /** Stale-worktree cleanup policy (#356); report-only unless apply is true. */
+  worktreeCleanup?: WorktreeCleanupPolicy
 }
 
 export interface DeriveIdentityInput {

@@ -3,6 +3,7 @@ import { homedir } from "node:os"
 import * as path from "node:path"
 import type { EngramPluginOptions, EngramRepositoryMappings, RepositoryIdentityOptions } from "./identity"
 import type { WorktreeIndexPolicy } from "./worktree-index"
+import type { WorktreeCleanupPolicy } from "./worktree-cleanup"
 import type { PluginArtifactExpectation, PluginArtifactSource } from "./build-info"
 
 export const DEFAULT_ENGRAM_PLUGIN_CONFIG = ".engram/opencode.json"
@@ -146,6 +147,42 @@ export function validateWorktreeIndexPolicy(
   return validated
 }
 
+/** Validate the cleanup policy before it reaches the evaluator (#356). */
+export function validateWorktreeCleanupPolicy(
+  value: unknown,
+  label = "worktreeCleanup",
+): WorktreeCleanupPolicy | undefined {
+  if (value === undefined) return undefined
+  if (!isObject(value)) throw new EngramConfigValidationError(`${label} must be an object`)
+
+  const validated = { ...value } as WorktreeCleanupPolicy
+
+  for (const key of ["enabled", "apply", "removeForeignRepositories"] as const) {
+    if (value[key] !== undefined && typeof value[key] !== "boolean") {
+      throw new EngramConfigValidationError(`${label}.${key} must be a boolean`)
+    }
+  }
+  if (value.projects !== undefined) {
+    validated.projects = validateStringArray(value.projects, `${label}.projects`)
+  }
+  if (value.poolDirectories !== undefined) {
+    validated.poolDirectories = validateAbsoluteRoots(value.poolDirectories, `${label}.poolDirectories`)
+  }
+  for (const key of [
+    "recentSessionWindowHours",
+    "reconcileIntervalMinutes",
+    "trashRetentionDays",
+  ] as const) {
+    if (value[key] === undefined) continue
+    const hours = value[key]
+    if (typeof hours !== "number" || !Number.isFinite(hours) || hours <= 0) {
+      throw new EngramConfigValidationError(`${label}.${key} must be a positive number`)
+    }
+    validated[key] = hours
+  }
+  return validated
+}
+
 export function validateEngramOptions(value: unknown, label: string): Partial<EngramPluginOptions> {
   if (!isObject(value)) throw new EngramConfigValidationError(`${label} must be an object`)
   const validated = { ...value } as Partial<EngramPluginOptions>
@@ -170,6 +207,8 @@ export function validateEngramOptions(value: unknown, label: string): Partial<En
   }
   const worktreeIndex = validateWorktreeIndexPolicy(value.worktreeIndex, `${label}.worktreeIndex`)
   if (worktreeIndex !== undefined) validated.worktreeIndex = worktreeIndex
+  const worktreeCleanup = validateWorktreeCleanupPolicy(value.worktreeCleanup, `${label}.worktreeCleanup`)
+  if (worktreeCleanup !== undefined) validated.worktreeCleanup = worktreeCleanup
   return validated
 }
 
@@ -247,7 +286,16 @@ export function mergeEngramOptions(
   }
   merged.pluginArtifact = mergePluginArtifact(configured.pluginArtifact, explicit.pluginArtifact)
   merged.worktreeIndex = mergeWorktreeIndex(configured.worktreeIndex, explicit.worktreeIndex)
+  merged.worktreeCleanup = mergeWorktreeCleanup(configured.worktreeCleanup, explicit.worktreeCleanup)
   return merged
+}
+
+function mergeWorktreeCleanup(
+  configured: WorktreeCleanupPolicy | undefined,
+  explicit: WorktreeCleanupPolicy | undefined,
+): WorktreeCleanupPolicy | undefined {
+  if (!configured && !explicit) return undefined
+  return { ...(configured || {}), ...(explicit || {}) }
 }
 
 /** Load deployment config; a missing file is optional, but invalid policy is fatal. */

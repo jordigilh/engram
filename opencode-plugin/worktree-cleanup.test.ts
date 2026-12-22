@@ -1,0 +1,866 @@
+// Decision-matrix and lifecycle tests for the stale-worktree cleanup (#356).
+// The pure gate matrix runs on fixtures; the orchestrator runs end-to-end
+// against real temporary Git repositories with a fake gh, so removal,
+// refresh, trash, purge, and lock behavior are discriminated for real.
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test"
+import { execFileSync } from "node:child_process"
+import { mkdir, mkdtemp, readdir, rm, stat, utimes, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import * as path from "node:path"
+import {
+  classifyGhResult,
+  createWorktreeCleaner,
+  decideWorktreeRemoval,
+  isPathInside,
+  parseIssueOrPrNumber,
+  parseTrashEntryAgeMs,
+  parseWorktreeList,
+  shouldCleanupWorktrees,
+  shouldStealLock,
+  toEpochMs,
+  type GithubFacts,
+  type WorktreeCandidate,
+  type WorktreeCleanupPolicy,
+} from "./worktree-cleanup"
+
+// ---------------------------------------------------------------------------
+// Pure decision matrix
+// ---------------------------------------------------------------------------
+
+function gitCandidate(overrides: Partial<WorktreeCandidate> = {}): WorktreeCandidate {
+  return {
+    directory: "/pool/363-pr3-lexical-residuals",
+    kind: "git",
+    isCanonical: false,
+    isBare: false,
+    isLocked: false,
+    branch: "363-pr3-lexical-residuals",
+    headSha: "abc123",
+    dirty: false,
+    commitsRemoteReachable: false,
+    github: {
+      prsByHead: [{ state: "merged", headRefOid: "abc123" }],
+      openPrsReferencingIssue: 0,
+      issue: { number: 363, state: "closed" },
+    } satisfies GithubFacts,
+    parsed: { kind: "issue", number: 363 },
+    liveSession: false,
+    insideConfiguredPool: false,
+    removeForeignRepositories: false,
+    ...overrides,
+  }
+}
+
+describe("decideWorktreeRemoval gate matrix", () => {
+  test("removes a closed issue with a merged PR and matching head", () => {
+    const decision = decideWorktreeRemoval(gitCandidate())
+    expect(decision.action).toBe("remove")
+    expect(decision.reason).toContain("363")
+  })
+
+  test("removes after a squash merge even though ancestry says unpushed", () => {
+    // commitsRemoteReachable is false (squash-merge breaks ancestry) but the
+    // PR headRefOid matches the local head: the patch landed.
+    const decision = decideWorktreeRemoval(
+      gitCandidate({ commitsRemoteReachable: false, github: { prsByHead: [{ state: "merged", headRefOid: "abc123" }], openPrsReferencingIssue: 0, issue: { number: 363, state: "closed" } } }),
+    )
+    expect(decision.action).toBe("remove")
+  })
+
+  test("removes a closed issue with a closed unmerged PR whose commits are pushed", () => {
+    const decision = decideWorktreeRemoval(
+      gitCandidate({
+        github: { prsByHead: [{ state: "closed", headRefOid: "abc123" }], openPrsReferencingIssue: 0, issue: { number: 363, state: "closed" } },
+        commitsRemoteReachable: true,
+      }),
+    )
+    expect(decision.action).toBe("remove")
+  })
+
+  test("removes a superseded attempt whose branch is fully pushed", () => {
+    const decision = decideWorktreeRemoval(
+      gitCandidate({
+        github: { prsByHead: [], openPrsReferencingIssue: 0, issue: { number: 363, state: "closed" } },
+        commitsRemoteReachable: true,
+      }),
+    )
+    expect(decision.action).toBe("remove")
+  })
+
+  test("removes a merged PR with a deleted remote head branch (queried across all states)", () => {
+    // prsByHead comes from --state all, so a deleted remote branch still
+    // reports the merged PR with its headRefOid.
+    const decision = decideWorktreeRemoval(
+      gitCandidate({ parsed: { kind: "pr", number: 369 }, github: { prsByHead: [{ state: "merged", headRefOid: "abc123" }], openPrsReferencingIssue: 0, referencedPr: { number: 369, state: "merged" } } }),
+    )
+    expect(decision.action).toBe("remove")
+  })
+
+  test("keeps the canonical checkout", () => {
+    expect(decideWorktreeRemoval(gitCandidate({ isCanonical: true })).action).toBe("keep")
+  })
+
+  test("keeps a bare repository", () => {
+    expect(decideWorktreeRemoval(gitCandidate({ isBare: true })).action).toBe("keep")
+  })
+
+  test("keeps when a live session references the directory", () => {
+    expect(decideWorktreeRemoval(gitCandidate({ liveSession: true })).action).toBe("keep")
+  })
+
+  test("keeps a dirty worktree", () => {
+    expect(decideWorktreeRemoval(gitCandidate({ dirty: true })).action).toBe("keep")
+  })
+
+  test("keeps when git status is unavailable", () => {
+    expect(decideWorktreeRemoval(gitCandidate({ dirty: undefined })).action).toBe("keep")
+  })
+
+  test("keeps a locked worktree", () => {
+    expect(decideWorktreeRemoval(gitCandidate({ isLocked: true })).action).toBe("keep")
+  })
+
+  test("keeps a detached HEAD", () => {
+    expect(decideWorktreeRemoval(gitCandidate({ branch: undefined, headSha: undefined, github: undefined, parsed: undefined })).action).toBe("keep")
+  })
+
+  test("keeps when GitHub state is unknown or errors", () => {
+    expect(decideWorktreeRemoval(gitCandidate({ github: "unknown" })).action).toBe("keep")
+    expect(
+      decideWorktreeRemoval(gitCandidate({ github: { prsByHead: [], openPrsReferencingIssue: 0, error: "gh auth failed" } })).action,
+    ).toBe("keep")
+  })
+
+  test("keeps an open PR for the head branch", () => {
+    expect(
+      decideWorktreeRemoval(gitCandidate({ github: { prsByHead: [{ state: "open", headRefOid: "abc123" }], openPrsReferencingIssue: 0, issue: { number: 363, state: "closed" } } })).action,
+    ).toBe("keep")
+  })
+
+  test("keeps an open PR under a different head that references the issue", () => {
+    expect(
+      decideWorktreeRemoval(
+        gitCandidate({ github: { prsByHead: [], openPrsReferencingIssue: 1, issue: { number: 363, state: "closed" } } }),
+      ).action,
+    ).toBe("keep")
+  })
+
+  test("keeps an open issue", () => {
+    expect(
+      decideWorktreeRemoval(
+        gitCandidate({ github: { prsByHead: [{ state: "merged", headRefOid: "abc123" }], openPrsReferencingIssue: 0, issue: { number: 363, state: "open" } } }),
+      ).action,
+    ).toBe("keep")
+  })
+
+  test("keeps extra commits made after the merged PR", () => {
+    expect(
+      decideWorktreeRemoval(
+        gitCandidate({ headSha: "def456", github: { prsByHead: [{ state: "merged", headRefOid: "abc123" }], openPrsReferencingIssue: 0, issue: { number: 363, state: "closed" } } }),
+      ).action,
+    ).toBe("keep")
+  })
+
+  test("keeps unlanded commits with no merged PR", () => {
+    expect(
+      decideWorktreeRemoval(
+        gitCandidate({
+          github: { prsByHead: [], openPrsReferencingIssue: 0, issue: { number: 363, state: "closed" } },
+          commitsRemoteReachable: false,
+        }),
+      ).action,
+    ).toBe("keep")
+  })
+
+  test("keeps when commit reachability is unavailable", () => {
+    expect(
+      decideWorktreeRemoval(
+        gitCandidate({
+          github: { prsByHead: [], openPrsReferencingIssue: 0, issue: { number: 363, state: "closed" } },
+          commitsRemoteReachable: undefined,
+        }),
+      ).action,
+    ).toBe("keep")
+  })
+
+  test("keeps an unparseable branch", () => {
+    expect(
+      decideWorktreeRemoval(
+        gitCandidate({ branch: "t6-qualified-name-resolution", parsed: undefined, github: { prsByHead: [], openPrsReferencingIssue: 0 } }),
+      ).action,
+    ).toBe("keep")
+  })
+
+  test("keeps a PR-kind branch whose referenced PR is open", () => {
+    expect(
+      decideWorktreeRemoval(
+        gitCandidate({
+          parsed: { kind: "pr", number: 2506 },
+          github: { prsByHead: [], openPrsReferencingIssue: 0, referencedPr: { number: 2506, state: "open" } },
+        }),
+      ).action,
+    ).toBe("keep")
+  })
+
+  test("keeps an issue number that does not resolve", () => {
+    expect(
+      decideWorktreeRemoval(
+        gitCandidate({ github: { prsByHead: [{ state: "merged", headRefOid: "abc123" }], openPrsReferencingIssue: 0 } }),
+      ).action,
+    ).toBe("keep")
+  })
+
+  test("removes an orphan non-git directory inside a configured pool", () => {
+    const decision = decideWorktreeRemoval({
+      directory: "/pool/orphan-shell",
+      kind: "nongit",
+      isCanonical: false,
+      isBare: false,
+      isLocked: false,
+      liveSession: false,
+      insideConfiguredPool: true,
+      removeForeignRepositories: false,
+    })
+    expect(decision.action).toBe("remove-directory")
+  })
+
+  test("keeps a non-git directory outside a configured pool", () => {
+    const decision = decideWorktreeRemoval({
+      directory: "/elsewhere/orphan-shell",
+      kind: "nongit",
+      isCanonical: false,
+      isBare: false,
+      isLocked: false,
+      liveSession: false,
+      insideConfiguredPool: false,
+      removeForeignRepositories: false,
+    })
+    expect(decision.action).toBe("keep")
+  })
+
+  test("keeps a foreign clone unless removeForeignRepositories is enabled", () => {
+    const base = {
+      directory: "/pool/demo-app",
+      kind: "foreign" as const,
+      isCanonical: false,
+      isBare: false,
+      isLocked: false,
+      dirty: false,
+      liveSession: false,
+      insideConfiguredPool: true,
+    }
+    expect(decideWorktreeRemoval({ ...base, removeForeignRepositories: false }).action).toBe("keep")
+    expect(decideWorktreeRemoval({ ...base, removeForeignRepositories: true }).action).toBe("remove-directory")
+    expect(decideWorktreeRemoval({ ...base, removeForeignRepositories: true, dirty: true }).action).toBe("keep")
+  })
+
+  test("keeps a dirty foreign clone even when enabled", () => {
+    expect(
+      decideWorktreeRemoval({
+        directory: "/pool/demo-app",
+        kind: "foreign",
+        isCanonical: false,
+        isBare: false,
+        isLocked: false,
+        dirty: true,
+        liveSession: false,
+        insideConfiguredPool: true,
+        removeForeignRepositories: true,
+      }).action,
+    ).toBe("keep")
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Parsers and helpers
+// ---------------------------------------------------------------------------
+
+describe("parseIssueOrPrNumber", () => {
+  test.each([
+    ["fix/356-worktree-cleanup", { kind: "issue", number: 356 }],
+    ["363-pr3-lexical-residuals", { kind: "issue", number: 363 }],
+    ["368-javac-parse-migration", { kind: "issue", number: 368 }],
+    ["pr-2506-full-dependency-fix", { kind: "pr", number: 2506 }],
+    ["pr/2506", { kind: "pr", number: 2506 }],
+    ["feat/205-chunk-level-ablation", { kind: "issue", number: 205 }],
+    ["fix/353-serena-call-wait-bound", { kind: "issue", number: 353 }],
+  ] as const)("%s -> %j", (branch, expected) => {
+    expect(parseIssueOrPrNumber(branch)).toEqual(expected)
+  })
+
+  test.each(["t6-qualified-name-resolution", "split-s2a", "gateway-parseback-350", "main"])(
+    "%s is unparseable (documented residual)",
+    (branch) => {
+      expect(parseIssueOrPrNumber(branch)).toBeUndefined()
+    },
+  )
+})
+
+describe("classifyGhResult", () => {
+  test("ok data", () => {
+    expect(classifyGhResult({ ok: true, stdout: '[{"number":1}]', stderr: "" }, (raw) => (raw as unknown[]).length)).toEqual({
+      status: "ok",
+      data: 1,
+    })
+  })
+  test("empty result is not an error", () => {
+    expect(classifyGhResult({ ok: true, stdout: "[]", stderr: "" }, (raw) => (raw as unknown[]).length)).toEqual({
+      status: "ok",
+      data: 0,
+    })
+  })
+  test("not-found stderr is empty, not error", () => {
+    expect(
+      classifyGhResult({ ok: false, stdout: "", stderr: "gh: Could not resolve to an issue: 9999" }, () => undefined),
+    ).toEqual({ status: "empty" })
+  })
+  test("auth failure is an error", () => {
+    expect(classifyGhResult({ ok: false, stdout: "", stderr: "gh: auth token expired" }, () => undefined)).toEqual({
+      status: "error",
+      message: "gh: auth token expired",
+    })
+  })
+  test("malformed JSON fails closed", () => {
+    expect(classifyGhResult({ ok: true, stdout: "<html>not json", stderr: "" }, () => undefined)).toEqual({
+      status: "error",
+      message: "malformed gh JSON",
+    })
+  })
+})
+
+describe("helpers", () => {
+  test("isPathInside", () => {
+    expect(isPathInside("/a/b", "/a/b")).toBe(true)
+    expect(isPathInside("/a/b", "/a/b/c")).toBe(true)
+    expect(isPathInside("/a/b", "/a/bc")).toBe(false)
+    expect(isPathInside("/a/b", "/a/other")).toBe(false)
+  })
+  test("parseTrashEntryAgeMs", () => {
+    expect(parseTrashEntryAgeMs("1700000000000-name")).toBe(1700000000000)
+    expect(parseTrashEntryAgeMs("1700000000-name")).toBe(1700000000000)
+    expect(parseTrashEntryAgeMs("name")).toBeUndefined()
+    expect(parseTrashEntryAgeMs("12-name")).toBeUndefined()
+  })
+  test("shouldStealLock: steal exactly when stale AND (dead OR mismatch)", () => {
+    expect(shouldStealLock({ mtimeAgeMs: 1, pidDead: true, startMismatch: true })).toBe(false)
+    expect(shouldStealLock({ mtimeAgeMs: 1e9, pidDead: false, startMismatch: false })).toBe(false)
+    expect(shouldStealLock({ mtimeAgeMs: 1e9, pidDead: true, startMismatch: false })).toBe(true)
+    expect(shouldStealLock({ mtimeAgeMs: 1e9, pidDead: false, startMismatch: true })).toBe(true)
+    expect(shouldStealLock({ mtimeAgeMs: 1e9, pidDead: false, startMismatch: undefined })).toBe(false)
+  })
+  test("parseWorktreeList", () => {
+    const entries = parseWorktreeList(
+      [
+        "worktree /repo",
+        "HEAD abc",
+        "branch refs/heads/main",
+        "",
+        "worktree /pool/368",
+        "HEAD def",
+        "branch refs/heads/368-javac",
+        "locked",
+        "",
+        "worktree /repo/bare",
+        "bare",
+        "",
+      ].join("\n"),
+    )
+    expect(entries).toHaveLength(3)
+    expect(entries[0]).toMatchObject({ directory: "/repo", branch: "main", head: "abc" })
+    expect(entries[1]).toMatchObject({ directory: "/pool/368", branch: "368-javac", locked: true })
+    expect(entries[2]).toMatchObject({ directory: "/repo/bare", bare: true })
+  })
+
+  test("parseWorktreeList accepts locked-with-reason lines", () => {
+    const entries = parseWorktreeList("worktree /pool/x\nHEAD abc\nbranch refs/heads/x\nlocked some user reason\n")
+    expect(entries[0]?.locked).toBe(true)
+  })
+  test("toEpochMs", () => {
+    expect(toEpochMs(1700000000000)).toBe(1700000000000)
+    expect(toEpochMs("2026-12-22T00:00:00Z")).toBe(Date.parse("2026-12-22T00:00:00Z"))
+    expect(toEpochMs("garbage")).toBeUndefined()
+    expect(toEpochMs(undefined)).toBeUndefined()
+  })
+  test("shouldCleanupWorktrees opt-in", () => {
+    expect(shouldCleanupWorktrees("engram", { projects: ["engram"] })).toBe(true)
+    expect(shouldCleanupWorktrees("engram", { projects: ["other"] })).toBe(false)
+    expect(shouldCleanupWorktrees("engram", { enabled: true })).toBe(true)
+    expect(shouldCleanupWorktrees("engram", { enabled: false, projects: ["engram"] })).toBe(false)
+    expect(shouldCleanupWorktrees("engram", {})).toBe(false)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Orchestrator end-to-end (real temp git repos, fake gh)
+// ---------------------------------------------------------------------------
+
+function run(cmd: string, args: string[], cwd: string): string {
+  return execFileSync(cmd, args, { cwd, encoding: "utf8" })
+}
+
+interface Harness {
+  root: string
+  canonical: string
+  pool: string
+  lockDir: string
+  logs: string[]
+  metrics: Array<Record<string, unknown>>
+  refreshes: number
+  makeWorktree: (name: string, branch: string) => Promise<string>
+  runGh: (args: string[]) => Promise<{ ok: boolean; stdout: string; stderr: string }>
+  ghState: Map<string, string>
+  sessionInfos: Map<string, { directory: string; updatedAtMs: number | undefined }>
+  storedSessions: Record<string, unknown> | undefined
+  cleaner: (policy: Partial<WorktreeCleanupPolicy>, overrides?: Partial<Parameters<typeof createWorktreeCleaner>[0]>) => ReturnType<typeof createWorktreeCleaner>
+}
+
+let harness: Harness
+
+beforeAll(async () => {
+  const root = await (await import("node:fs/promises")).realpath(
+    await mkdtemp(path.join(tmpdir(), "engram-cleanup-")),
+  )
+  const canonical = path.join(root, "engram")
+  const pool = path.join(root, "pool")
+  const lockDir = path.join(root, "locks")
+  await mkdir(pool, { recursive: true })
+  await mkdir(lockDir, { recursive: true })
+  run("git", ["init", "-q", "-b", "main", canonical], root)
+  run("git", ["config", "user.email", "test@example.com"], canonical)
+  run("git", ["config", "user.name", "Test"], canonical)
+  run("git", ["remote", "add", "origin", "https://github.com/jordigilh/engram.git"], canonical)
+  await writeFile(path.join(canonical, "README.md"), "# test\n")
+  run("git", ["add", "."], canonical)
+  run("git", ["commit", "-qm", "init"], canonical)
+
+  const logs: string[] = []
+  const metrics: Array<Record<string, unknown>> = []
+  const ghState = new Map<string, string>()
+  const sessionInfos = new Map<string, { directory: string; updatedAtMs: number | undefined }>()
+  const harness_: Harness = {
+    root,
+    canonical,
+    pool,
+    lockDir,
+    logs,
+    metrics,
+    refreshes: 0,
+    ghState,
+    sessionInfos,
+    storedSessions: undefined,
+    makeWorktree: async (name, branch) => {
+      const dir = path.join(pool, name)
+      run("git", ["worktree", "add", "-q", "-b", branch, dir], canonical)
+      await writeFile(path.join(dir, "work.txt"), `${name}\n`)
+      run("git", ["add", "."], dir)
+      run("git", ["commit", "-qm", `work ${name}`], dir)
+      return dir
+    },
+    runGh: async (args) => {
+      const key = args.join(" ")
+      const stdout = ghState.get(key)
+      if (stdout !== undefined) return { ok: true, stdout, stderr: "" }
+      const headIndex = args.indexOf("--head")
+      const searchIndex = args.indexOf("--search")
+      if (headIndex >= 0 && args.includes("--json")) {
+        return { ok: true, stdout: "[]", stderr: "" }
+      }
+      if (searchIndex >= 0) return { ok: true, stdout: "[]", stderr: "" }
+      const viewIndex = args.indexOf("view")
+      if (viewIndex >= 0 && args[0] === "issue") {
+        return { ok: false, stdout: "", stderr: `gh: Could not resolve to an Issue: ${args[viewIndex + 1]}` }
+      }
+      return { ok: false, stdout: "", stderr: "gh: unexpected invocation" }
+    },
+    cleaner: (policy, overrides) =>
+      createWorktreeCleaner({
+        project: "engram",
+        canonicalDirectory: canonical,
+        policy: { poolDirectories: [pool], ...policy },
+        log: (message) => logs.push(message),
+        logMetric: (event) => metrics.push(event),
+        lockDirectory: lockDir,
+        minEvaluationIntervalMs: 0,
+        lockStaleMs: 1,
+        runGh: harness_.runGh,
+        getSession: async (sessionID) => harness_.sessionInfos.get(sessionID),
+        loadSessions: async () => harness_.storedSessions as Record<string, never> | undefined,
+        saveSessions: async (state) => {
+          harness_.storedSessions = state as Record<string, unknown>
+        },
+        refreshWorktrees: async () => {
+          harness_.refreshes += 1
+        },
+        ...overrides,
+      }),
+  }
+  harness = harness_
+})
+
+afterAll(async () => {
+  // Best-effort cleanup; the OS temp directory reclaims the rest.
+  run("git", ["worktree", "prune"], harness.canonical)
+  await rm(harness.root, { recursive: true, force: true }).catch(() => {})
+})
+
+function setGhState(args: string[], stdout: string) {
+  harness.ghState.set(args.join(" "), stdout)
+}
+
+/** Isolate lifecycle tests: gh facts and leftover logs never leak forward. */
+function resetLifecycleState() {
+  harness.ghState.clear()
+  harness.logs.length = 0
+  harness.sessionInfos.clear()
+  harness.storedSessions = undefined
+}
+
+async function pathExists(target: string): Promise<boolean> {
+  try {
+    await stat(target)
+    return true
+  } catch {
+    return false
+  }
+}
+
+describe("worktree cleaner lifecycle", () => {
+  beforeEach(() => {
+    resetLifecycleState()
+  })
+
+  test("dry-run default: reports what it would remove and does not act", async () => {
+    const dir = await harness.makeWorktree("363-pr3", "363-pr3-lexical-residuals")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "363-pr3-lexical-residuals", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "20"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "363", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 363 }))
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: false })
+    await cleaner.evaluate("test-dry-run")
+    cleaner.dispose()
+    expect(harness.logs.some((line) => line.includes(`would remove ${dir}`))).toBe(true)
+    expect(await pathExists(dir)).toBe(true)
+    expect(harness.refreshes).toBe(0)
+  })
+
+  test("apply: removes a merged-and-closed worktree, preserves the branch, refreshes once", async () => {
+    const dir = await harness.makeWorktree("351-sealed", "351-sealed-hierarchy")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "351-sealed-hierarchy", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "20"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "351", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 351 }))
+    const before = harness.refreshes
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    await cleaner.evaluate("test-apply")
+    cleaner.dispose()
+    expect(await pathExists(dir)).toBe(false)
+    // Local branch preserved.
+    const branches = run("git", ["branch", "--list", "351-sealed-hierarchy"], harness.canonical)
+    expect(branches.trim()).toBe("351-sealed-hierarchy")
+    expect(harness.refreshes).toBe(before + 1)
+  })
+
+  test("apply: squash-merge ancestry (no remotes) still removes via headRefOid match", async () => {
+    const dir = await harness.makeWorktree("365-superseded", "feat/365-superseded-attempt")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "feat/365-superseded-attempt", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "20"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "365", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 365 }))
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    await cleaner.evaluate("test-squash")
+    cleaner.dispose()
+    expect(await pathExists(dir)).toBe(false)
+  })
+
+  test("apply: keeps a dirty worktree", async () => {
+    const dir = await harness.makeWorktree("368-javac", "368-javac-parse-migration")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "368-javac-parse-migration", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "20"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "368", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 368 }))
+    await writeFile(path.join(dir, "uncommitted.txt"), "dirty\n")
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    await cleaner.evaluate("test-dirty")
+    cleaner.dispose()
+    expect(await pathExists(dir)).toBe(true)
+  })
+
+  test("apply: keeps an open issue even with a merged PR", async () => {
+    const dir = await harness.makeWorktree("367-t6", "367-qualified-names")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "367-qualified-names", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "20"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "367", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "OPEN", number: 367 }))
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    await cleaner.evaluate("test-open-issue")
+    cleaner.dispose()
+    expect(await pathExists(dir)).toBe(true)
+  })
+
+  test("apply: a live tracked session blocks removal; an old one does not", async () => {
+    const dir = await harness.makeWorktree("370-s2a", "370-s2a-session")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "370-s2a-session", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "20"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "370", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 370 }))
+
+    harness.sessionInfos.set("ses_live", { directory: dir, updatedAtMs: Date.now() })
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    await cleaner.observeSession("ses_live", "busy")
+    // A fresh instance loads the persisted index, like a plugin restart.
+    const restarted = harness.cleaner({ projects: ["engram"], apply: true })
+    await restarted.evaluate("test-live-session")
+    restarted.dispose()
+    cleaner.dispose()
+    expect(await pathExists(dir)).toBe(true)
+
+    // An old inactive session no longer blocks (pinned residual behavior).
+    harness.sessionInfos.set("ses_live", { directory: dir, updatedAtMs: Date.now() - 90 * 24 * 3600 * 1000 })
+    const aged = harness.cleaner({ projects: ["engram"], apply: true })
+    await aged.observeSession("ses_live", "idle")
+    await aged.evaluate("test-old-session")
+    aged.dispose()
+    expect(await pathExists(dir)).toBe(false)
+  })
+
+  test("apply: a tracked session in a subdirectory of a pool entry blocks trash", async () => {
+    const orphan = path.join(harness.pool, "orphan-with-subdir")
+    const nested = path.join(orphan, "nested")
+    await mkdir(nested, { recursive: true })
+    harness.sessionInfos.set("ses_nested", { directory: nested, updatedAtMs: Date.now() })
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    await cleaner.observeSession("ses_nested", "idle")
+    await cleaner.evaluate("test-subdir-session")
+    cleaner.dispose()
+    expect(await pathExists(orphan)).toBe(true)
+  })
+
+  test("apply: an untracked session does not block (documented residual)", async () => {
+    const orphan = path.join(harness.pool, "orphan-untracked")
+    await mkdir(orphan, { recursive: true })
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    await cleaner.evaluate("test-untracked-session")
+    cleaner.dispose()
+    expect(await pathExists(orphan)).toBe(false)
+  })
+
+  test("apply: consume-time gh change aborts the removal", async () => {
+    const dir = await harness.makeWorktree("371-race", "371-consume-time-race")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    // Decision pass reports the PR merged; the consume-time re-verification
+    // hits a rate limit and fails closed.
+    let headCalls = 0
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true },
+      {
+        runGh: async (args) => {
+          if (args.includes("--head") && args.includes("371-consume-time-race")) {
+            headCalls += 1
+            if (headCalls <= 1) return { ok: true, stdout: JSON.stringify([{ state: "MERGED", headRefOid: sha }]), stderr: "" }
+            return { ok: false, stdout: "", stderr: "gh: rate limit exceeded" }
+          }
+          if (args.includes("--head")) return { ok: true, stdout: "[]", stderr: "" }
+          if (args[0] === "issue") return { ok: true, stdout: JSON.stringify({ state: "CLOSED", number: 371 }), stderr: "" }
+          return { ok: true, stdout: "[]", stderr: "" }
+        },
+      },
+    )
+    await cleaner.evaluate("test-consume-time")
+    cleaner.dispose()
+    expect(await pathExists(dir)).toBe(true)
+    expect(harness.logs.some((line) => line.includes("state changed during evaluation"))).toBe(true)
+  })
+
+  test("apply: trashes orphan non-git pool entries, never re-trashes, purges by name age", async () => {
+    const orphan = path.join(harness.pool, "orphan-shell")
+    await mkdir(orphan, { recursive: true })
+    await writeFile(path.join(orphan, "leftover.txt"), "shell\n")
+    let clock = Date.now()
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true },
+      { now: () => clock },
+    )
+    await cleaner.evaluate("test-trash")
+    expect(await pathExists(orphan)).toBe(false)
+    const trashDir = path.join(harness.pool, ".engram-trash")
+    const trashedName = `${clock}-orphan-shell`
+    expect((await readdir(trashDir)).includes(trashedName)).toBe(true)
+    // A second evaluation must not re-trash the trash.
+    await cleaner.evaluate("test-trash-again")
+    expect((await readdir(trashDir)).includes(trashedName)).toBe(true)
+    // Advance past retention: the entry is purged, unparseable names stay.
+    clock += 20 * 24 * 3600 * 1000
+    await writeFile(path.join(trashDir, "unparseable-name"), "x\n")
+    await cleaner.evaluate("test-purge")
+    const after = await readdir(trashDir)
+    expect(after.includes(trashedName)).toBe(false)
+    expect(after.includes("unparseable-name")).toBe(true)
+    cleaner.dispose()
+  })
+
+  test("apply: mtime/name disagreement purges by the name timestamp", async () => {
+    const trashDir = path.join(harness.pool, ".engram-trash")
+    const entry = path.join(trashDir, "1700000000000-stale-clone")
+    await mkdir(entry, { recursive: true })
+    // Fresh mtime, old name: the name wins.
+    await utimes(entry, new Date(), new Date())
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    await cleaner.evaluate("test-purge-by-name")
+    cleaner.dispose()
+    expect(await pathExists(entry)).toBe(false)
+  })
+
+  test("apply: a symlinked trash entry cannot escape the pool", async () => {
+    const outside = path.join(harness.root, "outside-secret")
+    await mkdir(outside, { recursive: true })
+    await writeFile(path.join(outside, "keep-me.txt"), "secret\n")
+    const trashDir = path.join(harness.pool, ".engram-trash")
+    await mkdir(trashDir, { recursive: true })
+    await writeFile(path.join(trashDir, "1700000000000-symlink"), "", { flag: "a" }).catch(() => {})
+    // Replace with a symlink whose realpath resolves outside the trash dir.
+    await rm(path.join(trashDir, "1700000000000-symlink"), { force: true })
+    const { symlink } = await import("node:fs/promises")
+    await symlink(outside, path.join(trashDir, "1700000000000-symlink"))
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    await cleaner.evaluate("test-symlink-escape")
+    cleaner.dispose()
+    expect(await pathExists(path.join(outside, "keep-me.txt"))).toBe(true)
+  })
+
+  test("apply: foreign clones are report-only unless removeForeignRepositories", async () => {
+    const foreign = path.join(harness.pool, "demo-app")
+    run("git", ["init", "-q", foreign], harness.root)
+    run("git", ["config", "user.email", "t@t"], foreign)
+    run("git", ["config", "user.name", "t"], foreign)
+    await writeFile(path.join(foreign, "app.txt"), "app\n")
+    run("git", ["add", "."], foreign)
+    run("git", ["commit", "-qm", "app"], foreign)
+
+    let cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    await cleaner.evaluate("test-foreign-off")
+    cleaner.dispose()
+    expect(await pathExists(foreign)).toBe(true)
+
+    cleaner = harness.cleaner({ projects: ["engram"], apply: true, removeForeignRepositories: true })
+    await cleaner.evaluate("test-foreign-on")
+    cleaner.dispose()
+    expect(await pathExists(foreign)).toBe(false)
+  })
+
+  test("apply: a deregistered same-repo directory is kept", async () => {
+    const dir = await harness.makeWorktree("363-orphan", "363-orphan-branch")
+    // Remove the registration without deleting the directory: the .git file
+    // keeps pointing at the now-missing admin directory.
+    const admin = path.join(harness.canonical, ".git", "worktrees", "363-orphan")
+    await rm(admin, { recursive: true, force: true })
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true, removeForeignRepositories: true })
+    await cleaner.evaluate("test-same-repo-orphan")
+    cleaner.dispose()
+    expect(await pathExists(dir)).toBe(true)
+    // Restore registration bookkeeping for afterAll cleanup.
+    run("git", ["worktree", "prune"], harness.canonical)
+  })
+
+  test("gh failures report health metrics and fail closed", async () => {
+    const dir = await harness.makeWorktree("363-ghfail", "363-gh-failure")
+    const metricsBefore = harness.metrics.length
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true },
+      {
+        runGh: async (args) => {
+          const key = args.join(" ")
+          if (key.includes("--head")) {
+            return { ok: false, stdout: "", stderr: "gh: rate limit exceeded" }
+          }
+          if (args[0] === "issue") {
+            return { ok: true, stdout: JSON.stringify({ state: "CLOSED", number: 363 }), stderr: "" }
+          }
+          return { ok: true, stdout: "[]", stderr: "" }
+        },
+      },
+    )
+    await cleaner.evaluate("test-gh-failure")
+    cleaner.dispose()
+    expect(await pathExists(dir)).toBe(true)
+    const newMetrics = harness.metrics.slice(metricsBefore)
+    expect(newMetrics.some((event) => event["kind"] === "worktree_cleanup_gh_error" && event["consecutiveFailures"] === 1)).toBe(true)
+  })
+
+  test("apply: removes a superseded attempt whose commits are remote-reachable", async () => {
+    const dir = await harness.makeWorktree("374-pushed", "374-pushed-attempt")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    // No PR for this head; the branch lives on a remote-tracking ref.
+    run("git", ["update-ref", `refs/remotes/origin/374-pushed-attempt`, sha], harness.canonical)
+    setGhState(["issue", "view", "374", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 374 }))
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    await cleaner.evaluate("test-pushed")
+    cleaner.dispose()
+    expect(await pathExists(dir)).toBe(false)
+  })
+
+  test("apply: keeps a worktree locked with a reason", async () => {
+    const dir = await harness.makeWorktree("375-locked", "375-locked-tree")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "375-locked-tree", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "20"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "375", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 375 }))
+    run("git", ["worktree", "lock", "--reason", "user pinned", dir], harness.canonical)
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    await cleaner.evaluate("test-locked")
+    cleaner.dispose()
+    expect(await pathExists(dir)).toBe(true)
+    run("git", ["worktree", "unlock", dir], harness.canonical)
+  })
+
+  test("dry-run does not purge expired trash", async () => {
+    const trashDir = path.join(harness.pool, ".engram-trash")
+    await mkdir(trashDir, { recursive: true })
+    const entry = path.join(trashDir, "1700000000000-dry-run-entry")
+    await mkdir(entry, { recursive: true })
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: false })
+    await cleaner.evaluate("test-dry-run-purge")
+    cleaner.dispose()
+    expect(await pathExists(entry)).toBe(true)
+    expect(harness.logs.some((line) => line.includes("would purge"))).toBe(true)
+  })
+
+  test("lock: refuses to steal from a live PID with matching start time", async () => {
+    const dir = await harness.makeWorktree("372-lock", "372-lock-live")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "372-lock-live", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "20"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "372", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 372 }))
+    const lockPath = path.join(harness.lockDir, "worktree-cleanup-engram.lock")
+    const { execFileSync: ps } = await import("node:child_process")
+    const startedAt = ps("ps", ["-o", "lstart=", "-p", String(process.pid)], { encoding: "utf8" }).trim()
+    await writeFile(lockPath, `${JSON.stringify({ pid: process.pid, startedAt })}\n`)
+    const old = new Date(Date.now() - 3600_000)
+    await utimes(lockPath, old, old)
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    await cleaner.evaluate("test-lock-live")
+    cleaner.dispose()
+    expect(await pathExists(dir)).toBe(true)
+    expect(harness.logs.some((line) => line.includes("would") === false && line.includes("removed worktree"))).toBe(false)
+    // Lock remains for the still-live holder.
+    expect(await pathExists(lockPath)).toBe(true)
+    await rm(lockPath, { force: true })
+  })
+
+  test("lock: steals from a dead PID and proceeds", async () => {
+    const dir = await harness.makeWorktree("373-lock", "373-lock-dead")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "373-lock-dead", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "20"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "373", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 373 }))
+    const lockPath = path.join(harness.lockDir, "worktree-cleanup-engram.lock")
+    await writeFile(lockPath, `${JSON.stringify({ pid: 999999, startedAt: "whenever" })}\n`)
+    const old = new Date(Date.now() - 3600_000)
+    await utimes(lockPath, old, old)
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    await cleaner.evaluate("test-lock-dead")
+    cleaner.dispose()
+    expect(await pathExists(dir)).toBe(false)
+  })
+
+  test("lock: steals on start-time mismatch (PID reuse)", async () => {
+    const lockPath = path.join(harness.lockDir, "worktree-cleanup-engram.lock")
+    await writeFile(lockPath, `${JSON.stringify({ pid: process.pid, startedAt: "bogus old start" })}\n`)
+    const old = new Date(Date.now() - 3600_000)
+    await utimes(lockPath, old, old)
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: false })
+    await cleaner.evaluate("test-lock-reuse")
+    cleaner.dispose()
+    expect(harness.logs.some((line) => line.includes("stole stale lock"))).toBe(true)
+  })
+})

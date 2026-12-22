@@ -469,6 +469,81 @@ OpenCode's worktree API does not emit this event; the next session prompt still
 performs the synchronous current-root readiness check, but an external
 Git-level hook is needed if indexing must begin before a session exists.
 
+### Stale worktree cleanup (#356)
+
+Sessions whose issue closed and whose PR merged leave their worktrees in the
+OpenCode pool, where the Serena supervisor keeps serving idle instances that
+compete with live sessions for the process budget. The plugin ships a
+lifecycle evaluator for this; the plan of record is
+`docs/plans/356-worktree-cleanup.md`. It is **opt-in per project route and
+report-only by default**:
+
+```json
+{
+  "worktreeCleanup": {
+    "projects": ["<project-route>"],
+    "apply": false,
+    "poolDirectories": ["/absolute/path/to/worktree-pool"],
+    "removeForeignRepositories": false,
+    "recentSessionWindowHours": 48,
+    "reconcileIntervalMinutes": 60,
+    "trashRetentionDays": 14
+  }
+}
+```
+
+With `apply` false (the default) the evaluator only logs what it would
+remove; `apply: true` is the explicit flag that enables removal. Listing the
+route in `projects` opts the route in; `enabled: true` is a deployment-wide
+escape hatch matching the `worktreeIndex` precedent. Only the
+canonical checkout's plugin instance evaluates, guarded by a lockfile at
+`~/.engram/locks/worktree-cleanup-<project>.lock` that records the holder PID
+and process start time; a lock is stolen only when its mtime is stale and the
+holder is provably dead or PID-reused. Evaluations trigger on startup, on
+`session.idle`/`worktree.updated` events (debounced), and on a periodic
+reconcile, so correctness never depends on cross-directory event routing.
+
+A worktree is removed only when every gate passes: GitHub reports the
+branch's issue CLOSED and its PR MERGED/CLOSED (queried live via `gh`, with
+squash-merge-safe landing semantics — a merged PR whose `headRefOid` equals
+the local head counts as landed even when commit ancestry does not), the
+worktree is clean (`.zvec-grep`/`.serena` excluded), no live session
+references it, it is not locked, and no open PR references the issue. Session
+liveness is event-driven because OpenCode's plugin session domain exposes no
+enumeration API: session events resolve the session into a persisted index,
+and a session blocks removal while it is running (`busy`/`retry`, and its
+last update still inside `recentSessionWindowHours` — a stale busy marker
+from a missed terminal event cannot block forever) or active within
+`recentSessionWindowHours`, matched exactly-or-as-subdirectory.
+Sessions that never emit an event after cleanup is enabled are untracked and
+rely on the dirty/landing gates for protection. Any unknown — unparseable
+branch, gh failure, unreachable commits — keeps the candidate (fail closed),
+and gh failures emit a health metric so a dead token cannot silently disable
+cleanup. Removal is raw `git worktree remove` (never `--force`; OpenCode's
+own `ctx.worktree.remove` is rejected because it delegates to a registered
+strategy), followed by `ctx.worktree.refresh`. Local branches are always
+preserved.
+
+`poolDirectories` extend the audit to orphan pool entries: non-git shells
+are moved to `<pool>/.engram-trash/<timestamp>-<name>` (never deleted in
+place; recovered by `mv`), and foreign-repository clones are report-only
+unless `removeForeignRepositories` is true. The periodic pass purges trash
+older than `trashRetentionDays` by the name timestamp; the trash directory
+itself is never re-trashed and symlinked entries cannot escape the pool.
+Purging, like removal, happens only in `apply` mode.
+
+Residuals: sessions that never emit an event after cleanup is enabled are
+untracked and do not block removal — the dirty/landing gates and trash
+recovery carry the margin. A detached OpenChamber session with a scheduled
+future prompt that has been idle longer than
+`recentSessionWindowHours` is not detectable from the plugin; its worktree
+may be trashed (recoverable) — raise the window on deployments that use
+long-interval scheduled tasks. Branches that
+reference no issue or PR number (for example `t6-qualified-name-resolution`)
+are never removed automatically. Same-repo worktrees belonging to a different
+project route are invisible to this project's inventory; each pool-sharing
+project needs its own `worktreeCleanup` entry.
+
 ## Project Identity
 
 `project` is the exact gateway route and must match a registered project. The

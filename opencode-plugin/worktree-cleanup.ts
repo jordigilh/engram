@@ -1,0 +1,1224 @@
+// Stale-worktree cleanup lifecycle for issue #356.
+//
+// Sessions whose issue is CLOSED and whose PR is MERGED/CLOSED leave their
+// worktrees in the OpenCode pool, where Serena keeps serving idle instances
+// that compete with live sessions for the process budget. This module
+// evaluates candidate worktrees and removes the provably-dead ones.
+//
+// Safety contract (docs/plans/356-worktree-cleanup.md is the plan of record):
+// - Dry-run by default: `apply` must be true in the deployment policy for
+//   any destructive action; otherwise the evaluation only logs.
+// - Fail closed: canonical checkouts, bare repositories, dirty worktrees,
+//   locked worktrees, live sessions, open issues/PRs, unknown GitHub state,
+//   and unlanded commits all keep the candidate.
+// - Removal is raw `git worktree remove` (never `--force`); OpenCode's
+//   `ctx.worktree.remove` is rejected because it delegates to a registered
+//   strategy whose side effects are uninspectable. Non-git pool orphans are
+//   moved to trash, never deleted in place.
+// - Local branches are always preserved.
+// - `session.idle` / `worktree.updated` events and a periodic reconcile all
+//   trigger evaluation; event routing across sibling directories is not
+//   documented by OpenCode, so correctness never depends on it.
+import { execFile } from "node:child_process"
+import { mkdir, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises"
+import { homedir } from "node:os"
+import * as path from "node:path"
+
+export interface WorktreeCleanupPolicy {
+  enabled?: boolean
+  projects?: string[]
+  /** Dry-run default: only with true does the evaluator act. */
+  apply?: boolean
+  /** Absolute directories scanned for orphan non-git shells and foreign clones. */
+  poolDirectories?: string[]
+  /** Foreign-repository clones inside a pool are report-only unless true. */
+  removeForeignRepositories?: boolean
+  /** A session blocks removal while running or active within this window. */
+  recentSessionWindowHours?: number
+  /** Periodic evaluation floor; also purges expired trash. */
+  reconcileIntervalMinutes?: number
+  /** Trash entries older than this are purged (age read from the name). */
+  trashRetentionDays?: number
+}
+
+export const DEFAULT_RECENT_SESSION_WINDOW_HOURS = 48
+export const DEFAULT_RECONCILE_INTERVAL_MINUTES = 60
+export const DEFAULT_TRASH_RETENTION_DAYS = 14
+export const TRASH_DIRECTORY_NAME = ".engram-trash"
+const GH_FACTS_TTL_MS = 10 * 60 * 1000
+const MIN_EVALUATION_INTERVAL_MS = 10 * 60 * 1000
+const DEBOUNCE_MS = 30_000
+const DEFAULT_LOCK_STALE_MS = 2 * 60 * 1000
+
+/** Opt-in per project route, matching the worktreeIndex precedent. */
+export function shouldCleanupWorktrees(project: string, policy: WorktreeCleanupPolicy = {}): boolean {
+  if (policy.enabled === false) return false
+  if (policy.enabled === true) return true
+  return policy.projects?.includes(project) === true
+}
+
+// ---------------------------------------------------------------------------
+// Branch parsing
+// ---------------------------------------------------------------------------
+
+export type ParsedReference =
+  | { kind: "issue"; number: number }
+  | { kind: "pr"; number: number }
+
+/**
+ * Extract the referenced issue or PR from a branch name. A `pr-`/`pr/`
+ * prefix marks a PR number; fix/feat/… prefixes and a leading number mark an
+ * issue. Ambiguous names return undefined and the candidate is kept —
+ * unparseable stale worktrees are a documented residual.
+ */
+export function parseIssueOrPrNumber(branch: string): ParsedReference | undefined {
+  const pr = /^pr[-/](\d+)(?=$|[-_/])/i.exec(branch)
+  if (pr) return { kind: "pr", number: Number(pr[1]) }
+  const prefixed =
+    /(?:^|\/)(?:fix|feat|chore|refactor|bugfix|issue|close|patch)[-/](\d+)(?=$|[-_/.])/i.exec(branch)
+  if (prefixed) return { kind: "issue", number: Number(prefixed[1]) }
+  const leading = /^(\d+)(?=$|[-_])/i.exec(branch)
+  if (leading) return { kind: "issue", number: Number(leading[1]) }
+  return undefined
+}
+
+// ---------------------------------------------------------------------------
+// Decision function (pure; the whole gate matrix is unit-tested)
+// ---------------------------------------------------------------------------
+
+export type WorktreeKind = "git" | "nongit" | "foreign"
+
+export interface GithubFacts {
+  issue?: { number: number; state: "open" | "closed" }
+  referencedPr?: { number: number; state: "open" | "closed" | "merged" }
+  prsByHead: ReadonlyArray<{ state: "open" | "closed" | "merged"; headRefOid: string }>
+  openPrsReferencingIssue: number
+  error?: string
+}
+
+export interface WorktreeCandidate {
+  directory: string
+  kind: WorktreeKind
+  isCanonical: boolean
+  isBare: boolean
+  isLocked: boolean
+  branch?: string
+  headSha?: string
+  /** undefined when Git enumeration failed (fail closed). */
+  dirty?: boolean
+  /** undefined when Git enumeration failed (fail closed). */
+  commitsRemoteReachable?: boolean
+  github?: GithubFacts | "unknown"
+  parsed?: ParsedReference
+  liveSession: boolean
+  insideConfiguredPool: boolean
+  removeForeignRepositories: boolean
+}
+
+export type CleanupAction = "remove" | "remove-directory" | "keep"
+
+export interface CleanupDecision {
+  action: CleanupAction
+  reason: string
+}
+
+function keep(reason: string): CleanupDecision {
+  return { action: "keep", reason }
+}
+
+/** Ordered gate matrix from the plan of record; first match wins. */
+export function decideWorktreeRemoval(candidate: WorktreeCandidate): CleanupDecision {
+  if (candidate.isCanonical) return keep("canonical checkout")
+  if (candidate.isBare) return keep("bare repository")
+  if (candidate.liveSession) return keep("a live session references the directory")
+  if (candidate.kind === "nongit") {
+    if (!candidate.insideConfiguredPool) return keep("non-git directory outside a configured pool")
+    return { action: "remove-directory", reason: "orphan non-git directory in a configured pool" }
+  }
+  // git / foreign candidates share the local cleanliness gates.
+  if (candidate.dirty === undefined) return keep("Git status unavailable")
+  if (candidate.dirty) return keep("dirty worktree")
+  if (candidate.kind === "foreign") {
+    if (!candidate.insideConfiguredPool) return keep("foreign repository outside a configured pool")
+    if (!candidate.removeForeignRepositories) {
+      return keep("foreign repository clone; removeForeignRepositories disabled")
+    }
+    return { action: "remove-directory", reason: "foreign repository clone in a configured pool" }
+  }
+  // kind === "git"
+  if (candidate.isLocked) return keep("locked worktree")
+  if (candidate.branch === undefined) return keep("detached HEAD or unresolvable branch")
+  if (candidate.headSha === undefined) return keep("HEAD unavailable")
+  if (candidate.github === undefined || candidate.github === "unknown") {
+    return keep("GitHub state unavailable")
+  }
+  const gh = candidate.github
+  if (gh.error) return keep(`GitHub query failed: ${gh.error}`)
+  if (gh.prsByHead.some((pr) => pr.state === "open")) return keep("open PR for the head branch")
+  if (candidate.parsed === undefined) return keep("branch does not reference an issue or PR")
+  if (candidate.parsed.kind === "issue") {
+    if (!gh.issue || gh.issue.number !== candidate.parsed.number) {
+      return keep("referenced issue unresolvable")
+    }
+    if (gh.issue.state === "open") return keep("issue open")
+    if (gh.openPrsReferencingIssue > 0) return keep("an open PR references the issue")
+  } else {
+    if (!gh.referencedPr || gh.referencedPr.number !== candidate.parsed.number) {
+      return keep("referenced PR unresolvable")
+    }
+    if (gh.referencedPr.state === "open") return keep("referenced PR open")
+  }
+  // Landing semantics: squash-merge breaks commit-ancestry counts, so a
+  // merged PR with a matching headRefOid counts as landed; otherwise every
+  // local commit must be reachable from a remote ref.
+  const mergedWithHead = gh.prsByHead.find(
+    (pr) => pr.state === "merged" && pr.headRefOid === candidate.headSha,
+  )
+  if (!mergedWithHead) {
+    const hasMergedPr = gh.prsByHead.some((pr) => pr.state === "merged")
+    if (hasMergedPr) return keep("commits after the merged PR (local head differs from PR head)")
+    if (candidate.commitsRemoteReachable === undefined) return keep("commit reachability unavailable")
+    if (!candidate.commitsRemoteReachable) return keep("commits not reachable from remote refs")
+  }
+  return {
+    action: "remove",
+    reason:
+      candidate.parsed.kind === "issue"
+        ? `issue #${candidate.parsed.number} closed and work landed`
+        : `PR #${candidate.parsed.number} ${gh.referencedPr?.state} and work landed`,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Fetchers (typed ok/empty/error; error fails closed and reports health)
+// ---------------------------------------------------------------------------
+
+export interface ProcessResult {
+  ok: boolean
+  stdout: string
+  stderr: string
+}
+
+export type GhResult<T> =
+  | { status: "ok"; data: T }
+  | { status: "empty" }
+  | { status: "error"; message: string }
+
+const NOT_FOUND_PATTERN = /not found|could not resolve|no pull requests/i
+
+export function classifyGhResult<T>(result: ProcessResult, parse: (raw: string) => T | undefined): GhResult<T> {
+  if (!result.ok) {
+    // Only stderr carries gh's own "not found" diagnostics; stdout text is
+    // untrusted (a proxy error page containing "not found" must be an error).
+    if (NOT_FOUND_PATTERN.test(result.stderr)) {
+      return { status: "empty" }
+    }
+    return { status: "error", message: result.stderr.trim() || result.stdout.trim() || "gh failed" }
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(result.stdout)
+  } catch {
+    return { status: "error", message: "malformed gh JSON" }
+  }
+  const data = parse(parsed as T)
+  if (data === undefined) return { status: "error", message: "unexpected gh JSON shape" }
+  return { status: "ok", data }
+}
+
+function parseStateField(value: unknown): "open" | "closed" | "merged" | undefined {
+  const state = (value as { state?: unknown })?.state
+  if (state === "OPEN" || state === "open") return "open"
+  if (state === "CLOSED" || state === "closed") return "closed"
+  if (state === "MERGED" || state === "merged") return "merged"
+  return undefined
+}
+
+function asNumber(value: unknown): number | undefined {
+  return typeof value === "number" ? value : undefined
+}
+
+/** Collect the GitHub facts the decision matrix needs for one candidate. */
+export async function fetchGithubFacts(options: {
+  runGh: (args: string[]) => Promise<ProcessResult>
+  repo: string
+  branch: string
+  parsed: ParsedReference | undefined
+}): Promise<GithubFacts | "unknown"> {
+  const { runGh, repo, branch, parsed } = options
+  const base = ["--repo", repo]
+  const facts: GithubFacts = { prsByHead: [], openPrsReferencingIssue: 0 }
+  const prs = classifyGhResult(
+    await runGh([
+      "pr",
+      "list",
+      ...base,
+      "--head",
+      branch,
+      "--state",
+      "all",
+      "--json",
+      "state,headRefName,headRefOid",
+      "--limit",
+      "20",
+    ]),
+    (raw) => {
+      const list = raw as Array<{ state?: unknown; headRefOid?: unknown }>
+      if (!Array.isArray(list)) return undefined
+      const mapped = list.map((item) => ({
+        state: parseStateField(item),
+        headRefOid: typeof item.headRefOid === "string" ? item.headRefOid : "",
+      }))
+      return mapped.some((item) => item.state === undefined) ? undefined : mapped
+    },
+  )
+  if (prs.status === "error") return { ...facts, error: prs.message }
+  if (prs.status === "ok") facts.prsByHead = prs.data
+
+  if (parsed?.kind === "issue") {
+    const issue = classifyGhResult(
+      await runGh(["issue", "view", String(parsed.number), ...base, "--json", "state,number"]),
+      (raw) => {
+        const state = parseStateField(raw)
+        const number = asNumber((raw as { number?: unknown })?.number)
+        if (state !== "open" && state !== "closed") return undefined
+        if (number === undefined) return undefined
+        return { number, state }
+      },
+    )
+    if (issue.status === "error") return { ...facts, error: issue.message }
+    if (issue.status === "ok") facts.issue = issue.data
+    const referencing = classifyGhResult(
+      await runGh([
+        "pr",
+        "list",
+        ...base,
+        "--state",
+        "open",
+        "--search",
+        `${parsed.number} in:title,body`,
+        "--json",
+        "number",
+        "--limit",
+        "20",
+      ]),
+      (raw) => {
+        const list = raw as Array<{ number?: unknown }>
+        if (!Array.isArray(list)) return undefined
+        return list.length
+      },
+    )
+    if (referencing.status === "error") return { ...facts, error: referencing.message }
+    if (referencing.status === "ok") facts.openPrsReferencingIssue = referencing.data
+  } else if (parsed?.kind === "pr") {
+    const pr = classifyGhResult(
+      await runGh(["pr", "view", String(parsed.number), ...base, "--json", "state,number"]),
+      (raw) => {
+        const state = parseStateField(raw)
+        const number = asNumber((raw as { number?: unknown })?.number)
+        if (state === undefined || number === undefined) return undefined
+        return { number, state }
+      },
+    )
+    if (pr.status === "error") return { ...facts, error: pr.message }
+    if (pr.status === "ok") facts.referencedPr = pr.data
+  }
+  return facts
+}
+
+// ---------------------------------------------------------------------------
+// Path and trash helpers (pure)
+// ---------------------------------------------------------------------------
+
+/** True when `child` equals `parent` or lives underneath it. */
+export function isPathInside(parent: string, child: string): boolean {
+  const rel = path.relative(parent, child)
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))
+}
+
+/** Trash entry age in ms from the leading epoch-ms name segment, or undefined. */
+export function parseTrashEntryAgeMs(name: string): number | undefined {
+  const match = /^(\d{10,13})-/.exec(name)
+  if (!match) return undefined
+  const raw = Number(match[1])
+  if (!Number.isFinite(raw)) return undefined
+  // Normalize second-precision timestamps to milliseconds.
+  return raw < 1e12 ? raw * 1000 : raw
+}
+
+// ---------------------------------------------------------------------------
+// Lock
+// ---------------------------------------------------------------------------
+
+interface LockRecord {
+  pid: number
+  /** `ps -o lstart=` output for the holder; mismatch means PID reuse. */
+  startedAt: string
+}
+
+export interface LockStealInputs {
+  mtimeAgeMs: number
+  pidDead: boolean
+  startMismatch: boolean | undefined
+}
+
+export const LOCK_STEAL_STALE_MS = DEFAULT_LOCK_STALE_MS
+
+/** Steal exactly when `mtimeStale AND (pidDead OR startMismatch)`. */
+export function shouldStealLock(inputs: LockStealInputs): boolean {
+  if (inputs.mtimeAgeMs < LOCK_STEAL_STALE_MS) return false
+  if (inputs.pidDead) return true
+  return inputs.startMismatch === true
+}
+
+function readProcessStart(pid: number, runPs: (args: string[]) => Promise<ProcessResult>): Promise<string | undefined> {
+  return runPs(["-o", "lstart=", "-p", String(pid)]).then((result) =>
+    result.ok ? result.stdout.trim() || undefined : undefined,
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Orchestrator
+// ---------------------------------------------------------------------------
+
+export interface StoredSession {
+  directory: string
+  updatedAtMs: number | undefined
+  /** Last observed session status; "busy"/"retry" counts as running. */
+  status?: string
+}
+
+export interface WorktreeCleanerOptions {
+  project: string
+  canonicalDirectory: string
+  policy: WorktreeCleanupPolicy
+  now?: () => number
+  log?: (message: string) => void
+  logMetric?: (event: Record<string, unknown>) => void
+  runGit?: (args: string[], cwd: string) => Promise<ProcessResult>
+  runGh?: (args: string[]) => Promise<ProcessResult>
+  runPs?: (args: string[]) => Promise<ProcessResult>
+  /**
+   * Resolve one session's directory and last-update time. OpenCode's plugin
+   * session domain has no list/active API, so liveness is event-driven:
+   * session events call observeSession, which resolves the session through
+   * this port and records it in a persisted index.
+   */
+  getSession?: (sessionID: string) => Promise<{ directory: string; updatedAtMs: number | undefined } | undefined>
+  /** Load the persisted session index (plugin storage); missing data is empty. */
+  loadSessions?: () => Promise<Record<string, StoredSession> | undefined>
+  /** Persist the session index (best effort). */
+  saveSessions?: (state: Record<string, StoredSession>) => Promise<void>
+  refreshWorktrees?: () => Promise<void>
+  realpath?: (target: string) => Promise<string>
+  lockDirectory?: string
+  lockStaleMs?: number
+  /** Minimum spacing between full evaluations (tests shrink this). */
+  minEvaluationIntervalMs?: number
+}
+
+function defaultRunGit(args: string[], cwd: string): Promise<ProcessResult> {
+  return new Promise((resolve) => {
+    execFile("git", args, { cwd, timeout: 20_000 }, (error, stdout, stderr) => {
+      resolve({ ok: !error, stdout: String(stdout || ""), stderr: String(stderr || "") })
+    })
+  })
+}
+
+function defaultRunGh(args: string[]): Promise<ProcessResult> {
+  return new Promise((resolve) => {
+    execFile("gh", args, { timeout: 30_000 }, (error, stdout, stderr) => {
+      resolve({ ok: !error, stdout: String(stdout || ""), stderr: String(stderr || "") })
+    })
+  })
+}
+
+function defaultRunPs(args: string[]): Promise<ProcessResult> {
+  return new Promise((resolve) => {
+    execFile("ps", args, { timeout: 5000 }, (error, stdout, stderr) => {
+      resolve({ ok: !error, stdout: String(stdout || ""), stderr: String(stderr || "") })
+    })
+  })
+}
+
+interface GitWorktreeEntry {
+  directory: string
+  branch?: string
+  head?: string
+  bare?: boolean
+  locked?: boolean
+}
+
+/** Parse `git worktree list --porcelain` output. */
+export function parseWorktreeList(output: string): GitWorktreeEntry[] {
+  const entries: GitWorktreeEntry[] = []
+  let current: GitWorktreeEntry | undefined
+  for (const line of output.split("\n")) {
+    if (line.startsWith("worktree ")) {
+      if (current) entries.push(current)
+      current = { directory: line.slice("worktree ".length).trim() }
+    } else if (!current) {
+      continue
+    } else if (line.startsWith("branch ")) {
+      current.branch = line.slice("branch refs/heads/".length).trim()
+    } else if (line.startsWith("HEAD ")) {
+      current.head = line.slice("HEAD ".length).trim()
+    } else if (line === "bare") {
+      current.bare = true
+    } else if (line.startsWith("locked")) {
+      // Real git emits `locked` or `locked <reason>`.
+      current.locked = true
+    }
+  }
+  if (current) entries.push(current)
+  return entries
+}
+
+/** Convert Session time fields (epoch, ISO, or Date-like) to epoch ms. */
+export function toEpochMs(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return value
+  if (typeof value === "string") {
+    const asNumber = Number(value)
+    if (Number.isFinite(asNumber) && value.trim() !== "") return asNumber
+    const parsed = Date.parse(value)
+    if (!Number.isNaN(parsed)) return parsed
+    return undefined
+  }
+  if (
+    value &&
+    typeof value === "object" &&
+    "getTime" in value &&
+    typeof (value as { getTime?: unknown }).getTime === "function"
+  ) {
+    const ms = (value as { getTime: () => unknown }).getTime()
+    if (typeof ms === "number" && Number.isFinite(ms)) return ms
+  }
+  return undefined
+}
+
+interface CachedGhFacts {
+  key: string
+  github: GithubFacts | "unknown"
+  fetchedAt: number
+}
+
+const GIT_ENVIRONMENT_EXCLUSIONS = [":(exclude).zvec-grep", ":(exclude).serena"]
+
+export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
+  const {
+    project,
+    canonicalDirectory,
+    policy,
+    log = (message: string) => console.error(message),
+    logMetric = () => {},
+  } = options
+  const runGit = options.runGit || defaultRunGit
+  const runGh = options.runGh || defaultRunGh
+  const runPs = options.runPs || defaultRunPs
+  const getSession = options.getSession
+  const loadSessions = options.loadSessions
+  const saveSessions = options.saveSessions
+  const refreshWorktrees = options.refreshWorktrees || (async () => {})
+  const realpath = options.realpath || ((target: string) => import("node:fs/promises").then((fs) => fs.realpath(target)))
+  const now = options.now || (() => Date.now())
+  const lockStaleMs = options.lockStaleMs ?? DEFAULT_LOCK_STALE_MS
+  const minEvaluationIntervalMs = options.minEvaluationIntervalMs ?? MIN_EVALUATION_INTERVAL_MS
+  const apply = policy.apply === true
+  const windowMs = (policy.recentSessionWindowHours ?? DEFAULT_RECENT_SESSION_WINDOW_HOURS) * 3600_000
+  const trashRetentionMs = (policy.trashRetentionDays ?? DEFAULT_TRASH_RETENTION_DAYS) * 86_400_000
+  const reconcileIntervalMs =
+    (policy.reconcileIntervalMinutes ?? DEFAULT_RECONCILE_INTERVAL_MINUTES) * 60_000
+  const lockDirectory =
+    options.lockDirectory ||
+    path.join(process.env["HOME"] || homedir(), ".engram", "locks")
+  const lockPath = path.join(lockDirectory, `worktree-cleanup-${project.replace(/[^a-z0-9-]/gi, "-")}.lock`)
+
+  const cache = new Map<string, CachedGhFacts>()
+  let lastEvaluationAtMs = 0
+  let consecutiveGhFailures = 0
+  let scheduledTimer: ReturnType<typeof setTimeout> | undefined
+  let reconcileTimer: ReturnType<typeof setInterval> | undefined
+  let pending = false
+  let disposed = false
+
+  // -- lock --------------------------------------------------------------
+  async function acquireLock(): Promise<{ held: boolean; release: () => Promise<void> }> {
+    const noLock = { held: false, release: async () => {} }
+    await mkdir(lockDirectory, { recursive: true })
+    const record: LockRecord = { pid: process.pid, startedAt: await readProcessStart(process.pid, runPs).catch(() => undefined) || "" }
+    const write = async () => writeFile(lockPath, `${JSON.stringify(record)}\n`, { flag: "wx" })
+    const ownLock = {
+      held: true,
+      release: async () => {
+        await rm(lockPath, { force: true })
+      },
+    }
+    try {
+      await write()
+      return ownLock
+    } catch {
+      // Lock exists: steal exactly when stale AND (pid dead OR start
+      // mismatch). A live PID with a matching start time never loses it.
+      let existing: LockRecord | undefined
+      let mtimeMs = 0
+      try {
+        const [raw, stats] = await Promise.all([
+          (await import("node:fs/promises")).readFile(lockPath, "utf8"),
+          stat(lockPath),
+        ])
+        existing = JSON.parse(raw) as LockRecord
+        mtimeMs = stats.mtimeMs
+      } catch {
+        existing = undefined
+      }
+      const mtimeAgeMs = now() - mtimeMs
+      if (existing && typeof existing.pid === "number") {
+        let pidDead = false
+        try {
+          process.kill(existing.pid, 0)
+        } catch {
+          pidDead = true
+        }
+        const currentStart = await readProcessStart(existing.pid, runPs).catch(() => undefined)
+        const startMismatch = existing.startedAt ? currentStart !== existing.startedAt : undefined
+        if (mtimeAgeMs >= lockStaleMs && (pidDead || startMismatch === true)) {
+          await rm(lockPath, { force: true })
+          try {
+            await write()
+            log(
+              `[engram-plugin] worktree-cleanup stole stale lock ${lockPath} ` +
+                `(pid ${existing.pid} dead=${pidDead} reused=${startMismatch === true})`,
+            )
+            return ownLock
+          } catch {
+            return noLock
+          }
+        }
+        if (mtimeAgeMs >= lockStaleMs) {
+          logMetric({
+            kind: "worktree_cleanup_lock_held",
+            ts: new Date().toISOString(),
+            lockPath,
+            holderPid: existing.pid,
+            mtimeAgeMs,
+          })
+          log(
+            `[engram-plugin] worktree-cleanup skipped evaluation: lock held by live pid ${existing.pid}`,
+          )
+        }
+        return noLock
+      }
+      // Unreadable or malformed lock: staleness decides.
+      if (mtimeAgeMs >= lockStaleMs) {
+        await rm(lockPath, { force: true })
+        try {
+          await write()
+          return ownLock
+        } catch {
+          return noLock
+        }
+      }
+      return noLock
+    }
+  }
+
+  // -- helpers -----------------------------------------------------------
+  const sessionIndex = new Map<string, StoredSession>()
+  let sessionIndexLoaded = false
+
+  async function ensureSessionIndex(): Promise<void> {
+    if (sessionIndexLoaded || !loadSessions) return
+    sessionIndexLoaded = true
+    try {
+      const loaded = await loadSessions()
+      if (loaded && typeof loaded === "object") {
+        for (const [id, entry] of Object.entries(loaded)) {
+          if (entry && typeof entry === "object" && typeof entry.directory === "string") {
+            sessionIndex.set(id, {
+              directory: entry.directory,
+              updatedAtMs: typeof entry.updatedAtMs === "number" ? entry.updatedAtMs : undefined,
+              status: typeof entry.status === "string" ? entry.status : undefined,
+            })
+          }
+        }
+      }
+    } catch {
+      /* unreadable index: start empty; unknown sessions do not block */
+    }
+  }
+
+  function persistSessionIndex(): void {
+    if (!saveSessions) return
+    const state: Record<string, StoredSession> = {}
+    for (const [id, entry] of sessionIndex) state[id] = entry
+    void saveSessions(state).catch(() => {})
+  }
+
+  function pruneSessionIndex(): void {
+    for (const [id, entry] of sessionIndex) {
+      const running = entry.status === "busy" || entry.status === "retry"
+      if (running) continue
+      if (entry.updatedAtMs !== undefined && now() - entry.updatedAtMs >= windowMs) {
+        sessionIndex.delete(id)
+      }
+    }
+  }
+
+  /**
+   * Record a session from a session event. Liveness is event-driven because
+   * OpenCode's plugin session domain exposes no enumeration API: sessions
+   * that never emit an event after cleanup is enabled are untracked and do
+   * not block removal (documented residual; the dirty/landing gates and
+   * trash recovery carry the safety margin).
+   */
+  async function observeSession(sessionID: string, status?: string): Promise<void> {
+    if (!sessionID || !getSession) return
+    await ensureSessionIndex()
+    let info: { directory: string; updatedAtMs: number | undefined } | undefined
+    try {
+      info = await getSession(sessionID)
+    } catch {
+      info = undefined
+    }
+    const existing = sessionIndex.get(sessionID)
+    const directory = info?.directory || existing?.directory
+    if (!directory) return
+    sessionIndex.set(sessionID, {
+      directory,
+      updatedAtMs: info?.updatedAtMs ?? existing?.updatedAtMs,
+      status: status ?? existing?.status,
+    })
+    pruneSessionIndex()
+    persistSessionIndex()
+  }
+
+  function isLiveSession(session: StoredSession, candidateReal: string, sessionReal: string): boolean {
+    // Liveness: running (busy/retry) while its last update is still inside
+    // the recency window (a stale busy marker from a missed terminal event
+    // must not block forever), or active within the window. Unknown recency
+    // fails closed. Path containment only matters for live-ish sessions: a
+    // session in (or containing) the candidate.
+    const recent = session.updatedAtMs !== undefined && now() - session.updatedAtMs < windowMs
+    const running = (session.status === "busy" || session.status === "retry") && (recent || session.updatedAtMs === undefined)
+    if (!running && !recent && session.updatedAtMs !== undefined) return false
+    return isPathInside(candidateReal, sessionReal) || isPathInside(sessionReal, candidateReal)
+  }
+
+  /** Dirty semantics: true when tracked content differs; undefined on failure. */
+  async function gitIsDirty(directory: string): Promise<boolean | undefined> {
+    const result = await runGit(
+      ["status", "--porcelain", "-z", "--untracked-files=normal", "--", ":(top)", ...GIT_ENVIRONMENT_EXCLUSIONS],
+      directory,
+    )
+    if (!result.ok) return undefined
+    return result.stdout.replace(/\0/g, "").trim() !== ""
+  }
+
+  async function commitsRemoteReachable(branch: string, directory: string): Promise<boolean | undefined> {
+    const result = await runGit(["rev-list", "--count", `${branch}`, "--not", "--remotes", "--"], directory)
+    if (!result.ok) return undefined
+    const count = Number(result.stdout.trim())
+    return Number.isFinite(count) ? count === 0 : undefined
+  }
+
+  async function resolveRepoSlug(): Promise<string | undefined> {
+    const result = await runGit(["remote", "get-url", "origin"], canonicalDirectory)
+    if (!result.ok) return undefined
+    const url = result.stdout.trim()
+    const match = /github\.com[/:]([^/\s]+)\/([^\s./]+?)(?:\.git)?$/i.exec(url)
+    return match ? `${match[1]}/${match[2]}` : undefined
+  }
+
+  async function liveSessionFor(candidateReal: string): Promise<boolean> {
+    for (const session of sessionIndex.values()) {
+      if (!session.directory || !session.directory.trim()) continue
+      let sessionReal = path.resolve(session.directory)
+      try {
+        sessionReal = await realpath(sessionReal)
+      } catch {
+        /* unresolvable session directory: fall back to the resolved path */
+      }
+      if (isLiveSession(session, candidateReal, sessionReal)) return true
+    }
+    return false
+  }
+
+  async function buildGitCandidate(
+    entry: GitWorktreeEntry,
+    canonicalReal: string,
+    repo: string | undefined,
+  ): Promise<WorktreeCandidate | undefined> {
+    let candidateReal = entry.directory
+    try {
+      candidateReal = await realpath(entry.directory)
+    } catch {
+      return undefined
+    }
+    const branch = entry.branch
+    const headSha = entry.head
+    const parsed = branch ? parseIssueOrPrNumber(branch) : undefined
+    const dirty = await gitIsDirty(entry.directory)
+    const reachable = branch ? await commitsRemoteReachable(branch, entry.directory) : undefined
+    // Anti-storm cache: gh facts keyed by local facts, reused inside their
+    // own TTL so unchanged candidates cost no gh subprocess.
+    const localKey = `${branch}|${headSha}|${dirty}`
+    const cached = cache.get(localKey)
+    let github: GithubFacts | "unknown"
+    if (cached && now() - cached.fetchedAt < GH_FACTS_TTL_MS) {
+      github = cached.github
+    } else if (repo && branch) {
+      github = await fetchGithubFacts({ runGh, repo, branch, parsed })
+      cache.set(localKey, { key: localKey, github, fetchedAt: now() })
+    } else {
+      github = "unknown"
+    }
+    if (github !== "unknown" && github.error !== undefined) {
+      consecutiveGhFailures += 1
+      logMetric({
+        kind: "worktree_cleanup_gh_error",
+        ts: new Date().toISOString(),
+        directory: entry.directory,
+        message: github.error,
+        consecutiveFailures: consecutiveGhFailures,
+      })
+    } else if (github !== "unknown") {
+      consecutiveGhFailures = 0
+    }
+    return {
+      directory: entry.directory,
+      kind: "git",
+      isCanonical: candidateReal === canonicalReal,
+      isBare: false,
+      isLocked: entry.locked === true,
+      branch,
+      headSha,
+      dirty,
+      commitsRemoteReachable: reachable,
+      github,
+      parsed,
+      liveSession: await liveSessionFor(candidateReal),
+      insideConfiguredPool: false,
+      removeForeignRepositories: false,
+    }
+  }
+
+  // -- pool scan ---------------------------------------------------------
+  const poolReals: string[] = []
+  async function scanPools(
+    knownGitPaths: Set<string>,
+    canonicalReal: string,
+  ): Promise<WorktreeCandidate[]> {
+    const candidates: WorktreeCandidate[] = []
+    for (const pool of policy.poolDirectories || []) {
+      let poolReal: string
+      try {
+        poolReal = await realpath(pool)
+      } catch {
+        continue
+      }
+      poolReals.push(poolReal)
+      const trashReal = path.join(poolReal, TRASH_DIRECTORY_NAME)
+      let entries: string[]
+      try {
+        entries = await readdir(poolReal)
+      } catch {
+        continue
+      }
+      for (const name of entries) {
+        if (name === TRASH_DIRECTORY_NAME) continue
+        const entryPath = path.join(poolReal, name)
+        let entryReal: string
+        try {
+          entryReal = await realpath(entryPath)
+        } catch {
+          continue
+        }
+        if (isPathInside(trashReal, entryReal)) continue
+        if (!isPathInside(poolReal, entryReal) || entryReal === poolReal) continue
+        if (knownGitPaths.has(entryReal) || entryReal === canonicalReal) continue
+        const hasGit = await (async () => {
+          try {
+            await stat(path.join(entryReal, ".git"))
+            return true
+          } catch {
+            return false
+          }
+        })()
+        const liveSession = await liveSessionFor(entryReal)
+        if (!hasGit) {
+          candidates.push({
+            directory: entryReal,
+            kind: "nongit",
+            isCanonical: false,
+            isBare: false,
+            isLocked: false,
+            liveSession,
+            insideConfiguredPool: true,
+            removeForeignRepositories: false,
+          })
+          continue
+        }
+        // A .git entry that is not a registered worktree of this repository.
+        // Fail closed: same-repo orphans and unresolvable repositories stay
+        // (plan row 13); only a provably different common dir is a foreign
+        // clone (row 12).
+        const commonDirResult = await runGit(["rev-parse", "--git-common-dir"], entryReal)
+        let sameRepo = false
+        let foreign = false
+        if (commonDirResult.ok) {
+          const commonDir = commonDirResult.stdout.trim()
+          const absolute = path.isAbsolute(commonDir) ? commonDir : path.resolve(entryReal, commonDir)
+          let commonReal: string
+          try {
+            commonReal = await realpath(absolute)
+          } catch {
+            commonReal = absolute
+          }
+          if (commonDir !== "") {
+            sameRepo = await sameCommonDir(commonReal)
+            foreign = !sameRepo
+          }
+        }
+        if (sameRepo || !foreign) {
+          candidates.push({
+            directory: entryReal,
+            kind: "git",
+            isCanonical: false,
+            isBare: false,
+            isLocked: false,
+            liveSession,
+            insideConfiguredPool: true,
+            removeForeignRepositories: false,
+            github: "unknown",
+          })
+          continue
+        }
+        const dirty = await gitIsDirty(entryReal)
+        candidates.push({
+          directory: entryReal,
+          kind: "foreign",
+          isCanonical: false,
+          isBare: false,
+          isLocked: false,
+          dirty,
+          liveSession,
+          insideConfiguredPool: true,
+          removeForeignRepositories: policy.removeForeignRepositories === true,
+        })
+      }
+    }
+    return candidates
+  }
+
+  let canonicalCommonDir: string | undefined
+  async function sameCommonDir(commonReal: string): Promise<boolean> {
+    if (!canonicalCommonDir) {
+      const result = await runGit(["rev-parse", "--git-common-dir"], canonicalDirectory)
+      if (!result.ok) return false
+      const raw = result.stdout.trim()
+      canonicalCommonDir = path.isAbsolute(raw) ? raw : path.resolve(canonicalDirectory, raw)
+    }
+    return commonReal === canonicalCommonDir
+  }
+
+  // -- trash -------------------------------------------------------------
+  async function trashEntry(candidate: WorktreeCandidate): Promise<boolean> {
+    const pool = poolReals.find((p) => isPathInside(p, candidate.directory))
+    if (!pool) return false
+    const trashDir = path.join(pool, TRASH_DIRECTORY_NAME)
+    await mkdir(trashDir, { recursive: true })
+    const name = `${now()}-${path.basename(candidate.directory)}`
+    const target = path.join(trashDir, name)
+    await rename(candidate.directory, target)
+    log(`[engram-plugin] worktree-cleanup trashed ${candidate.directory} -> ${target}`)
+    return true
+  }
+
+  /**
+   * Trash entries eligible for purge: past retention by name age AND
+   * realpath-contained in the trash directory (a symlink that resolves
+   * outside is never purgeable). Shared by the purge and the dry-run count
+   * so the report never promises destruction apply would not perform.
+   */
+  async function listPurgeableTrash(): Promise<string[]> {
+    const purgeable: string[] = []
+    for (const pool of policy.poolDirectories || []) {
+      let trashDir: string
+      try {
+        const poolReal = await realpath(pool)
+        trashDir = await realpath(path.join(poolReal, TRASH_DIRECTORY_NAME))
+      } catch {
+        continue
+      }
+      let entries: string[]
+      try {
+        entries = await readdir(trashDir)
+      } catch {
+        continue
+      }
+      for (const name of entries) {
+        const ageMs = parseTrashEntryAgeMs(name)
+        if (ageMs === undefined) continue // unparseable: keep (fail closed)
+        if (now() - ageMs < trashRetentionMs) continue
+        const target = path.join(trashDir, name)
+        let targetReal: string
+        try {
+          targetReal = await realpath(target)
+        } catch {
+          continue
+        }
+        if (!isPathInside(trashDir, targetReal) || targetReal === trashDir) continue
+        purgeable.push(targetReal)
+      }
+    }
+    return purgeable
+  }
+
+  async function purgeTrash(): Promise<void> {
+    for (const targetReal of await listPurgeableTrash()) {
+      await rm(targetReal, { recursive: true, force: true })
+      log(`[engram-plugin] worktree-cleanup purged trash entry ${targetReal}`)
+    }
+  }
+
+  /** Count trash entries past retention without deleting them (dry-run). */
+  async function countExpiredTrash(): Promise<number> {
+    return (await listPurgeableTrash()).length
+  }
+
+  // -- evaluation ---------------------------------------------------------
+  /** Heartbeat: a live holder refreshes the lock mtime after each candidate. */
+  async function refreshLockMtime(): Promise<void> {
+    try {
+      const stamp = new Date(now())
+      await utimes(lockPath, stamp, stamp)
+    } catch {
+      /* best effort: the steal logic still protects a live PID */
+    }
+  }
+
+  async function evaluate(reason: string): Promise<void> {
+    if (disposed) return
+    const current = now()
+    if (current - lastEvaluationAtMs < minEvaluationIntervalMs) return
+    lastEvaluationAtMs = current
+    const acquired = await acquireLock()
+    if (!acquired.held) return
+    const release = acquired.release
+    try {
+      await ensureSessionIndex()
+      pruneSessionIndex()
+      const [worktreeList, repo] = await Promise.all([
+        runGit(["worktree", "list", "--porcelain"], canonicalDirectory),
+        resolveRepoSlug(),
+      ])
+      const entries = parseWorktreeList(worktreeList.stdout)
+      const canonicalReal = await realpath(canonicalDirectory).catch(() => path.resolve(canonicalDirectory))
+      poolReals.length = 0
+      for (const pool of policy.poolDirectories || []) {
+        try {
+          poolReals.push(await realpath(pool))
+        } catch {
+          /* missing pool directory: nothing to scan */
+        }
+      }
+      const knownGitPaths = new Set<string>()
+      for (const entry of entries) {
+        try {
+          knownGitPaths.add(await realpath(entry.directory))
+        } catch {
+          knownGitPaths.add(path.resolve(entry.directory))
+        }
+      }
+      const decisions: Array<{ candidate: WorktreeCandidate; decision: CleanupDecision }> = []
+      for (const entry of entries) {
+        if (entry.bare) {
+          decisions.push({
+            candidate: {
+              directory: entry.directory,
+              kind: "git",
+              isCanonical: false,
+              isBare: true,
+              isLocked: false,
+              liveSession: false,
+              insideConfiguredPool: false,
+              removeForeignRepositories: false,
+            },
+            decision: keep("bare repository"),
+          })
+          continue
+        }
+        const candidate = await buildGitCandidate(entry, canonicalReal, repo)
+        await refreshLockMtime()
+        if (!candidate) continue
+        decisions.push({ candidate, decision: decideWorktreeRemoval(candidate) })
+      }
+      for (const candidate of await scanPools(knownGitPaths, canonicalReal)) {
+        await refreshLockMtime()
+        decisions.push({ candidate, decision: decideWorktreeRemoval(candidate) })
+      }
+
+      let removals = 0
+      for (const { candidate, decision } of decisions) {
+        await refreshLockMtime()
+        if (decision.action === "keep") continue
+        if (!apply) {
+          log(
+            `[engram-plugin] worktree-cleanup would ${decision.action} ${candidate.directory} ` +
+              `(${decision.reason}); enable worktreeCleanup.apply to act`,
+          )
+          continue
+        }
+        // Consume-time re-verification: the full gate re-runs immediately
+        // before the removal, with fresh fetchers and session facts.
+        const reverified = await reverify(candidate, repo)
+        if (!reverified || reverified.action !== decision.action) {
+          log(
+            `[engram-plugin] worktree-cleanup kept ${candidate.directory}: ` +
+              `state changed during evaluation (${reverified ? reverified.reason : "re-verification failed"})`,
+          )
+          continue
+        }
+        if (decision.action === "remove") {
+          const removed = await runGit(["worktree", "remove", candidate.directory], canonicalDirectory)
+          if (removed.ok) {
+            removals += 1
+            await refreshWorktrees()
+            log(`[engram-plugin] worktree-cleanup removed worktree ${candidate.directory} (${decision.reason})`)
+          } else {
+            log(
+              `[engram-plugin] worktree-cleanup failed to remove ${candidate.directory}: ` +
+                `${removed.stderr.trim() || "git worktree remove failed"}`,
+            )
+          }
+        } else {
+          const trashed = await trashEntry(candidate).catch(() => false)
+          if (!trashed) {
+            log(`[engram-plugin] worktree-cleanup failed to trash ${candidate.directory}`)
+          }
+        }
+      }
+      if (removals > 0) {
+        log(`[engram-plugin] worktree-cleanup removed ${removals} worktree(s) in ${reason} pass`)
+      }
+      // Purging trash is destructive too: report-only unless apply is set.
+      if (apply) {
+        await purgeTrash()
+      } else {
+        const expired = await countExpiredTrash()
+        if (expired > 0) {
+          log(
+            `[engram-plugin] worktree-cleanup would purge ${expired} expired trash entr` +
+              `${expired === 1 ? "y" : "ies"}; enable worktreeCleanup.apply to act`,
+          )
+        }
+      }
+    } finally {
+      await release()
+    }
+    log(`[engram-plugin] worktree-cleanup evaluation finished (${reason})`)
+  }
+
+  async function reverify(
+    candidate: WorktreeCandidate,
+    repo: string | undefined,
+  ): Promise<CleanupDecision | undefined> {
+    let candidateReal: string
+    try {
+      candidateReal = await realpath(candidate.directory)
+    } catch {
+      return undefined
+    }
+    const liveSession = await liveSessionFor(candidateReal)
+    if (candidate.kind === "nongit") {
+      const fresh: WorktreeCandidate = { ...candidate, liveSession }
+      return decideWorktreeRemoval(fresh)
+    }
+    const dirty = await gitIsDirty(candidate.directory)
+    if (candidate.kind === "foreign") {
+      return decideWorktreeRemoval({ ...candidate, dirty, liveSession })
+    }
+    // Re-read HEAD and branch from the worktree itself: the decision-pass
+    // values can be minutes stale after gh subprocess waits, and a stale
+    // headSha could match a merged PR's headRefOid even though a newer
+    // commit never landed.
+    const headSha = (await runGit(["rev-parse", "HEAD"], candidate.directory)).stdout.trim() || undefined
+    const branchInfo = await runGit(["rev-parse", "--abbrev-ref", "HEAD"], candidate.directory)
+    const branch = branchInfo.stdout.trim() === "HEAD" ? undefined : branchInfo.stdout.trim() || undefined
+    const parsed = branch ? parseIssueOrPrNumber(branch) : undefined
+    const github = repo && branch ? await fetchGithubFacts({ runGh, repo, branch, parsed }) : "unknown"
+    const reachable = branch ? await commitsRemoteReachable(branch, candidate.directory) : undefined
+    const locked = await isWorktreeLocked(candidate.directory)
+    return decideWorktreeRemoval({
+      ...candidate,
+      dirty,
+      liveSession,
+      // Note: a worktree locked between decision and removal is kept here;
+      // `git worktree remove` (never --force) would also refuse it, but the
+      // symmetric gate keeps the report honest.
+      isLocked: locked === undefined ? candidate.isLocked : locked,
+      branch,
+      headSha,
+      github,
+      commitsRemoteReachable: reachable,
+      parsed,
+    })
+  }
+
+  /**
+   * Whether the worktree is locked, via the admin `locked` file. Reading the
+   * marker directly keeps the check cheap for consume-time re-verification;
+   * undefined when it cannot be determined (fail closed by the caller).
+   */
+  async function isWorktreeLocked(directory: string): Promise<boolean | undefined> {
+    const gitdirResult = await runGit(["rev-parse", "--git-dir"], directory)
+    if (!gitdirResult.ok) return undefined
+    const gitdir = gitdirResult.stdout.trim()
+    if (!gitdir) return undefined
+    const admin = path.isAbsolute(gitdir) ? gitdir : path.resolve(directory, gitdir)
+    try {
+      await stat(path.join(admin, "locked"))
+      return true
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === "ENOENT") return false
+      return undefined
+    }
+  }
+
+  // -- triggers -----------------------------------------------------------
+  function schedule(reason: string): void {
+    if (disposed || pending) return
+    pending = true
+    if (scheduledTimer) clearTimeout(scheduledTimer)
+    scheduledTimer = setTimeout(() => {
+      pending = false
+      scheduledTimer = undefined
+      void evaluate(reason).catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error)
+        log(`[engram-plugin] worktree-cleanup evaluation failed: ${message}`)
+      })
+    }, DEBOUNCE_MS)
+  }
+
+  function start(): void {
+    reconcileTimer = setInterval(() => schedule("periodic-reconcile"), reconcileIntervalMs)
+    schedule("startup")
+  }
+
+  function dispose(): void {
+    disposed = true
+    if (scheduledTimer) clearTimeout(scheduledTimer)
+    if (reconcileTimer) clearInterval(reconcileTimer)
+    cache.clear()
+  }
+
+  return {
+    evaluate,
+    schedule,
+    start,
+    dispose,
+    observeSession,
+    lockPath,
+  }
+}

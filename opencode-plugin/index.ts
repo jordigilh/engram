@@ -40,6 +40,11 @@ import {
   buildProbedNudge,
 } from "./probe"
 import {
+  createWorktreeCleaner,
+  shouldCleanupWorktrees,
+  toEpochMs,
+} from "./worktree-cleanup"
+import {
   buildNudgeEvent,
   buildEngramToolUseEvent,
   isEngramTool,
@@ -293,6 +298,8 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
   const logMetric = makeLogMetric()
   type WorktreeIndexer = ReturnType<typeof createWorktreeIndexer>
   let worktreeIndexer: WorktreeIndexer | undefined
+  type WorktreeCleaner = ReturnType<typeof createWorktreeCleaner>
+  let worktreeCleaner: WorktreeCleaner | undefined
 
   logProjectLine(identity, directory)
 
@@ -472,6 +479,44 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
   // background; prompt admission waits for the current root when gated.
   if (worktreeIndexer) void worktreeIndexer.refresh()
 
+  // Stale-worktree cleanup (#356): only the canonical checkout's plugin
+  // instance evaluates, so sibling sessions never race a second evaluator.
+  // Report-only unless the deployment policy sets apply: true.
+  const cleanupPolicy = options.worktreeCleanup || {}
+  const cleanupEnabled = shouldCleanupWorktrees(identity.project, cleanupPolicy)
+    || shouldCleanupWorktrees(canonicalIdentity.project, cleanupPolicy)
+  const cleanupProjectID = ctx.location.project?.id
+  if (cleanupEnabled && cleanupProjectID && path.resolve(directory) === canonicalDirectory) {
+    const sessionStoreKey = "engram.worktreeCleanup.sessions"
+    worktreeCleaner = createWorktreeCleaner({
+      project: identity.project,
+      canonicalDirectory,
+      policy: cleanupPolicy,
+      log: (message) => console.error(message),
+      logMetric: (event) => logMetric(event as never),
+      // OpenCode's plugin session domain has no enumeration API, so session
+      // liveness is event-driven: every session event resolves the session
+      // through get() and is recorded in a persisted index (plugin storage).
+      getSession: async (sessionID) => {
+        const session = await ctx.session.get({ sessionID })
+        const updated = (session as unknown as { time?: { updated?: unknown } }).time?.updated
+        return {
+          directory: session.location?.directory ?? "",
+          updatedAtMs: toEpochMs(updated),
+        }
+      },
+      loadSessions: async () => {
+        const stored = await ctx.storage.get(sessionStoreKey)
+        return stored && typeof stored === "object" ? (stored as Record<string, never>) : undefined
+      },
+      saveSessions: async (state) => {
+        await ctx.storage.set(sessionStoreKey, state as never)
+      },
+      refreshWorktrees: () => ctx.worktree.refresh({ projectID: cleanupProjectID }),
+    })
+    worktreeCleaner.start()
+  }
+
   // Post-compaction observer: low-risk, never blocks.
   const controller = new AbortController()
   void (async () => {
@@ -485,6 +530,23 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
             console.error(`[engram-plugin] worktree indexer event failed: ${message}`)
           })
         }
+        if ((type === "session.idle" || type === "worktree.updated") && worktreeCleaner) {
+          worktreeCleaner.schedule(type)
+        }
+        if (worktreeCleaner && (type === "session.idle" || type === "session.status" || type === "session.created" || type === "session.moved")) {
+          const sessionID = readV2SessionID(event)
+          if (sessionID) {
+            const bag = (event as { properties?: Record<string, unknown>; data?: Record<string, unknown> })
+            const statusInfo = (bag.properties?.["status"] ?? bag.data?.["status"]) as { type?: unknown } | undefined
+            const status =
+              type === "session.idle"
+                ? "idle"
+                : typeof statusInfo?.type === "string"
+                  ? statusInfo.type
+                  : undefined
+            void worktreeCleaner.observeSession(sessionID, status).catch(() => {})
+          }
+        }
         const line = buildCompactedLog(type, readV2SessionID(event))
         if (line) console.error(line)
       }
@@ -496,6 +558,7 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
   return () => {
     controller.abort()
     worktreeIndexer?.dispose()
+    worktreeCleaner?.dispose()
     readySessions.clear()
     pendingSessionReadiness.clear()
   }

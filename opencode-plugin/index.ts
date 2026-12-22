@@ -537,12 +537,18 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
     const sessionStoreKey = `${sessionStorePrefix}${process.pid}`
     // Cross-route protection: a candidate branch may map to a different
     // gateway route than this project (release routes, sibling mappings);
-    // such a worktree is only cleaned when THAT route opted in.
+    // such a worktree is only cleaned when THAT route opted in. Resolution
+    // mirrors the plugin's real routing (resolveEngramState): repository
+    // mappings are resolved from the canonical remotes so deployment
+    // `repositories.directories`/`remotes` overlays cannot diverge.
+    const routeBasename = repositoryDirectoryBasename(canonicalDirectory)
+    const routeRemotes = await detectRemotes(canonicalDirectory)
+    const routeOptions = resolveRepositoryOptions(routeBasename, routeRemotes, options)
     const resolveRouteForBranch = (branch: string): string => {
       const resolved = deriveIdentity({
-        directoryBasename: repositoryDirectoryBasename(canonicalDirectory),
+        directoryBasename: routeBasename,
         branch,
-        options,
+        options: routeOptions,
       })
       return resolved.project
     }
@@ -568,7 +574,9 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
         }
       },
       loadSessionStores: async () => {
-        // Follow the scan cursor so no instance's store is missed.
+        // Follow the scan cursor so no instance's store is missed, and
+        // prune keys whose owning PID is provably dead so plugin storage
+        // cannot grow without bound across restarts.
         const stores: Array<Record<string, StoredSession>> = []
         let after: string | undefined = undefined
         for (let page = 0; page < 100; page += 1) {
@@ -578,6 +586,19 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
             limit: 100,
           })
           for (const entry of scanned.entries) {
+            const pid = Number(entry.key.slice(sessionStorePrefix.length))
+            if (Number.isInteger(pid) && pid !== process.pid) {
+              try {
+                process.kill(pid, 0)
+              } catch (error) {
+                if ((error as NodeJS.ErrnoException).code === "ESRCH") {
+                  // Confirmed dead instance: drop its store. EPERM means
+                  // the process exists; keep its entries.
+                  await ctx.storage.remove(entry.key)
+                  continue
+                }
+              }
+            }
             if (entry.value && typeof entry.value === "object") {
               stores.push(entry.value as Record<string, StoredSession>)
             }

@@ -268,13 +268,12 @@ function mergeRecord<T extends JsonObject>(base: T | undefined, override: T | un
   return merged
 }
 
-/** Shallow per-key merge shared by every nested policy block. */
-function mergeShallow<T extends Record<string, unknown>>(
-  configured: T | undefined,
-  explicit: T | undefined,
-): T | undefined {
+/** Shallow per-key merge shared by every nested policy block. `T extends
+ * object` (not `Record<string, unknown>`): interfaces lack implicit index
+ * signatures, so they are not assignable to Record types. */
+function mergeShallow<T extends object>(configured: T | undefined, explicit: T | undefined): T | undefined {
   if (!configured && !explicit) return undefined
-  return { ...(configured || {}), ...(explicit || {}) }
+  return { ...(configured || {}), ...(explicit || {}) } as T
 }
 
 function mergeWorktreeIndex(

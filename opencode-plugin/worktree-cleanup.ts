@@ -1158,17 +1158,23 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     const branch = entry.branch
     const headSha = entry.head
     const parsed = branch ? parseIssueOrPrNumber(branch) : undefined
-    // Cheapest gates first: the canonical checkout, detached HEADs, and
-    // unparseable branches are kept regardless of GitHub state, so no
-    // dirty/reachability/gh subprocess is spent on them. The keep reason
-    // states the actual cause instead of routing through the generic
-    // "GitHub state unavailable" gate.
-    if (candidateReal === canonicalReal || !branch || !parsed) {
+    // Cross-route protection: a branch mapping to a gateway route whose
+    // deployment policy did not opt into cleanup is kept. Computed before
+    // the early-return block so a non-opted route spends no gh subprocess.
+    const routeEnabled = isBranchRouteEnabled && branch ? isBranchRouteEnabled(branch) : true
+    // Cheapest gates first: the canonical checkout, detached HEADs,
+    // unparseable branches, and non-opted routes are kept regardless of
+    // GitHub state, so no dirty/reachability/gh subprocess is spent on them.
+    // The keep reason states the actual cause instead of routing through the
+    // generic "GitHub state unavailable" gate.
+    if (candidateReal === canonicalReal || !branch || !parsed || routeEnabled === false) {
       let reason: string
       if (candidateReal === canonicalReal) {
         reason = "canonical checkout"
       } else if (!branch) {
         reason = "detached HEAD or unresolvable branch"
+      } else if (routeEnabled === false) {
+        reason = "branch route did not opt into worktreeCleanup"
       } else {
         reason = "branch does not reference an issue or PR"
       }
@@ -1193,9 +1199,6 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     }
     const dirty = await gitIsDirty(entry.directory)
     const reachable = await commitsRemoteReachable(branch, entry.directory)
-    // Cross-route protection: a branch mapping to a gateway route whose
-    // deployment policy did not opt into cleanup is kept.
-    const routeEnabled = isBranchRouteEnabled ? isBranchRouteEnabled(branch) : true
     // Anti-storm cache: gh facts keyed by local facts, reused inside their
     // own TTL so unchanged candidates cost no gh subprocess.
     const localKey = `${branch}|${headSha}|${dirty}`
@@ -1582,27 +1585,35 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
 
   /** Heartbeat: a live holder refreshes the lock mtime after each candidate.
    * Returns false when the lock no longer belongs to this holder (a
-   * contender replaced it mid-evaluation), so the caller aborts before any
-   * further mutation — two evaluators must never act concurrently. */
+   * contender replaced it, or the lock is missing/unreadable mid-evaluation),
+   * so the caller aborts before any further mutation — two evaluators must
+   * never act concurrently. Ownership loss fails closed: a vanished or
+   * unparseable lock means this instance cannot prove it still holds it. */
   async function refreshLockMtime(): Promise<boolean> {
+    let currentRecord: Partial<LockRecord>
     try {
       const current = await readFile(lockPath, "utf8")
-      const currentRecord = JSON.parse(current) as Partial<LockRecord>
-      if (
-        !ownRecord ||
-        currentRecord.pid !== ownRecord.pid ||
-        currentRecord.startedAt !== ownRecord.startedAt
-      ) {
-        log("[engram-plugin] worktree-cleanup aborted evaluation: lock no longer belongs to this holder")
-        return false
-      }
+      currentRecord = JSON.parse(current) as Partial<LockRecord>
+    } catch {
+      // Missing or unparseable lock: ownership is unprovable. Fail closed.
+      log("[engram-plugin] worktree-cleanup aborted evaluation: lock missing or unreadable")
+      return false
+    }
+    if (
+      !ownRecord ||
+      currentRecord.pid !== ownRecord.pid ||
+      currentRecord.startedAt !== ownRecord.startedAt
+    ) {
+      log("[engram-plugin] worktree-cleanup aborted evaluation: lock no longer belongs to this holder")
+      return false
+    }
+    try {
       const stamp = new Date(now())
       await utimes(lockPath, stamp, stamp)
-      return true
     } catch {
-      /* best effort: the steal logic still protects a live PID */
-      return true
+      /* best effort: ownership was just proven by reading the record */
     }
+    return true
   }
 
   /**

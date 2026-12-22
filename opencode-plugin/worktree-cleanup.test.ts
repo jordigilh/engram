@@ -13,6 +13,7 @@ import {
   decideWorktreeRemoval,
   isPathInside,
   parseIssueOrPrNumber,
+  parsePorcelainZ,
   parseTrashEntryAgeMs,
   parseWorktreeList,
   shouldCleanupWorktrees,
@@ -375,6 +376,15 @@ describe("helpers", () => {
     const entries = parseWorktreeList("worktree /pool/x\nHEAD abc\nbranch refs/heads/x\nlocked some user reason\n")
     expect(entries[0]?.locked).toBe(true)
   })
+
+  test("parsePorcelainZ pairs rename continuations and keeps renames as dirt", () => {
+    const output = ["R  new-name.txt", "old-name.txt", "M  src/a.ts", "?? untracked.txt", ""].join("\0")
+    expect(parsePorcelainZ(output)).toEqual(["new-name.txt", "src/a.ts", "untracked.txt"])
+    expect(parsePorcelainZ("")).toEqual([])
+    // A rename whose target is plugin-owned still counts as dirt on the
+    // new path (the original path continuation is not misread).
+    expect(parsePorcelainZ(["R  .zvec-grep/idx", "src/idx", ""].join("\0"))).toEqual([".zvec-grep/idx"])
+  })
   test("toEpochMs", () => {
     expect(toEpochMs(1700000000000)).toBe(1700000000000)
     expect(toEpochMs("2026-12-22T00:00:00Z")).toBe(Date.parse("2026-12-22T00:00:00Z"))
@@ -396,6 +406,16 @@ describe("helpers", () => {
 
 function run(cmd: string, args: string[], cwd: string): string {
   return execFileSync(cmd, args, { cwd, encoding: "utf8" })
+}
+
+/** Real-git runGit used by tests that override only specific calls. */
+function execGit(args: string[], cwd: string): { ok: boolean; stdout: string; stderr: string } {
+  try {
+    return { ok: true, stdout: execFileSync("git", args, { cwd, encoding: "utf8" }), stderr: "" }
+  } catch (error) {
+    const failure = error as { stdout?: string; stderr?: string }
+    return { ok: false, stdout: String(failure.stdout ?? ""), stderr: String(failure.stderr ?? "") }
+  }
 }
 
 interface Harness {
@@ -828,6 +848,60 @@ describe("worktree cleaner lifecycle", () => {
     cleaner.dispose()
     expect(await pathExists(entry)).toBe(true)
     expect(harness.logs.some((line) => line.includes("would purge"))).toBe(true)
+  })
+
+  test("apply: removes a worktree whose only extra content is ignored files", async () => {
+    const dir = await harness.makeWorktree("376-ignored", "376-ignored-dirt")
+    // Commit a gitignore so node_modules content is ignored, not untracked.
+    await writeFile(path.join(dir, ".gitignore"), "node_modules/\n")
+    run("git", ["add", "."], dir)
+    run("git", ["commit", "-qm", "ignore node_modules"], dir)
+    await mkdir(path.join(dir, "node_modules", "pkg"), { recursive: true })
+    await writeFile(path.join(dir, "node_modules", "pkg", "m.js"), "x\n")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "376-ignored-dirt", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "20"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "376", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 376 }))
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    await cleaner.evaluate("test-ignored-dirt")
+    cleaner.dispose()
+    // Policy: ignored files do not block removal; --force is never used.
+    expect(await pathExists(dir)).toBe(false)
+  })
+
+  test("apply: keeps a bare repository inside a configured pool", async () => {
+    const bare = path.join(harness.pool, "bare-data.git")
+    run("git", ["init", "-q", "--bare", bare], harness.root)
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    await cleaner.evaluate("test-bare-pool")
+    cleaner.dispose()
+    expect(await pathExists(bare)).toBe(true)
+  })
+
+  test("apply: keeps pool entries when the canonical common dir cannot be resolved", async () => {
+    const foreign = path.join(harness.pool, "unresolvable-classification")
+    run("git", ["init", "-q", foreign], harness.root)
+    run("git", ["config", "user.email", "t@t"], foreign)
+    run("git", ["config", "user.name", "t"], foreign)
+    await writeFile(path.join(foreign, "app.txt"), "app\n")
+    run("git", ["add", "."], foreign)
+    run("git", ["commit", "-qm", "app"], foreign)
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true, removeForeignRepositories: true },
+      {
+        runGit: async (args, cwd) => {
+          // Fail only the canonical common-dir resolution; everything else
+          // delegates to the real git so classification proceeds.
+          if (args[0] === "rev-parse" && args[1] === "--git-common-dir" && cwd === harness.canonical) {
+            return { ok: false, stdout: "", stderr: "simulated failure" }
+          }
+          return execGit(args, cwd ?? harness.canonical)
+        },
+      },
+    )
+    await cleaner.evaluate("test-unresolvable-common-dir")
+    cleaner.dispose()
+    // Unknown classification fails closed: the entry is kept, not trashed.
+    expect(await pathExists(foreign)).toBe(true)
   })
 
   test("lock: refuses to steal from a live PID with matching start time", async () => {

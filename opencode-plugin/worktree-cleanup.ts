@@ -486,9 +486,32 @@ export function parseWorktreeList(output: string): GitWorktreeEntry[] {
   return entries
 }
 
+/**
+ * Parse `git status --porcelain -z` output into file paths. With `-z`, a
+ * rename record is two NUL-separated entries (`R  <newpath>` then the
+ * original path with no status prefix); the trailing continuation must be
+ * paired with its record so renames count as (tracked) dirt on the new path.
+ */
+export function parsePorcelainZ(output: string): string[] {
+  const tokens = output.split("\0").filter(Boolean)
+  const paths: string[] = []
+  for (const token of tokens) {
+    if (/^[A-Z?]{1,2} /.test(token)) {
+      paths.push(token.slice(3))
+    } else if (paths.length > 0) {
+      // Continuation of the previous rename record: the original path.
+      continue
+    } else {
+      // Bare path with no status prefix should not occur with -z; treat it
+      // as a path so it is never silently dropped.
+      paths.push(token)
+    }
+  }
+  return paths
+}
+
 /** Convert Session time fields (epoch, ISO, or Date-like) to epoch ms. */
-export function toEpochMs(value: unknown): number | undefined {
-  const normalize = (ms: number) => (ms < 1e12 ? ms * 1000 : ms)
+export function toEpochMs(value: unknown): number | undefined {  const normalize = (ms: number) => (ms < 1e12 ? ms * 1000 : ms)
   if (typeof value === "number" && Number.isFinite(value)) {
     // Second-precision timestamps normalize to milliseconds, matching
     // parseTrashEntryAgeMs; anything above 1e12 is already milliseconds.
@@ -786,8 +809,11 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     // observedAtMs), so it cannot block removal forever.
     if (recency === undefined) return false
     const recent = now() - recency < windowMs
-    const running = (session.status === "busy" || session.status === "retry") && recent
-    if (!running && !recent) return false
+    // `busy`/`retry` counts as running only while recent (running implies
+    // recent), so a stale busy marker from a missed terminal event cannot
+    // block forever.
+    if (!recent) return false
+    // A live session blocks when it is in (or contains) the candidate.
     return isPathInside(candidateReal, sessionReal) || isPathInside(sessionReal, candidateReal)
   }
 
@@ -862,8 +888,26 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     const branch = entry.branch
     const headSha = entry.head
     const parsed = branch ? parseIssueOrPrNumber(branch) : undefined
+    // Cheapest gates first: the canonical checkout, detached HEADs, and
+    // unparseable branches are kept by the decision matrix regardless of
+    // GitHub state, so no dirty/reachability/gh subprocess is spent on them.
+    if (candidateReal === canonicalReal || !branch || !parsed) {
+      return {
+        directory: entry.directory,
+        kind: "git",
+        isCanonical: candidateReal === canonicalReal,
+        isBare: false,
+        isLocked: entry.locked === true,
+        branch,
+        headSha,
+        liveSession: await liveSessionFor(candidateReal),
+        insideConfiguredPool: false,
+        removeForeignRepositories: false,
+        github: "unknown",
+      }
+    }
     const dirty = await gitIsDirty(entry.directory)
-    const reachable = branch ? await commitsRemoteReachable(branch, entry.directory) : undefined
+    const reachable = await commitsRemoteReachable(branch, entry.directory)
     // Anti-storm cache: gh facts keyed by local facts, reused inside their
     // own TTL so unchanged candidates cost no gh subprocess.
     const localKey = `${branch}|${headSha}|${dirty}`
@@ -944,6 +988,22 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         })()
         const liveSession = await liveSessionFor(entryReal)
         if (!hasGit) {
+          // A bare repository has no `.git` entry but is data, not an
+          // orphan shell: detect it and fail closed to keep.
+          const bareProbe = await runGit(["rev-parse", "--is-bare-repository"], entryReal)
+          if (bareProbe.ok && bareProbe.stdout.trim() === "true") {
+            candidates.push({
+              directory: entryReal,
+              kind: "git",
+              isCanonical: false,
+              isBare: true,
+              isLocked: false,
+              liveSession,
+              insideConfiguredPool: true,
+              removeForeignRepositories: false,
+            })
+            continue
+          }
           candidates.push({
             directory: entryReal,
             kind: "nongit",
@@ -961,7 +1021,6 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         // (plan row 13); only a provably different common dir is a foreign
         // clone (row 12).
         const commonDirResult = await runGit(["rev-parse", "--git-common-dir"], entryReal)
-        let sameRepo = false
         let foreign = false
         if (commonDirResult.ok) {
           const commonDir = commonDirResult.stdout.trim()
@@ -973,11 +1032,11 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
             commonReal = absolute
           }
           if (commonDir !== "") {
-            sameRepo = await sameCommonDir(commonReal)
-            foreign = !sameRepo
+            const comparison = await sameCommonDir(commonReal)
+            foreign = comparison === "different"
           }
         }
-        if (sameRepo || !foreign) {
+        if (!foreign) {
           candidates.push({
             directory: entryReal,
             kind: "git",
@@ -1009,19 +1068,28 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
   }
 
   let canonicalCommonDir: string | undefined
-  async function sameCommonDir(commonReal: string): Promise<boolean> {
-    if (!canonicalCommonDir) {
+  let canonicalCommonDirKnown = false
+  /**
+   * Tri-state same-repo comparison for pool entries: "same", "different", or
+   * "unknown" when either side cannot be resolved. Unknown fails closed —
+   * the caller keeps the entry — because misclassifying a same-repo orphan
+   * as a foreign clone would route it into the destructive trash path.
+   */
+  async function sameCommonDir(commonReal: string): Promise<"same" | "different" | "unknown"> {
+    if (!canonicalCommonDirKnown) {
       const result = await runGit(["rev-parse", "--git-common-dir"], canonicalDirectory)
-      if (!result.ok) return false
+      if (!result.ok) return "unknown"
       const raw = result.stdout.trim()
+      if (!raw) return "unknown"
       const absolute = path.isAbsolute(raw) ? raw : path.resolve(canonicalDirectory, raw)
       try {
         canonicalCommonDir = await realpath(absolute)
       } catch {
         canonicalCommonDir = absolute
       }
+      canonicalCommonDirKnown = true
     }
-    return commonReal === canonicalCommonDir
+    return commonReal === canonicalCommonDir ? "same" : "different"
   }
 
   // -- trash -------------------------------------------------------------
@@ -1102,34 +1170,34 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
 
   /**
    * Authoritative pre-removal cleanliness check for `git worktree remove`:
-   * untracked non-ignored files make git refuse, so the decision pass's
-   * exclusion-based dirty flag is not enough. Trees whose only dirt is
-   * plugin-owned cache state (`.zvec-grep`/`.serena`) have those caches
-   * deleted (tool-owned, never user work) and are re-checked; any other
-   * dirt keeps the worktree.
+   * untracked non-ignored files make git refuse. Policy (deliberate, probe-
+   * verified on git 2.x): `--force` is NEVER used; ignored files (e.g.
+   * `node_modules/`, build outputs) empirically do NOT block `git worktree
+   * remove`, so they are not dirt here; a git version that refuses anyway
+   * produces a logged failed removal and the worktree is kept (fail-safe,
+   * recoverable). The decision pass's exclusion-based dirty flag is not
+   * enough because it also excludes plugin-owned caches, which ARE deleted
+   * here (tool-owned, never user work) when they are the only dirt.
    */
   async function isRemovalClean(directory: string, cleanCaches: boolean): Promise<boolean | undefined> {
     const statusArgs = ["status", "--porcelain", "-z", "--untracked-files=normal", "--", ":(top)"]
     const result = await runGit(statusArgs, directory)
     if (!result.ok) return undefined
-    const entries = result.stdout.split("\0").filter(Boolean)
+    const entries = parsePorcelainZ(result.stdout)
     if (entries.length === 0) return true
-    const owned = entries.every((entry) => {
-      const filePath = entry.length > 3 ? entry.slice(3) : entry
-      return (
-        filePath === ".zvec-grep" ||
-        filePath.startsWith(".zvec-grep/") ||
-        filePath === ".serena" ||
-        filePath.startsWith(".serena/")
-      )
-    })
+    const owned = entries.every((filePath) =>
+      filePath === ".zvec-grep" ||
+      filePath.startsWith(".zvec-grep/") ||
+      filePath === ".serena" ||
+      filePath.startsWith(".serena/"),
+    )
     if (!owned) return false
     if (!cleanCaches) return true // dry-run: report the removal apply would perform
     await rm(path.join(directory, ".zvec-grep"), { recursive: true, force: true })
     await rm(path.join(directory, ".serena"), { recursive: true, force: true })
     const after = await runGit(statusArgs, directory)
     if (!after.ok) return undefined
-    return after.stdout.split("\0").filter(Boolean).length === 0
+    return parsePorcelainZ(after.stdout).length === 0
   }
 
 
@@ -1224,10 +1292,19 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         await refreshLockMtime()
         if (decision.action === "keep") continue
         if (!apply) {
-          // Mirror the apply path's authoritative cleanliness check so the
-          // report never promises a removal apply would not perform.
+          // Mirror the apply path exactly: consume-time re-verification with
+          // fresh fetchers, then the authoritative cleanliness check, so the
+          // dry-run report equals what apply would do.
+          const reverified = await reverify(candidate, repo)
+          if (!reverified || reverified.action !== decision.action) {
+            log(
+              `[engram-plugin] worktree-cleanup would keep ${candidate.directory}: ` +
+                `state changed during evaluation (${reverified ? reverified.reason : "re-verification failed"})`,
+            )
+            continue
+          }
           const removalClean =
-            decision.action === "remove" ? await isRemovalClean(candidate.directory, false) : true
+            reverified.action === "remove" ? await isRemovalClean(candidate.directory, false) : true
           if (removalClean === false) {
             log(
               `[engram-plugin] worktree-cleanup would keep ${candidate.directory}: non-tool dirt present`,
@@ -1235,15 +1312,14 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
             continue
           }
           if (removalClean === undefined) {
-            // Mirror apply exactly: unknown cleanliness keeps the candidate.
             log(
               `[engram-plugin] worktree-cleanup would keep ${candidate.directory}: removal cleanliness unavailable`,
             )
             continue
           }
           log(
-            `[engram-plugin] worktree-cleanup would ${decision.action} ${candidate.directory} ` +
-              `(${decision.reason}); enable worktreeCleanup.apply to act`,
+            `[engram-plugin] worktree-cleanup would ${reverified.action} ${candidate.directory} ` +
+              `(${reverified.reason}); enable worktreeCleanup.apply to act`,
           )
           continue
         }

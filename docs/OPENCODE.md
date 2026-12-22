@@ -508,7 +508,13 @@ branch's issue CLOSED and its PR MERGED/CLOSED (queried live via `gh`, with
 squash-merge-safe landing semantics — a merged PR whose `headRefOid` equals
 the local head counts as landed even when commit ancestry does not), the
 worktree is clean (`.zvec-grep`/`.serena` excluded), no live session
-references it, it is not locked, and no open PR references the issue. Session
+references it, it is not locked, and no open PR references the issue. Removal
+policy for dirt is deliberate: `--force` is never used; ignored files (e.g.
+`node_modules/`, build outputs) do not block `git worktree remove` (probe-
+verified on git 2.x) and are not dirt; plugin-owned caches are the only
+thing the remover deletes; any other dirt (untracked or tracked, including
+renames) keeps the worktree. Bare repositories inside a pool directory are
+detected and kept. Session
 liveness is event-driven because OpenCode's plugin session domain exposes no
 enumeration API: session events resolve the session into a persisted index,
 and a session blocks removal while it is running (`busy`/`retry`, and its

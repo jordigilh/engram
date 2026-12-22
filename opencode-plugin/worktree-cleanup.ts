@@ -20,7 +20,7 @@
 //   trigger evaluation; event routing across sibling directories is not
 //   documented by OpenCode, so correctness never depends on it.
 import { execFile } from "node:child_process"
-import { mkdir, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises"
+import { mkdir, readFile, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import * as path from "node:path"
 import type { CleanupMetricEvent } from "./metrics"
@@ -385,6 +385,10 @@ function readProcessStart(pid: number, runPs: (args: string[]) => Promise<Proces
 export interface StoredSession {
   directory: string
   updatedAtMs: number | undefined
+  /** When the index entry was last observed; recency proxy when the session
+   * reports no parsable update time, so unknown-recency entries cannot block
+   * forever. */
+  observedAtMs: number | undefined
   /** Last observed session status; "busy"/"retry" counts as running. */
   status?: string
 }
@@ -416,6 +420,13 @@ export interface WorktreeCleanerOptions {
   lockStaleMs?: number
   /** Minimum spacing between full evaluations (tests shrink this). */
   minEvaluationIntervalMs?: number
+  /**
+   * Observe session events and persist the liveness index, but never
+   * evaluate or remove. Non-canonical plugin instances run observeOnly so
+   * their own sessions are tracked even if session-event routing across
+   * sibling directories does not reach the canonical instance.
+   */
+  observeOnly?: boolean
 }
 
 function defaultRunGit(args: string[], cwd: string): Promise<ProcessResult> {
@@ -477,7 +488,11 @@ export function parseWorktreeList(output: string): GitWorktreeEntry[] {
 
 /** Convert Session time fields (epoch, ISO, or Date-like) to epoch ms. */
 export function toEpochMs(value: unknown): number | undefined {
-  if (typeof value === "number" && Number.isFinite(value)) return value
+  if (typeof value === "number" && Number.isFinite(value)) {
+    // Second-precision timestamps normalize to milliseconds, matching
+    // parseTrashEntryAgeMs; anything above 1e12 is already milliseconds.
+    return value < 1e12 ? value * 1000 : value
+  }
   if (typeof value === "string") {
     const asNumber = Number(value)
     if (Number.isFinite(asNumber) && value.trim() !== "") return asNumber
@@ -551,7 +566,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     // evaluator must never have its lock unlinked by someone else's cleanup.
     const ownRelease = async () => {
       try {
-        const current = await (await import("node:fs/promises")).readFile(lockPath, "utf8")
+        const current = await readFile(lockPath, "utf8")
         const currentRecord = JSON.parse(current) as Partial<LockRecord>
         if (currentRecord.pid !== process.pid || currentRecord.startedAt !== record.startedAt) return
       } catch {
@@ -570,7 +585,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       let mtimeMs: number | undefined
       try {
         const [content, stats] = await Promise.all([
-          (await import("node:fs/promises")).readFile(lockPath, "utf8"),
+          readFile(lockPath, "utf8"),
           stat(lockPath),
         ])
         raw = content
@@ -657,6 +672,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
             sessionIndex.set(id, {
               directory: entry.directory,
               updatedAtMs: typeof entry.updatedAtMs === "number" ? entry.updatedAtMs : undefined,
+              observedAtMs: typeof entry.observedAtMs === "number" ? entry.observedAtMs : undefined,
               status: typeof entry.status === "string" ? entry.status : undefined,
             })
           }
@@ -678,7 +694,8 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     for (const [id, entry] of sessionIndex) {
       const running = entry.status === "busy" || entry.status === "retry"
       if (running) continue
-      if (entry.updatedAtMs !== undefined && now() - entry.updatedAtMs >= windowMs) {
+      const reference = entry.updatedAtMs ?? entry.observedAtMs
+      if (reference !== undefined && now() - reference >= windowMs) {
         sessionIndex.delete(id)
       }
     }
@@ -706,6 +723,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     sessionIndex.set(sessionID, {
       directory,
       updatedAtMs: info?.updatedAtMs ?? existing?.updatedAtMs,
+      observedAtMs: now(),
       status: status ?? existing?.status,
     })
     pruneSessionIndex()
@@ -717,11 +735,14 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     // their update time with message activity, so `busy`/`retry` counts as
     // running only while the last update is still inside the window; a
     // stale busy marker from a missed terminal event cannot block forever).
-    // Unknown recency fails closed. Path containment only matters for
-    // live-ish sessions: a session in (or containing) the candidate.
-    const recent = session.updatedAtMs !== undefined && now() - session.updatedAtMs < windowMs
+    // The observation time is the recency proxy when the session reports no
+    // parsable update time, so unknown-recency entries are bounded too.
+    // Path containment only matters for live-ish sessions: a session in (or
+    // containing) the candidate.
+    const recency = session.updatedAtMs ?? session.observedAtMs
+    const recent = recency !== undefined && now() - recency < windowMs
     const running = (session.status === "busy" || session.status === "retry") && recent
-    if (!running && !recent && session.updatedAtMs !== undefined) return false
+    if (!running && !recent && recency !== undefined) return false
     return isPathInside(candidateReal, sessionReal) || isPathInside(sessionReal, candidateReal)
   }
 
@@ -1034,7 +1055,38 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     return (await listPurgeableTrash()).length
   }
 
-  // -- evaluation ---------------------------------------------------------
+  /**
+   * Authoritative pre-removal cleanliness check for `git worktree remove`:
+   * untracked non-ignored files make git refuse, so the decision pass's
+   * exclusion-based dirty flag is not enough. Trees whose only dirt is
+   * plugin-owned cache state (`.zvec-grep`/`.serena`) have those caches
+   * deleted (tool-owned, never user work) and are re-checked; any other
+   * dirt keeps the worktree.
+   */
+  async function isRemovalClean(directory: string): Promise<boolean | undefined> {
+    const statusArgs = ["status", "--porcelain", "-z", "--untracked-files=normal", "--", ":(top)"]
+    const result = await runGit(statusArgs, directory)
+    if (!result.ok) return undefined
+    const entries = result.stdout.split("\0").filter(Boolean)
+    if (entries.length === 0) return true
+    const owned = entries.every((entry) => {
+      const filePath = entry.length > 3 ? entry.slice(3) : entry
+      return (
+        filePath === ".zvec-grep" ||
+        filePath.startsWith(".zvec-grep/") ||
+        filePath === ".serena" ||
+        filePath.startsWith(".serena/")
+      )
+    })
+    if (!owned) return false
+    await rm(path.join(directory, ".zvec-grep"), { recursive: true, force: true })
+    await rm(path.join(directory, ".serena"), { recursive: true, force: true })
+    const after = await runGit(statusArgs, directory)
+    if (!after.ok) return undefined
+    return after.stdout.split("\0").filter(Boolean).length === 0
+  }
+
+
   /** Heartbeat: a live holder refreshes the lock mtime after each candidate. */
   async function refreshLockMtime(): Promise<void> {
     try {
@@ -1045,8 +1097,9 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     }
   }
 
+  // -- evaluation ---------------------------------------------------------
   async function evaluate(reason: string): Promise<void> {
-    if (disposed) return
+    if (disposed || options.observeOnly) return
     const current = now()
     if (current - lastEvaluationAtMs < minEvaluationIntervalMs) return
     const acquired = await acquireLock()
@@ -1139,6 +1192,17 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           continue
         }
         if (decision.action === "remove") {
+          // git worktree remove refuses untracked non-ignored files; the
+          // decision pass's exclusions would make apply diverge from the
+          // dry-run report without this authoritative check.
+          const removalClean = await isRemovalClean(candidate.directory)
+          if (removalClean !== true) {
+            log(
+              `[engram-plugin] worktree-cleanup kept ${candidate.directory}: ` +
+                `${removalClean === false ? "non-tool dirt present" : "removal cleanliness unavailable"}`,
+            )
+            continue
+          }
           const removed = await runGit(["worktree", "remove", candidate.directory], canonicalDirectory)
           if (removed.ok) {
             removals += 1
@@ -1269,9 +1333,11 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
   function start(): void {
     if (started) return
     started = true
-    reconcileTimer = setInterval(() => schedule("periodic-reconcile"), reconcileIntervalMs)
-    reconcileTimer.unref?.()
-    schedule("startup")
+    if (!options.observeOnly) {
+      reconcileTimer = setInterval(() => schedule("periodic-reconcile"), reconcileIntervalMs)
+      reconcileTimer.unref?.()
+      schedule("startup")
+    }
   }
 
   function dispose(): void {

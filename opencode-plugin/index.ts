@@ -486,13 +486,21 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
   const cleanupPolicy = options.worktreeCleanup || {}
   const cleanupEnabled = shouldCleanupWorktrees(identity.project, cleanupPolicy)
     || shouldCleanupWorktrees(canonicalIdentity.project, cleanupPolicy)
-  const cleanupProjectID = ctx.location.project?.id
-  if (cleanupEnabled && cleanupProjectID && path.resolve(directory) === canonicalDirectory) {
+  if (cleanupEnabled) {
+    // Every instance observes session events into the persisted liveness
+    // index (session-event routing across sibling directories is not
+    // documented by OpenCode); only the provably-canonical instance
+    // evaluates — project.canonical must exist and resolve to this
+    // directory, so a non-canonical session can never become the evaluator.
+    const projectCanonical = ctx.location.project?.canonical
+    const isCanonicalInstance =
+      Boolean(projectCanonical) && path.resolve(projectCanonical!) === path.resolve(directory)
     const sessionStoreKey = "engram.worktreeCleanup.sessions"
     worktreeCleaner = createWorktreeCleaner({
       project: identity.project,
       canonicalDirectory,
       policy: cleanupPolicy,
+      observeOnly: !isCanonicalInstance,
       log: (message) => console.error(message),
       logMetric: (event) => logMetric(event),
       // OpenCode's plugin session domain has no enumeration API, so session
@@ -515,7 +523,7 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
         // matching the plugin-storage Schema.Json contract.
         await ctx.storage.set(sessionStoreKey, JSON.parse(JSON.stringify(state)))
       },
-      refreshWorktrees: () => ctx.worktree.refresh({ projectID: cleanupProjectID }),
+      refreshWorktrees: () => ctx.worktree.refresh({ projectID: ctx.location.project!.id }),
     })
     worktreeCleaner.start()
   }

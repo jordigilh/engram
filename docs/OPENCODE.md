@@ -532,6 +532,11 @@ older than `trashRetentionDays` by the name timestamp; the trash directory
 itself is never re-trashed and symlinked entries cannot escape the pool.
 Purging, like removal, happens only in `apply` mode.
 
+Every plugin instance observes session events into the persisted liveness
+index; only the canonical checkout's instance evaluates (its identity is
+proven from `project.canonical`, so a non-canonical session can never
+become the evaluator).
+
 Residuals: sessions that never emit an event after cleanup is enabled are
 untracked and do not block removal — the dirty/landing gates and trash
 recovery carry the margin. A detached OpenChamber session with a scheduled

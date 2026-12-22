@@ -1081,8 +1081,8 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
   async function scanPools(
     knownGitPaths: Set<string>,
     canonicalReal: string,
-  ): Promise<WorktreeCandidate[]> {
-    const candidates: WorktreeCandidate[] = []
+  ): Promise<Array<{ candidate: WorktreeCandidate; decision?: CleanupDecision }>> {
+    const candidates: Array<{ candidate: WorktreeCandidate; decision?: CleanupDecision }> = []
     for (const pool of policy.poolDirectories || []) {
       let poolReal: string
       try {
@@ -1100,6 +1100,10 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       }
       for (const name of entries) {
         if (name === TRASH_DIRECTORY_NAME) continue
+        // The candidate directory is the pool-visible path (entryPath); the
+        // realpath (entryReal) is used only for containment and
+        // classification, so the trash move always operates on what the
+        // operator sees in the pool.
         const entryPath = path.join(poolReal, name)
         let entryReal: string
         try {
@@ -1134,33 +1138,39 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           const bareProbe = await runGit(["rev-parse", "--is-bare-repository"], entryReal)
           if (bareProbe.ok && bareProbe.stdout.trim() === "true") {
             candidates.push({
-              directory: entryReal,
-              kind: "git",
-              isCanonical: false,
-              isBare: true,
-              isLocked: false,
-              liveSession: false,
-              insideConfiguredPool: true,
-              removeForeignRepositories: false,
+              candidate: {
+                directory: entryPath,
+                kind: "git",
+                isCanonical: false,
+                isBare: true,
+                isLocked: false,
+                liveSession: false,
+                insideConfiguredPool: true,
+                removeForeignRepositories: false,
+              },
+              decision: keep("bare repository"),
             })
             continue
           }
           candidates.push({
-            directory: entryReal,
-            kind: "nongit",
-            isCanonical: false,
-            isBare: false,
-            isLocked: false,
-            liveSession: await liveSessionFor(entryReal),
-            insideConfiguredPool: true,
-            removeForeignRepositories: false,
+            candidate: {
+              directory: entryPath,
+              kind: "nongit",
+              isCanonical: false,
+              isBare: false,
+              isLocked: false,
+              liveSession: await liveSessionFor(entryReal),
+              insideConfiguredPool: true,
+              removeForeignRepositories: false,
+            },
           })
           continue
         }
         // A .git entry that is not a registered worktree of this repository.
         // Fail closed: same-repo orphans and unresolvable repositories stay
         // (plan row 13); only a provably different common dir is a foreign
-        // clone (row 12).
+        // clone (row 12). The keep decision states the actual cause instead
+        // of routing through the generic GitHub-unavailable gate.
         const commonDirResult = await runGit(["rev-parse", "--git-common-dir"], entryReal)
         let foreign = false
         if (commonDirResult.ok) {
@@ -1179,30 +1189,35 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         }
         if (!foreign) {
           candidates.push({
-            directory: entryReal,
-            kind: "git",
-            isCanonical: false,
-            isBare: false,
-            isLocked: false,
-            liveSession: false,
-            insideConfiguredPool: true,
-            removeForeignRepositories: false,
-            github: "unknown",
+            candidate: {
+              directory: entryPath,
+              kind: "git",
+              isCanonical: false,
+              isBare: false,
+              isLocked: false,
+              liveSession: false,
+              insideConfiguredPool: true,
+              removeForeignRepositories: false,
+              github: "unknown",
+            },
+            decision: keep("same-repo or unresolvable pool entry"),
           })
           continue
         }
         const dirty = await gitIsDirty(entryReal)
         const locked = await isWorktreeLocked(entryReal)
         candidates.push({
-          directory: entryReal,
-          kind: "foreign",
-          isCanonical: false,
-          isBare: false,
-          isLocked: locked === true,
-          dirty,
-          liveSession: await liveSessionFor(entryReal),
-          insideConfiguredPool: true,
-          removeForeignRepositories: policy.removeForeignRepositories === true,
+          candidate: {
+            directory: entryPath,
+            kind: "foreign",
+            isCanonical: false,
+            isBare: false,
+            isLocked: locked === true,
+            dirty,
+            liveSession: await liveSessionFor(entryReal),
+            insideConfiguredPool: true,
+            removeForeignRepositories: policy.removeForeignRepositories === true,
+          },
         })
       }
     }
@@ -1407,6 +1422,12 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         runGit(["worktree", "list", "--porcelain"], canonicalDirectory),
         resolveRepoSlug(),
       ])
+      if (repo === undefined) {
+        log(
+          "[engram-plugin] worktree-cleanup cannot resolve a GitHub repository slug; " +
+            "candidates fail closed (kept) until the origin remote is parsable",
+        )
+      }
       if (!worktreeList.ok) {
         log(
           `[engram-plugin] worktree-cleanup skipped evaluation: git worktree list failed ` +
@@ -1460,9 +1481,9 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         if (!built) continue
         decisions.push({ candidate: built.candidate, decision: built.decision ?? decideWorktreeRemoval(built.candidate) })
       }
-      for (const candidate of await scanPools(knownGitPaths, canonicalReal)) {
+      for (const { candidate, decision } of await scanPools(knownGitPaths, canonicalReal)) {
         await refreshLockMtime()
-        decisions.push({ candidate, decision: decideWorktreeRemoval(candidate) })
+        decisions.push({ candidate, decision: decision ?? decideWorktreeRemoval(candidate) })
       }
 
       let removals = 0

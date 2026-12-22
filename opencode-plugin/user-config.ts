@@ -305,14 +305,6 @@ export function mergeEngramOptions(
   return merged
 }
 
-function mergeWorktreeCleanup(
-  configured: WorktreeCleanupPolicy | undefined,
-  explicit: WorktreeCleanupPolicy | undefined,
-): WorktreeCleanupPolicy | undefined {
-  if (!configured && !explicit) return undefined
-  return { ...(configured || {}), ...(explicit || {}) }
-}
-
 /** Load deployment config; a missing file is optional, but invalid policy is fatal. */
 export async function resolveEngramOptions(rawOptions: unknown): Promise<EngramPluginOptions> {
   const explicit = rawOptions === undefined

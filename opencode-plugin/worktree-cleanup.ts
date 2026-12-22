@@ -278,7 +278,6 @@ export async function fetchGithubFacts(options: {
     (raw) => {
       const list = raw as Array<{ state?: unknown; headRefOid?: unknown }>
       if (!Array.isArray(list)) return undefined
-      if (list.length >= GH_LIST_LIMIT) return undefined
       const mapped = list.map((item) => ({
         state: parseStateField(item),
         headRefOid: typeof item.headRefOid === "string" ? item.headRefOid : "",
@@ -286,6 +285,12 @@ export async function fetchGithubFacts(options: {
       return mapped.some((item) => item.state === undefined) ? undefined : mapped
     },
   )
+  // A full page means the list may be truncated: report a clear truncation
+  // error instead of the generic shape error, so the health metric says
+  // what actually happened. Truncated data fails closed (keep).
+  if (prs.status === "ok" && prs.data.length >= GH_LIST_LIMIT) {
+    return { ...facts, error: `pr list for head ${branch} truncated at ${GH_LIST_LIMIT} results` }
+  }
   if (prs.status === "error") return { ...facts, error: prs.message }
   if (prs.status === "ok") facts.prsByHead = prs.data
 
@@ -319,13 +324,15 @@ export async function fetchGithubFacts(options: {
       (raw) => {
         const list = raw as Array<{ number?: unknown }>
         if (!Array.isArray(list)) return undefined
-        // A full page may hide a blocking PR: fail closed.
-        if (list.length >= GH_LIST_LIMIT) return undefined
-        return list.length
+        return list
       },
     )
+    if (referencing.status === "ok" && referencing.data.length >= GH_LIST_LIMIT) {
+      // A full page may hide a blocking PR: report truncation, fail closed.
+      return { ...facts, error: `open-pr search for issue ${parsed.number} truncated at ${GH_LIST_LIMIT} results` }
+    }
     if (referencing.status === "error") return { ...facts, error: referencing.message }
-    if (referencing.status === "ok") facts.openPrsReferencingIssue = referencing.data
+    if (referencing.status === "ok") facts.openPrsReferencingIssue = referencing.data.length
   } else if (parsed?.kind === "pr") {
     const pr = classifyGhResult(
       await runGh(["pr", "view", String(parsed.number), ...base, "--json", "state,number"]),

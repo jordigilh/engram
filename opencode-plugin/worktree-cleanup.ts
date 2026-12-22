@@ -764,6 +764,23 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     return false
   }
 
+  /** Health bookkeeping for one gh result; shared by both evaluation phases. */
+  function recordGhResult(github: GithubFacts | "unknown", directory: string): void {
+    if (github === "unknown") return
+    if (github.error !== undefined) {
+      consecutiveGhFailures += 1
+      logMetric({
+        kind: "worktree_cleanup_gh_error",
+        ts: new Date().toISOString(),
+        directory,
+        message: github.error,
+        consecutiveFailures: consecutiveGhFailures,
+      })
+    } else {
+      consecutiveGhFailures = 0
+    }
+  }
+
   async function buildGitCandidate(
     entry: GitWorktreeEntry,
     canonicalReal: string,
@@ -773,6 +790,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     try {
       candidateReal = await realpath(entry.directory)
     } catch {
+      log(`[engram-plugin] worktree-cleanup skipped ${entry.directory}: path unresolvable`)
       return undefined
     }
     const branch = entry.branch
@@ -797,18 +815,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     } else {
       github = "unknown"
     }
-    if (github !== "unknown" && github.error !== undefined) {
-      consecutiveGhFailures += 1
-      logMetric({
-        kind: "worktree_cleanup_gh_error",
-        ts: new Date().toISOString(),
-        directory: entry.directory,
-        message: github.error,
-        consecutiveFailures: consecutiveGhFailures,
-      })
-    } else if (github !== "unknown") {
-      consecutiveGhFailures = 0
-    }
+    recordGhResult(github, entry.directory)
     return {
       directory: entry.directory,
       kind: "git",
@@ -941,7 +948,12 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       const result = await runGit(["rev-parse", "--git-common-dir"], canonicalDirectory)
       if (!result.ok) return false
       const raw = result.stdout.trim()
-      canonicalCommonDir = path.isAbsolute(raw) ? raw : path.resolve(canonicalDirectory, raw)
+      const absolute = path.isAbsolute(raw) ? raw : path.resolve(canonicalDirectory, raw)
+      try {
+        canonicalCommonDir = await realpath(absolute)
+      } catch {
+        canonicalCommonDir = absolute
+      }
     }
     return commonReal === canonicalCommonDir
   }
@@ -952,8 +964,19 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     if (!pool) return false
     const trashDir = path.join(pool, TRASH_DIRECTORY_NAME)
     await mkdir(trashDir, { recursive: true })
-    const name = `${now()}-${path.basename(candidate.directory)}`
-    const target = path.join(trashDir, name)
+    // Trashed names must be unique: two same-basename candidates trashed in
+    // the same millisecond would otherwise collide.
+    let name = `${now()}-${path.basename(candidate.directory)}`
+    let target = path.join(trashDir, name)
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        await stat(target)
+        name = `${now()}-${attempt}-${path.basename(candidate.directory)}`
+        target = path.join(trashDir, name)
+      } catch {
+        break
+      }
+    }
     await rename(candidate.directory, target)
     log(`[engram-plugin] worktree-cleanup trashed ${candidate.directory} -> ${target}`)
     return true
@@ -1039,6 +1062,13 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         runGit(["worktree", "list", "--porcelain"], canonicalDirectory),
         resolveRepoSlug(),
       ])
+      if (!worktreeList.ok) {
+        log(
+          `[engram-plugin] worktree-cleanup skipped evaluation: git worktree list failed ` +
+            `(${worktreeList.stderr.trim() || "no output"})`,
+        )
+        return
+      }
       const entries = parseWorktreeList(worktreeList.stdout)
       const canonicalReal = await realpath(canonicalDirectory).catch(() => path.resolve(canonicalDirectory))
       poolReals.length = 0
@@ -1121,9 +1151,13 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
             )
           }
         } else {
-          const trashed = await trashEntry(candidate).catch(() => false)
+          const trashed = await trashEntry(candidate).catch((error: unknown) => {
+            const message = error instanceof Error ? error.message : String(error)
+            log(`[engram-plugin] worktree-cleanup failed to trash ${candidate.directory}: ${message}`)
+            return false
+          })
           if (!trashed) {
-            log(`[engram-plugin] worktree-cleanup failed to trash ${candidate.directory}`)
+            log(`[engram-plugin] worktree-cleanup kept ${candidate.directory}: trash move did not complete`)
           }
         }
       }
@@ -1176,6 +1210,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     const branch = branchInfo.stdout.trim() === "HEAD" ? undefined : branchInfo.stdout.trim() || undefined
     const parsed = branch ? parseIssueOrPrNumber(branch) : undefined
     const github = repo && branch ? await fetchGithubFacts({ runGh, repo, branch, parsed }) : "unknown"
+    recordGhResult(github, candidate.directory)
     const reachable = branch ? await commitsRemoteReachable(branch, candidate.directory) : undefined
     const locked = await isWorktreeLocked(candidate.directory)
     return decideWorktreeRemoval({
@@ -1219,7 +1254,6 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
   function schedule(reason: string): void {
     if (disposed || pending) return
     pending = true
-    if (scheduledTimer) clearTimeout(scheduledTimer)
     scheduledTimer = setTimeout(() => {
       pending = false
       scheduledTimer = undefined
@@ -1228,10 +1262,15 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         log(`[engram-plugin] worktree-cleanup evaluation failed: ${message}`)
       })
     }, DEBOUNCE_MS)
+    scheduledTimer.unref?.()
   }
 
+  let started = false
   function start(): void {
+    if (started) return
+    started = true
     reconcileTimer = setInterval(() => schedule("periodic-reconcile"), reconcileIntervalMs)
+    reconcileTimer.unref?.()
     schedule("startup")
   }
 

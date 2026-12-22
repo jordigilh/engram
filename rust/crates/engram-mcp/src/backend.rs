@@ -1588,6 +1588,9 @@ mod tests {
                         ready_timeout_s: 30.0,
                         liveness_timeout_s: 15.0,
                         liveness_cache_s: 30.0,
+                        call_wait_timeout_s: None,
+                        restart_loop_threshold:
+                            crate::registry::SerenaSupervisorSpec::DEFAULT_RESTART_LOOP_THRESHOLD,
                         freshness: Default::default(),
                     }),
                 },

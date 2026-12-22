@@ -27,7 +27,10 @@ export interface EngramToolUseEvent {
 
 /** Health events from the stale-worktree cleanup evaluator (#356). */
 export interface CleanupMetricEvent {
-  kind: "worktree_cleanup_gh_error" | "worktree_cleanup_lock_held"
+  kind:
+    | "worktree_cleanup_gh_error"
+    | "worktree_cleanup_gh_truncated"
+    | "worktree_cleanup_lock_held"
   ts: string
   directory?: string
   message?: string

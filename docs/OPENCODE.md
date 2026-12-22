@@ -550,8 +550,10 @@ future prompt that has been idle longer than
 `recentSessionWindowHours` is not detectable from the plugin; its worktree
 may be trashed (recoverable) — raise the window on deployments that use
 long-interval scheduled tasks. Branches that
-reference no issue or PR number (for example `t6-qualified-name-resolution`)
-are never removed automatically. Same-repo worktrees belonging to a different
+reference no issue or PR number (for example `t6-qualified-name-resolution`),
+and date- or version-shaped leading numbers (for example
+`2026-12-22-release`, `20260122-hotfix`), are never removed automatically.
+Same-repo worktrees belonging to a different
 project route are invisible to this project's inventory; each pool-sharing
 project needs its own `worktreeCleanup` entry.
 

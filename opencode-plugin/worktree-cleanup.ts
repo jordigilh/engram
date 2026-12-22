@@ -76,8 +76,13 @@ export type ParsedReference =
 /**
  * Extract the referenced issue or PR from a branch name. A `pr-`/`pr/`
  * prefix marks a PR number; fix/feat/… prefixes and a leading number mark an
- * issue. Ambiguous names return undefined and the candidate is kept —
- * unparseable stale worktrees are a documented residual.
+ * issue. Date- and version-shaped leading numbers are deliberately rejected
+ * (`2026-12-22-release`, `20260122-hotfix`): more than five digits, a
+ * `-MM-DD` suffix, or a digit-leading remainder is not an issue reference.
+ * Other ambiguous names return undefined and the candidate is kept —
+ * unparseable stale worktrees are a documented residual. The parsed number
+ * must still resolve to a real issue via gh before any removal (fail closed
+ * on coincidental numbers).
  */
 export function parseIssueOrPrNumber(branch: string): ParsedReference | undefined {
   const pr = /^pr[-/](\d+)(?=$|[-_/])/i.exec(branch)
@@ -86,7 +91,14 @@ export function parseIssueOrPrNumber(branch: string): ParsedReference | undefine
     /(?:^|\/)(?:fix|feat|chore|refactor|bugfix|issue|close|patch)[-/](\d+)(?=$|[-_/.])/i.exec(branch)
   if (prefixed) return { kind: "issue", number: Number(prefixed[1]) }
   const leading = /^(\d+)(?=$|[-_])/i.exec(branch)
-  if (leading) return { kind: "issue", number: Number(leading[1]) }
+  if (leading) {
+    const number = leading[1]
+    if (number.length <= 5) {
+      const remainder = branch.slice(number.length)
+      const dateShaped = /^-\d{1,2}-\d{1,2}($|[-_])/.test(remainder)
+      if (!dateShaped) return { kind: "issue", number: Number(number) }
+    }
+  }
   return undefined
 }
 
@@ -102,6 +114,11 @@ export interface GithubFacts {
   prsByHead: ReadonlyArray<{ state: "open" | "closed" | "merged"; headRefOid: string }>
   openPrsReferencingIssue: number
   error?: string
+  /**
+   * The error is a data-volume truncation (a full gh result page), not an
+   * endpoint failure: it must not advance the gh-failure backoff counter.
+   */
+  truncated?: boolean
 }
 
 export interface WorktreeCandidate {
@@ -297,9 +314,10 @@ export async function fetchGithubFacts(options: {
   )
   // A full page means the list may be truncated: report a clear truncation
   // error instead of the generic shape error, so the health metric says
-  // what actually happened. Truncated data fails closed (keep).
+  // what actually happened. Truncated data fails closed (keep) but is NOT
+  // an endpoint failure — it must not arm the gh backoff.
   if (prs.status === "ok" && prs.data.length >= GH_LIST_LIMIT) {
-    return { ...facts, error: `pr list for head ${branch} truncated at ${GH_LIST_LIMIT} results` }
+    return { ...facts, error: `pr list for head ${branch} truncated at ${GH_LIST_LIMIT} results`, truncated: true }
   }
   if (prs.status === "error") return { ...facts, error: prs.message }
   if (prs.status === "ok") facts.prsByHead = prs.data
@@ -346,7 +364,7 @@ export async function fetchGithubFacts(options: {
     )
     if (referencing.status === "ok" && referencing.data.length >= GH_LIST_LIMIT) {
       // A full page may hide a blocking PR: report truncation, fail closed.
-      return { ...facts, error: `open-pr search for issue ${parsed.number} truncated at ${GH_LIST_LIMIT} results` }
+      return { ...facts, error: `open-pr search for issue ${parsed.number} truncated at ${GH_LIST_LIMIT} results`, truncated: true }
     }
     if (referencing.status === "error") return { ...facts, error: referencing.message }
     if (referencing.status === "ok") facts.openPrsReferencingIssue = referencing.data.length
@@ -808,14 +826,38 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     }
   }
 
+  /** Minimum spacing between session-index writes (storage churn bound). */
+  const PERSIST_DEBOUNCE_MS = 1000
+  let lastPersistAt = 0
+  let persistTimer: ReturnType<typeof setTimeout> | undefined
+
   function persistSessionIndex(): void {
     if (!saveSessions) return
-    // Merge-on-save: several plugin instances observe concurrently and a
+    const since = now() - lastPersistAt
+    if (since >= PERSIST_DEBOUNCE_MS) {
+      lastPersistAt = now()
+      void writeSessionIndex()
+      return
+    }
+    // Trailing write: at most one write per debounce window even under
+    // per-message session events, and the last event always lands.
+    if (persistTimer === undefined) {
+      persistTimer = setTimeout(() => {
+        persistTimer = undefined
+        lastPersistAt = now()
+        void writeSessionIndex()
+      }, PERSIST_DEBOUNCE_MS - since)
+      persistTimer.unref?.()
+    }
+  }
+
+  function writeSessionIndex(): Promise<void> {
+    // Merge-on-write: several plugin instances observe concurrently and a
     // whole-map overwrite would lose their entries (lost-update race). The
     // merged map is the union of stored and local entries; pruned entries
     // absent from both sides stay gone.
     const merged: Record<string, StoredSession> = {}
-    void (async () => {
+    return (async () => {
       try {
         const stored = (await loadSessions?.()) || {}
         for (const [id, entry] of Object.entries(stored)) {
@@ -967,6 +1009,17 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
   function recordGhResult(github: GithubFacts | "unknown", directory: string): void {
     if (github === "unknown") return
     if (github.error !== undefined) {
+      if (github.truncated) {
+        // Data-volume truncation is a healthy endpoint reporting too much
+        // data: log it, but never advance the failure/backoff counter.
+        logMetric({
+          kind: "worktree_cleanup_gh_truncated",
+          ts: new Date().toISOString(),
+          directory,
+          message: github.error,
+        })
+        return
+      }
       consecutiveGhFailures += 1
       if (consecutiveGhFailures >= GH_FAILURE_BACKOFF_THRESHOLD) {
         ghBackoffUntil = now() + GH_BACKOFF_MS
@@ -1113,6 +1166,13 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         }
         if (isPathInside(trashReal, entryReal)) continue
         if (!isPathInside(poolReal, entryReal) || entryReal === poolReal) continue
+        // A symlinked entry (or any alias whose realpath differs from the
+        // pool-visible path) is kept: trashing the link would leave the
+        // classified target in place and desync the purge bookkeeping.
+        if (entryReal !== entryPath) {
+          log(`[engram-plugin] worktree-cleanup keep ${entryPath}: pool entry is a link or alias`)
+          continue
+        }
         if (knownGitPaths.has(entryReal) || entryReal === canonicalReal) continue
         // Only directories are removal candidates: a stray file in the pool
         // (lock file, note, .DS_Store) is user data and must never be
@@ -1412,10 +1472,11 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     // a lock-contended cycle nor a transient git failure consumes it.
     const release = acquired.release
     try {
+      // First load and sibling merge share one storage read: the merge is
+      // only needed to adopt entries observed since this instance loaded.
+      const wasLoaded = sessionIndexLoaded
       await ensureSessionIndex()
-      // Adopt what other plugin instances observed since this evaluation's
-      // index was built; in-memory entries stay authoritative.
-      await mergeStoredSessions()
+      if (wasLoaded) await mergeStoredSessions()
       pruneSessionIndex()
       sessionRealCache.clear()
       const [worktreeList, repo] = await Promise.all([
@@ -1515,6 +1576,9 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           continue
         }
         if (decision.action === "remove") {
+          // Disposal must abort even an already-confirmed removal: no
+          // destructive action outlives its owner.
+          if (disposed) return
           const removed = await runRemovalGit(["worktree", "remove", candidate.directory], canonicalDirectory)
           if (removed.ok) {
             removals += 1
@@ -1532,6 +1596,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
             )
           }
         } else {
+          if (disposed) return
           const trashed = await trashEntry(candidate).catch((error: unknown) => {
             const message = error instanceof Error ? error.message : String(error)
             log(`[engram-plugin] worktree-cleanup failed to trash ${candidate.directory}: ${message}`)
@@ -1685,6 +1750,10 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     disposed = true
     if (scheduledTimer) clearTimeout(scheduledTimer)
     if (reconcileTimer) clearInterval(reconcileTimer)
+    if (persistTimer) {
+      clearTimeout(persistTimer)
+      persistTimer = undefined
+    }
     cache.clear()
   }
 

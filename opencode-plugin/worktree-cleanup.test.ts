@@ -311,6 +311,13 @@ describe("parseIssueOrPrNumber", () => {
       expect(parseIssueOrPrNumber(branch)).toBeUndefined()
     },
   )
+
+  test.each(["2026-12-22-release", "20260122-hotfix", "2026-12-22"])(
+    "%s is a date/version shape, not an issue reference",
+    (branch) => {
+      expect(parseIssueOrPrNumber(branch)).toBeUndefined()
+    },
+  )
 })
 
 describe("classifyGhResult", () => {
@@ -572,6 +579,7 @@ function resetLifecycleState() {
   harness.logs.length = 0
   harness.sessionInfos.clear()
   harness.storedSessions = undefined
+  harness.metrics.length = 0
 }
 
 async function pathExists(target: string): Promise<boolean> {
@@ -660,9 +668,9 @@ describe("worktree cleaner lifecycle", () => {
     harness.sessionInfos.set("ses_live", { directory: dir, updatedAtMs: Date.now() })
     const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
     await cleaner.observeSession("ses_live")
-    // Persistence is best-effort (events never block): let the async
-    // merge-on-save settle before loading it from a fresh instance.
-    await new Promise((resolve) => setTimeout(resolve, 50))
+    // Persistence is throttled to one write per second (events never block):
+    // let the trailing write land before loading it from a fresh instance.
+    await new Promise((resolve) => setTimeout(resolve, 1200))
     // A fresh instance loads the persisted index, like a plugin restart.
     const restarted = harness.cleaner({ projects: ["engram"], apply: true })
     await restarted.evaluate("test-live-session")
@@ -951,7 +959,38 @@ describe("worktree cleaner lifecycle", () => {
     await cleaner.evaluate("test-truncated")
     cleaner.dispose()
     expect(await pathExists(dir)).toBe(true)
-    expect(harness.metrics.some((event) => event["kind"] === "worktree_cleanup_gh_error")).toBe(true)
+    expect(harness.metrics.some((event) => event["kind"] === "worktree_cleanup_gh_truncated")).toBe(true)
+    // Truncation is not an endpoint failure: it must not emit gh_error or
+    // advance the backoff that would silence later gh calls.
+    expect(harness.metrics.some((event) => event["kind"] === "worktree_cleanup_gh_error")).toBe(false)
+  })
+
+  test("truncation never arms the gh backoff", async () => {
+    const dir = await harness.makeWorktree("383-truncbackoff", "383-truncation-backoff")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    const full = Array.from({ length: 100 }, (_, i) => ({ state: "MERGED", headRefOid: sha, n: i }))
+    let headCalls = 0
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true },
+      {
+        runGh: async (args) => {
+          if (args.includes("--head") && args.includes("383-truncation-backoff")) {
+            headCalls += 1
+            return { ok: true, stdout: JSON.stringify(full), stderr: "" }
+          }
+          if (args.includes("--head")) return { ok: true, stdout: "[]", stderr: "" }
+          if (args[0] === "issue") return { ok: true, stdout: JSON.stringify({ state: "CLOSED", number: 383 }), stderr: "" }
+          return { ok: true, stdout: "[]", stderr: "" }
+        },
+      },
+    )
+    for (let round = 0; round < 4; round += 1) {
+      await cleaner.evaluate(`test-trunc-backoff-${round}`)
+    }
+    cleaner.dispose()
+    // Four evaluations, four live gh calls: truncation never armed backoff.
+    expect(headCalls).toBe(4)
+    expect(await pathExists(dir)).toBe(true)
   })
 
   test("referencing search counts only word-boundary matches", async () => {
@@ -998,12 +1037,32 @@ describe("worktree cleaner lifecycle", () => {
     expect(harness.logs.some((line) => line.includes("failed to remove"))).toBe(true)
   })
 
-  test("apply: never trashes plain files inside a configured pool", async () => {    const strayFile = path.join(harness.pool, "notes.txt")
+  test("apply: never trashes plain files inside a configured pool", async () => {
+    const strayFile = path.join(harness.pool, "notes.txt")
     await writeFile(strayFile, "operator note\n")
     const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
     await cleaner.evaluate("test-pool-file")
     cleaner.dispose()
     expect(await pathExists(strayFile)).toBe(true)
+  })
+
+  test("apply: keeps a symlinked pool entry; classifies the target on its own", async () => {
+    const target = path.join(harness.pool, "real-target-dir")
+    await mkdir(target, { recursive: true })
+    await writeFile(path.join(target, "keep.txt"), "data\n")
+    const link = path.join(harness.pool, "alias-link")
+    await (await import("node:fs/promises")).symlink(target, link)
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    await cleaner.evaluate("test-symlink-entry")
+    cleaner.dispose()
+    // The alias is kept: trashing the link would leave the classified
+    // target in place and desync the purge bookkeeping. The target itself
+    // is classified independently (here: an orphan shell, trashed). The
+    // alias now dangles, so existence is checked with lstat.
+    const { lstat } = await import("node:fs/promises")
+    expect(await lstat(link).then(() => true, () => false)).toBe(true)
+    expect(harness.logs.some((line) => line.includes("link or alias"))).toBe(true)
+    expect(await pathExists(target)).toBe(false)
   })
 
   test("gh failures back off after repeated consecutive errors", async () => {

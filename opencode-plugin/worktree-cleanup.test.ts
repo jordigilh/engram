@@ -601,6 +601,9 @@ describe("worktree cleaner lifecycle", () => {
     harness.sessionInfos.set("ses_live", { directory: dir, updatedAtMs: Date.now() })
     const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
     await cleaner.observeSession("ses_live", "busy")
+    // Persistence is best-effort (events never block): let the async
+    // merge-on-save settle before loading it from a fresh instance.
+    await new Promise((resolve) => setTimeout(resolve, 50))
     // A fresh instance loads the persisted index, like a plugin restart.
     const restarted = harness.cleaner({ projects: ["engram"], apply: true })
     await restarted.evaluate("test-live-session")

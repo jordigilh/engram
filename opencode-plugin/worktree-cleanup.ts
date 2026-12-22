@@ -612,8 +612,11 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         let pidDead = false
         try {
           process.kill(existing.pid, 0)
-        } catch {
-          pidDead = true
+        } catch (error) {
+          // EPERM means the process exists but is not ours: alive. Only
+          // ESRCH (or an unrecognizable error for a nonexistent process)
+          // proves the holder dead; anything else keeps the lock.
+          pidDead = (error as NodeJS.ErrnoException).code === "ESRCH"
         }
         const currentStart = await readProcessStart(existing.pid, runPs).catch(() => undefined)
         const startMismatch = existing.startedAt ? currentStart !== existing.startedAt : undefined
@@ -665,27 +668,38 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
   async function ensureSessionIndex(): Promise<void> {
     if (sessionIndexLoaded || !loadSessions) return
     sessionIndexLoaded = true
+    await mergeStoredSessions()
+  }
+
+  /**
+   * Merge entries persisted by other plugin instances into the in-memory
+   * index. In-memory entries win (they are the most recent observation);
+   * stored-only entries are adopted so a restarting evaluator does not lose
+   * what sibling instances observed.
+   */
+  async function mergeStoredSessions(): Promise<void> {
+    if (!loadSessions) return
     try {
-      const loaded = await loadSessions()
-      if (loaded && typeof loaded === "object") {
-        for (const [id, entry] of Object.entries(loaded)) {
-          if (
-            entry &&
-            typeof entry === "object" &&
-            typeof entry.directory === "string" &&
-            (typeof entry.updatedAtMs === "number" || typeof entry.observedAtMs === "number")
-          ) {
-            sessionIndex.set(id, {
-              directory: entry.directory,
-              updatedAtMs: typeof entry.updatedAtMs === "number" ? entry.updatedAtMs : undefined,
-              observedAtMs: typeof entry.observedAtMs === "number" ? entry.observedAtMs : undefined,
-              status: typeof entry.status === "string" ? entry.status : undefined,
-            })
-          }
+      const stored = await loadSessions()
+      if (!stored || typeof stored !== "object") return
+      for (const [id, entry] of Object.entries(stored)) {
+        if (sessionIndex.has(id)) continue
+        if (
+          entry &&
+          typeof entry === "object" &&
+          typeof entry.directory === "string" &&
+          (typeof entry.updatedAtMs === "number" || typeof entry.observedAtMs === "number")
+        ) {
+          sessionIndex.set(id, {
+            directory: entry.directory,
+            updatedAtMs: typeof entry.updatedAtMs === "number" ? entry.updatedAtMs : undefined,
+            observedAtMs: typeof entry.observedAtMs === "number" ? entry.observedAtMs : undefined,
+            status: typeof entry.status === "string" ? entry.status : undefined,
+          })
         }
       }
     } catch {
-      /* unreadable index: start empty; unknown sessions do not block */
+      /* unreadable storage: keep the in-memory view */
     }
   }
 
@@ -1142,6 +1156,9 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     const release = acquired.release
     try {
       await ensureSessionIndex()
+      // Adopt what other plugin instances observed since this evaluation's
+      // index was built; in-memory entries stay authoritative.
+      await mergeStoredSessions()
       pruneSessionIndex()
       const [worktreeList, repo] = await Promise.all([
         runGit(["worktree", "list", "--porcelain"], canonicalDirectory),
@@ -1214,6 +1231,13 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           if (removalClean === false) {
             log(
               `[engram-plugin] worktree-cleanup would keep ${candidate.directory}: non-tool dirt present`,
+            )
+            continue
+          }
+          if (removalClean === undefined) {
+            // Mirror apply exactly: unknown cleanliness keeps the candidate.
+            log(
+              `[engram-plugin] worktree-cleanup would keep ${candidate.directory}: removal cleanliness unavailable`,
             )
             continue
           }

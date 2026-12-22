@@ -52,7 +52,9 @@ const GH_FACTS_TTL_MS = 10 * 60 * 1000
 const GH_FAILURE_BACKOFF_THRESHOLD = 3
 /** Backoff duration after repeated gh failures; candidates fail closed. */
 const GH_BACKOFF_MS = 5 * 60 * 1000
-const MIN_EVALUATION_INTERVAL_MS = 10 * 60 * 1000
+/** Minimum spacing between full evaluations; the policy floor. */
+export const MIN_EVALUATION_INTERVAL_MINUTES = 10
+const MIN_EVALUATION_INTERVAL_MS = MIN_EVALUATION_INTERVAL_MINUTES * 60_000
 const DEBOUNCE_MS = 30_000
 const DEFAULT_LOCK_STALE_MS = 2 * 60 * 1000
 
@@ -724,10 +726,12 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
             holderPid: existing.pid,
             mtimeAgeMs,
           })
-          log(
-            `[engram-plugin] worktree-cleanup skipped evaluation: lock held by live pid ${existing.pid}`,
-          )
         }
+        // Always observable: a live sibling evaluator must not make cleanup
+        // look silently dead.
+        log(
+          `[engram-plugin] worktree-cleanup skipped evaluation: lock held by live pid ${existing.pid}`,
+        )
         return noLock
       }
       // Malformed lock with a real mtime: staleness decides.
@@ -999,7 +1003,9 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           isLocked: entry.locked === true,
           branch,
           headSha,
-          liveSession: branch ? await liveSessionFor(candidateReal) : false,
+          // The keep decision is made without consulting live sessions, so
+          // no session scan is spent on early-path candidates.
+          liveSession: false,
           insideConfiguredPool: false,
           removeForeignRepositories: false,
           github: "unknown",
@@ -1103,7 +1109,6 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
             return false
           }
         })()
-        const liveSession = await liveSessionFor(entryReal)
         if (!hasGit) {
           // A bare repository has no `.git` entry but is data, not an
           // orphan shell: detect it and fail closed to keep.
@@ -1115,7 +1120,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
               isCanonical: false,
               isBare: true,
               isLocked: false,
-              liveSession,
+              liveSession: false,
               insideConfiguredPool: true,
               removeForeignRepositories: false,
             })
@@ -1127,7 +1132,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
             isCanonical: false,
             isBare: false,
             isLocked: false,
-            liveSession,
+            liveSession: await liveSessionFor(entryReal),
             insideConfiguredPool: true,
             removeForeignRepositories: false,
           })
@@ -1160,7 +1165,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
             isCanonical: false,
             isBare: false,
             isLocked: false,
-            liveSession,
+            liveSession: false,
             insideConfiguredPool: true,
             removeForeignRepositories: false,
             github: "unknown",
@@ -1176,7 +1181,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           isBare: false,
           isLocked: locked === true,
           dirty,
-          liveSession,
+          liveSession: await liveSessionFor(entryReal),
           insideConfiguredPool: true,
           removeForeignRepositories: policy.removeForeignRepositories === true,
         })
@@ -1387,7 +1392,8 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       }
       // Record the evaluation start only after the viability check so a
       // transient git failure does not consume the minimum interval.
-      lastEvaluationAtMs = current
+      // Re-read the clock: lock acquisition may have taken time.
+      lastEvaluationAtMs = now()
       const entries = parseWorktreeList(worktreeList.stdout)
       const canonicalReal = await realpath(canonicalDirectory).catch(() => path.resolve(canonicalDirectory))
       poolReals.length = 0

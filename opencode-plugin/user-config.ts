@@ -4,6 +4,7 @@ import * as path from "node:path"
 import type { EngramPluginOptions, EngramRepositoryMappings, RepositoryIdentityOptions } from "./identity"
 import type { WorktreeIndexPolicy } from "./worktree-index"
 import type { WorktreeCleanupPolicy } from "./worktree-cleanup"
+import { MIN_EVALUATION_INTERVAL_MINUTES } from "./worktree-cleanup"
 import type { PluginArtifactExpectation, PluginArtifactSource } from "./build-info"
 
 export const DEFAULT_ENGRAM_PLUGIN_CONFIG = ".engram/opencode.json"
@@ -147,6 +148,9 @@ export function validateWorktreeIndexPolicy(
   return validated
 }
 
+/** Minimum spacing between full evaluations; the policy floor. */
+export const MIN_EVALUATION_INTERVAL_MINUTES = 10
+
 /** Validate the cleanup policy before it reaches the evaluator (#356). */
 export function validateWorktreeCleanupPolicy(
   value: unknown,
@@ -178,9 +182,29 @@ export function validateWorktreeCleanupPolicy(
     if (typeof duration !== "number" || !Number.isFinite(duration) || duration <= 0) {
       throw new EngramConfigValidationError(`${label}.${key} must be a positive number`)
     }
-    validated[key] = duration
+    if (key === "reconcileIntervalMinutes" && duration < MIN_EVALUATION_INTERVAL_MINUTES) {
+      throw new EngramConfigValidationError(
+        `${label}.reconcileIntervalMinutes must be at least ${MIN_EVALUATION_INTERVAL_MINUTES} ` +
+          `(the evaluation floor)`,
+      )
+    }
   }
-  return validated
+  // Build the validated object explicitly so unknown keys never leak into
+  // the policy.
+  const known: WorktreeCleanupPolicy = {}
+  for (const key of [
+    "enabled",
+    "apply",
+    "removeForeignRepositories",
+    "projects",
+    "poolDirectories",
+    "recentSessionWindowHours",
+    "reconcileIntervalMinutes",
+    "trashRetentionDays",
+  ] as const) {
+    if (validated[key] !== undefined) known[key] = validated[key]
+  }
+  return known
 }
 
 export function validateEngramOptions(value: unknown, label: string): Partial<EngramPluginOptions> {

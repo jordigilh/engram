@@ -973,11 +973,14 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     // states the actual cause instead of routing through the generic
     // "GitHub state unavailable" gate.
     if (candidateReal === canonicalReal || !branch || !parsed) {
-      const reason = candidateReal === canonicalReal
-        ? "canonical checkout"
-        : !branch
-          ? "detached HEAD or unresolvable branch"
-          : "branch does not reference an issue or PR"
+      let reason: string
+      if (candidateReal === canonicalReal) {
+        reason = "canonical checkout"
+      } else if (!branch) {
+        reason = "detached HEAD or unresolvable branch"
+      } else {
+        reason = "branch does not reference an issue or PR"
+      }
       return {
         candidate: {
           directory: entry.directory,
@@ -1004,6 +1007,8 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     let github: GithubFacts | "unknown"
     if (cached && now() - cached.fetchedAt < GH_FACTS_TTL_MS) {
       github = cached.github
+      // Health bookkeeping only runs for live gh results: a cached success
+      // must not reset the failure counter while the endpoint is broken.
     } else if (repo && branch && now() >= ghBackoffUntil) {
       github = await fetchGithubFacts({ runGh, repo, branch, parsed })
       // Errors are not cached: a transient gh failure must be retried on the
@@ -1011,12 +1016,12 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       if (github === "unknown" || github.error === undefined) {
         cache.set(localKey, { github, fetchedAt: now() })
       }
+      recordGhResult(github, entry.directory)
     } else {
       // Repeated gh failures back off: candidates fail closed (kept) until
       // the cooldown expires instead of hammering a broken endpoint.
       github = "unknown"
     }
-    recordGhResult(github, entry.directory)
     return {
       candidate: {
         directory: entry.directory,
@@ -1529,8 +1534,12 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     const branchInfo = await runGit(["rev-parse", "--abbrev-ref", "HEAD"], candidate.directory)
     const branch = branchInfo.stdout.trim() === "HEAD" ? undefined : branchInfo.stdout.trim() || undefined
     const parsed = branch ? parseIssueOrPrNumber(branch) : undefined
-    const github = repo && branch ? await fetchGithubFacts({ runGh, repo, branch, parsed }) : "unknown"
-    recordGhResult(github, candidate.directory)
+    // Consume time honors the gh backoff like the decision pass does.
+    const github =
+      repo && branch && now() >= ghBackoffUntil
+        ? await fetchGithubFacts({ runGh, repo, branch, parsed })
+        : "unknown"
+    if (github !== "unknown") recordGhResult(github, candidate.directory)
     const reachable = branch ? await commitsRemoteReachable(branch, candidate.directory) : undefined
     const locked = await isWorktreeLocked(candidate.directory)
     return decideWorktreeRemoval({

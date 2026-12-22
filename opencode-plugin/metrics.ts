@@ -4,6 +4,8 @@
 // Events (one JSON object per line):
 //   {kind:"nudge", ts, sessionID, cli, query, hits}
 //   {kind:"engram_tool_use", ts, sessionID, tool}
+//   {kind:"worktree_cleanup_gh_error", ts, directory?, message?, consecutiveFailures?}
+//   {kind:"worktree_cleanup_lock_held", ts, lockPath?, holderPid?, mtimeAgeMs?}
 // Conversion = sessions with a nudge followed by an engram tool use.
 // Reads like: N nudges → M sessions converted (M/N %).
 
@@ -27,7 +29,12 @@ export interface EngramToolUseEvent {
 export interface CleanupMetricEvent {
   kind: "worktree_cleanup_gh_error" | "worktree_cleanup_lock_held"
   ts: string
-  [key: string]: unknown
+  directory?: string
+  message?: string
+  consecutiveFailures?: number
+  lockPath?: string
+  holderPid?: number
+  mtimeAgeMs?: number
 }
 
 export type MetricEvent = NudgeEvent | EngramToolUseEvent | CleanupMetricEvent

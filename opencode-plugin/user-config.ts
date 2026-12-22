@@ -247,12 +247,21 @@ function mergeRecord<T extends JsonObject>(base: T | undefined, override: T | un
   return merged
 }
 
+/** Shallow per-key merge shared by every nested policy block. */
+function mergeShallow<T extends Record<string, unknown>>(
+  configured: T | undefined,
+  explicit: T | undefined,
+): T | undefined {
+  if (!configured && !explicit) return undefined
+  return { ...(configured || {}), ...(explicit || {}) }
+}
+
 function mergeWorktreeIndex(
   configured: WorktreeIndexPolicy | undefined,
   explicit: WorktreeIndexPolicy | undefined,
 ): WorktreeIndexPolicy | undefined {
-  if (!configured && !explicit) return undefined
-  const merged = { ...(configured || {}), ...(explicit || {}) }
+  const merged = mergeShallow(configured, explicit)
+  if (!merged) return undefined
   if (configured?.familyRoots || explicit?.familyRoots) {
     const familyRoots = Object.create(null) as Record<string, string[]>
     Object.assign(familyRoots, configured?.familyRoots || {}, explicit?.familyRoots || {})
@@ -261,12 +270,18 @@ function mergeWorktreeIndex(
   return merged
 }
 
+function mergeWorktreeCleanup(
+  configured: WorktreeCleanupPolicy | undefined,
+  explicit: WorktreeCleanupPolicy | undefined,
+): WorktreeCleanupPolicy | undefined {
+  return mergeShallow(configured, explicit)
+}
+
 function mergePluginArtifact(
   configured: PluginArtifactExpectation | undefined,
   explicit: PluginArtifactExpectation | undefined,
 ): PluginArtifactExpectation | undefined {
-  if (!configured && !explicit) return undefined
-  return { ...(configured || {}), ...(explicit || {}) }
+  return mergeShallow(configured, explicit)
 }
 
 /** Merge deployment config first, with explicit OpenCode options as an override. */

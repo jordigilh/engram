@@ -2222,6 +2222,11 @@ pub struct SerenaWorkspaceAdapter {
     /// must have before starting a cold spawn; the budget floor's +5s probe
     /// margin is deliberately excluded so a fresh caller always passes.
     spawn_cost: Duration,
+    /// Startup-prewarm allowlist (issue #355): `None` prewarms every allowed
+    /// root (unchanged default); `Some(set)` prewarms only the listed roots
+    /// (an empty set prewarms nothing). Prewarm-only — authorization still
+    /// comes from `allowed_roots`, and excluded roots spawn on demand.
+    prewarm_roots: Option<HashSet<PathBuf>>,
     /// Workspaces whose prewarm has been started and not yet adopted by a
     /// first activation. Adoption is one-shot even when readiness fails.
     prewarmed: Arc<StdMutex<HashSet<String>>>,
@@ -2317,6 +2322,22 @@ impl SerenaWorkspaceAdapter {
         let catalog_workspace = authorizer
             .catalog_workspace()
             .ok_or_else(|| "Serena supervisor requires at least one allowed root".to_string())?;
+        let prewarm_roots = match &spec.prewarm_roots {
+            Some(entries) => {
+                let mut resolved = HashSet::new();
+                for entry in entries {
+                    let normalized = normalize_path(&expand_home(entry.trim()));
+                    if !authorizer.roots().contains(&normalized) {
+                        return Err(format!(
+                            "Serena prewarm_roots entry {entry:?} must appear in allowed_roots"
+                        ));
+                    }
+                    resolved.insert(normalized);
+                }
+                Some(resolved)
+            }
+            None => None,
+        };
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs_f64(timeout_seconds))
@@ -2413,6 +2434,7 @@ impl SerenaWorkspaceAdapter {
                 .unwrap_or(SerenaSupervisorSpec::DEFAULT_MAX_PROCESSES),
             call_wait,
             spawn_cost,
+            prewarm_roots,
             prewarmed,
             runtimes,
             generations,
@@ -3464,7 +3486,21 @@ impl BackendAdapter for SerenaWorkspaceAdapter {
 
     async fn prewarm_workspaces(&self) -> Vec<(String, String)> {
         let mut failures = Vec::new();
-        for root in self.authorizer.roots().iter().take(self.prewarm_limit) {
+        // The prewarm allowlist (issue #355) only narrows which authorized
+        // roots get a startup instance; authorization and on-demand spawns
+        // are unchanged. Filter before the budget cap so excluded roots do
+        // not consume `prewarm_limit` slots.
+        for root in self
+            .authorizer
+            .roots()
+            .iter()
+            .filter(|root| {
+                self.prewarm_roots
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains(*root))
+            })
+            .take(self.prewarm_limit)
+        {
             let workspace = root.to_string_lossy().into_owned();
             // Mark before the await so a call arriving during startup adopts
             // the in-flight prewarm instead of recycling it.
@@ -3856,6 +3892,7 @@ mod tests {
             // that exercise the preference set it explicitly.
             lru_min_age_s: 0.0,
             max_processes: Some(3),
+            prewarm_roots: None,
             ready_timeout_s: 1.0,
             liveness_timeout_s: 1.0,
             liveness_cache_s: 5.0,
@@ -6393,6 +6430,157 @@ mod tests {
                 .unwrap();
         assert!(adapter.prewarm_workspaces().await.is_empty());
         assert_eq!(supervisor.process_count().await, 1);
+        supervisor.stop().await;
+    }
+
+    fn two_root_spec(alpha: &Path, beta: &Path) -> SerenaSupervisorSpec {
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.allowed_roots = vec![
+            alpha.to_string_lossy().into_owned(),
+            beta.to_string_lossy().into_owned(),
+        ];
+        settings
+    }
+
+    #[tokio::test]
+    async fn startup_prewarm_spawns_only_roots_listed_in_prewarm_roots() {
+        let alpha = temp_dir("prewarm-skip-alpha");
+        let beta = temp_dir("prewarm-skip-beta");
+        let mut settings = two_root_spec(&alpha, &beta);
+        settings.prewarm_roots = Some(vec![beta.to_string_lossy().into_owned()]);
+        let launcher = FakeLauncher::new();
+        let supervisor = Arc::new(
+            SerenaSupervisor::new(
+                &settings,
+                launcher.clone(),
+                Arc::new(FakeProbe {
+                    alive: AtomicBool::new(true),
+                    ..Default::default()
+                }),
+                FakeClock::new(),
+            )
+            .unwrap(),
+        );
+        let adapter =
+            SerenaWorkspaceAdapter::with_supervisor(&settings, Arc::clone(&supervisor), 2.0)
+                .unwrap();
+        assert!(adapter.prewarm_workspaces().await.is_empty());
+        assert_eq!(supervisor.process_count().await, 1);
+        let launched = launcher.launches();
+        assert_eq!(
+            launched
+                .iter()
+                .map(|spec| spec.workspace.clone())
+                .collect::<Vec<_>>(),
+            vec![std::fs::canonicalize(&beta)
+                .unwrap_or_else(|_| beta.clone())
+                .to_string_lossy()
+                .into_owned()],
+            "the excluded root must not consume a startup prewarm slot"
+        );
+        supervisor.stop().await;
+    }
+
+    #[tokio::test]
+    async fn prewarm_roots_empty_disables_startup_prewarm_entirely() {
+        let alpha = temp_dir("prewarm-none-alpha");
+        let beta = temp_dir("prewarm-none-beta");
+        let mut settings = two_root_spec(&alpha, &beta);
+        settings.prewarm_roots = Some(Vec::new());
+        let launcher = FakeLauncher::new();
+        let supervisor = Arc::new(
+            SerenaSupervisor::new(
+                &settings,
+                launcher.clone(),
+                Arc::new(FakeProbe {
+                    alive: AtomicBool::new(true),
+                    ..Default::default()
+                }),
+                FakeClock::new(),
+            )
+            .unwrap(),
+        );
+        let adapter =
+            SerenaWorkspaceAdapter::with_supervisor(&settings, Arc::clone(&supervisor), 2.0)
+                .unwrap();
+        assert!(adapter.prewarm_workspaces().await.is_empty());
+        assert_eq!(supervisor.process_count().await, 0);
+        assert!(launcher.launches().is_empty());
+        supervisor.stop().await;
+    }
+
+    #[test]
+    fn prewarm_roots_entry_outside_allowed_roots_fails_closed() {
+        let alpha = temp_dir("prewarm-strict-alpha");
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.allowed_roots = vec![alpha.to_string_lossy().into_owned()];
+        settings.prewarm_roots = Some(vec!["/not/an/allowed/root".into()]);
+        let error = SerenaWorkspaceAdapter::from_spec(&settings, 2.0)
+            .err()
+            .expect("adapter construction must fail");
+        assert!(error.contains("must appear in allowed_roots"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn prewarm_exclusion_still_authorizes_and_serves_the_excluded_root_on_demand() {
+        let alpha = temp_dir("prewarm-ondemand-alpha");
+        let beta = temp_dir("prewarm-ondemand-beta");
+        let mut settings = two_root_spec(&alpha, &beta);
+        settings.prewarm_roots = Some(vec![beta.to_string_lossy().into_owned()]);
+        settings.port_base = next_script_port();
+        settings.port_span = 8;
+        let launcher = ScriptedLauncher::new(vec![
+            ok(1, json!({})),
+            raw(202, ""),
+            ok(
+                2,
+                json!({"content": [{"type": "text", "text": "Your Serena session id is 'x'"}]}),
+            ),
+            ok(
+                3,
+                json!({"content": [{"type": "text", "text": "activated"}]}),
+            ),
+            ok(
+                4,
+                json!({"content": [{"type": "text", "text": "found"}], "isError": false}),
+            ),
+        ]);
+        let supervisor = Arc::new(
+            SerenaSupervisor::new(
+                &settings,
+                launcher.clone(),
+                Arc::new(FakeProbe {
+                    alive: AtomicBool::new(true),
+                    ..Default::default()
+                }),
+                FakeClock::new(),
+            )
+            .unwrap(),
+        );
+        let adapter =
+            SerenaWorkspaceAdapter::with_supervisor(&settings, Arc::clone(&supervisor), 2.0)
+                .unwrap();
+        // The excluded root remains authorized: allowed_roots still gates
+        // every ?workspace request (the exclusion is prewarm-only).
+        adapter
+            .authorizer
+            .authorize(&alpha.to_string_lossy())
+            .await
+            .unwrap();
+        assert!(adapter.prewarm_workspaces().await.is_empty());
+        assert_eq!(supervisor.process_count().await, 1);
+        // A tool call against the excluded root spawns on demand and is
+        // served, instead of being prewarmed at startup.
+        let result = adapter
+            .call_tool_with_workspace(
+                "find_symbol",
+                json!({"name_path_pattern": "Foo"}),
+                &alpha.to_string_lossy(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["content"][0]["text"], "found");
+        assert_eq!(supervisor.process_count().await, 2);
         supervisor.stop().await;
     }
 

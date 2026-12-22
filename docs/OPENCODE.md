@@ -170,7 +170,10 @@ canonical checkout (or pass one repeatable `--allowed-root` to the rollback
 multiplex). Exact configured roots and registered linked Git worktrees
 are accepted; arbitrary descendants, unrelated repositories, and forged Git
 metadata are rejected. Keep these roots aligned with the paths used by the
-OpenCode server. This is separate from zvec routing: zvec workspace-read tools
+OpenCode server. The optional `prewarm_roots` allowlist narrows which of those
+roots receive a startup prewarm instance (an empty list disables startup
+prewarm); it never changes authorization — `allowed_roots` still gates every
+`?workspace` request and excluded roots spawn on demand. This is separate from zvec routing: zvec workspace-read tools
 continue to use their explicit `root` argument and the existing exact-root /
 registered-worktree authorization, so sibling-repository queries do not change
 Serena's active workspace.

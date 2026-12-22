@@ -122,6 +122,15 @@ pub struct SerenaSupervisorSpec {
     /// incumbents.
     pub lru_min_age_s: f64,
     pub max_processes: Option<usize>,
+    /// Startup-prewarm allowlist (issue #355). `None` keeps the default: every
+    /// allowed root is prewarmed up to the process budget. `Some(entries)`
+    /// prewarms only the listed roots; `Some(vec![])` prewarms nothing, for
+    /// deployments that develop only on linked worktrees and keep canonical
+    /// checkouts as authorization boundaries. Prewarm-only: `allowed_roots`
+    /// still authorizes every `?workspace` request, and an excluded root is
+    /// served on demand. Entries must match an `allowed_roots` entry after
+    /// normalization; the adapter fails closed at construction otherwise.
+    pub prewarm_roots: Option<Vec<String>>,
     pub ready_timeout_s: f64,
     pub liveness_timeout_s: f64,
     pub liveness_cache_s: f64,
@@ -156,12 +165,12 @@ impl SerenaSupervisorSpec {
     /// Identity of the Serena deployment a project route describes. The
     /// process-wide supervisor, runtime maps, and freshness registries are
     /// shared by this key, so per-adapter policy that the supervisor never
-    /// reads (`auth_timeout_s`, `call_wait_timeout_s`) must not split it.
-    /// The normalization list is deliberately minimal: freshness tuning
-    /// keys are also adapter-read but retained, so routes tuning them keep
-    /// distinct shared state. Normalizing only those fields before
-    /// formatting keeps every other field, including future ones, in the
-    /// key without hand-maintaining a field list.
+    /// reads (`auth_timeout_s`, `call_wait_timeout_s`, `prewarm_roots`)
+    /// must not split it. The normalization list is deliberately minimal:
+    /// freshness tuning keys are also adapter-read but retained, so routes
+    /// tuning them keep distinct shared state. Normalizing only those fields
+    /// before formatting keeps every other field, including future ones, in
+    /// the key without hand-maintaining a field list.
     ///
     /// Adding a field changes this Debug key for every deployment, including
     /// ones that never set it: a mid-flight config reload that re-parses the
@@ -171,6 +180,7 @@ impl SerenaSupervisorSpec {
         let mut deployment = self.clone();
         deployment.auth_timeout_s = Self::DEFAULT_AUTH_TIMEOUT_S;
         deployment.call_wait_timeout_s = None;
+        deployment.prewarm_roots = None;
         format!("{deployment:?}")
     }
 }
@@ -344,6 +354,7 @@ fn parse_backend(project: &str, backend: &str, settings: &Value) -> Result<Backe
             "barrier_timeout_s",
             "readiness_timeout_s",
             "recovery_command",
+            "prewarm_roots",
         ] {
             if settings.contains_key(key) {
                 return Err(format!(
@@ -490,6 +501,7 @@ fn parse_supervisor(
             "recovery_command",
             "call_wait_timeout_s",
             "restart_loop_threshold",
+            "prewarm_roots",
         ] {
             if settings.contains_key(key) {
                 return Err(format!(
@@ -676,6 +688,25 @@ fn parse_supervisor(
         None => SerenaSupervisorSpec::DEFAULT_RESTART_LOOP_THRESHOLD,
     };
     let freshness = parse_freshness(project, backend, settings)?;
+    let prewarm_roots = match settings.get("prewarm_roots") {
+        Some(value) => {
+            let entries = parse_string_list(project, backend, Some(value))?;
+            let mut roots = Vec::new();
+            for entry in entries {
+                let trimmed = entry.trim();
+                if trimmed.is_empty() {
+                    return Err(format!(
+                        "Backend {project:?}/{backend:?} prewarm_roots entries must be non-empty"
+                    ));
+                }
+                roots.push(trimmed.to_string());
+            }
+            // An empty list is valid: it disables startup prewarm for
+            // deployments that never develop on canonical checkouts.
+            Some(roots)
+        }
+        None => None,
+    };
     Ok(Some(SerenaSupervisorSpec {
         command: template,
         recovery_command,
@@ -687,6 +718,7 @@ fn parse_supervisor(
         idle_ttl_s,
         lru_min_age_s,
         max_processes,
+        prewarm_roots,
         ready_timeout_s,
         liveness_timeout_s,
         liveness_cache_s,
@@ -1468,6 +1500,131 @@ allowed_roots = ["/checkout"]
                 "expected the {key} cap in {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn prewarm_roots_allowlist_parses_and_defaults_to_all_roots() {
+        let registry = parse(
+            r#"
+[instances.demo.backends.serena]
+kind = "http"
+workspace_routing = true
+command = "/opt/serena"
+args = ["start-mcp-server", "--transport", "streamable-http", "--port", "{port}", "--project", "{workspace}"]
+allowed_roots = ["/checkout/one", "/checkout/two"]
+prewarm_roots = ["/checkout/two", "/checkout/one", "/checkout/two"]
+"#,
+        )
+        .unwrap();
+        let supervisor = registry
+            .get("demo")
+            .unwrap()
+            .backend("serena")
+            .unwrap()
+            .supervisor
+            .as_ref()
+            .expect("supervisor");
+        assert_eq!(
+            supervisor.prewarm_roots,
+            Some(vec![
+                "/checkout/two".to_string(),
+                "/checkout/one".to_string(),
+                "/checkout/two".to_string(),
+            ])
+        );
+        // Absent key keeps the unchanged default: prewarm every allowed root.
+        let registry = parse(
+            r#"
+[instances.demo.backends.serena]
+kind = "http"
+command = "/opt/serena"
+args = ["--port", "{port}"]
+allowed_roots = ["/checkout"]
+"#,
+        )
+        .unwrap();
+        let supervisor = registry
+            .get("demo")
+            .unwrap()
+            .backend("serena")
+            .unwrap()
+            .supervisor
+            .as_ref()
+            .expect("supervisor");
+        assert_eq!(supervisor.prewarm_roots, None);
+
+        // An empty allowlist is valid and means "prewarm nothing".
+        let registry = parse(
+            "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/checkout\"]\nprewarm_roots=[]\n",
+        )
+        .unwrap();
+        let supervisor = registry
+            .get("demo")
+            .unwrap()
+            .backend("serena")
+            .unwrap()
+            .supervisor
+            .as_ref()
+            .expect("supervisor");
+        assert_eq!(supervisor.prewarm_roots, Some(Vec::new()));
+
+        let error = parse(
+            "[instances.demo.backends.serena]\nkind=\"http\"\ncommand=\"/opt/serena\"\nargs=[\"--port\",\"{port}\"]\nallowed_roots=[\"/checkout\"]\nprewarm_roots=[\" \"]\n",
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("prewarm_roots entries must be non-empty"),
+            "{error}"
+        );
+
+        // The key requires a supervisor command, like every other
+        // supervisor-mode setting.
+        let error = parse(
+            "[instances.demo.backends.serena]\nkind=\"http\"\nurl=\"http://127.0.0.1:8893/mcp\"\nprewarm_roots=[\"/checkout\"]\n",
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("prewarm_roots requires a supervisor command"),
+            "{error}"
+        );
+
+        // Non-Serena backends reject the key.
+        let error = parse(
+            "[instances.demo.backends.docs]\nkind=\"http\"\nurl=\"http://127.0.0.1/mcp\"\nprewarm_roots=[\"/checkout\"]\n",
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("prewarm_roots is only valid for a Serena supervisor workspace backend"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn deployment_key_ignores_prewarm_roots() {
+        let base = SerenaSupervisorSpec {
+            command: vec!["serena".into(), "--port".into(), "{port}".into()],
+            recovery_command: Vec::new(),
+            env: Default::default(),
+            allowed_roots: vec!["/checkout".into()],
+            port_base: 19_000,
+            port_span: 200,
+            auth_timeout_s: 5.0,
+            idle_ttl_s: 1_800.0,
+            lru_min_age_s: 900.0,
+            max_processes: Some(3),
+            prewarm_roots: None,
+            call_wait_timeout_s: None,
+            restart_loop_threshold: SerenaSupervisorSpec::DEFAULT_RESTART_LOOP_THRESHOLD,
+            ready_timeout_s: 30.0,
+            liveness_timeout_s: 15.0,
+            liveness_cache_s: 30.0,
+            freshness: Default::default(),
+        };
+        let drifted = SerenaSupervisorSpec {
+            prewarm_roots: Some(vec!["/checkout".into()]),
+            ..base.clone()
+        };
+        assert_eq!(base.deployment_key(), drifted.deployment_key());
     }
 
     #[test]

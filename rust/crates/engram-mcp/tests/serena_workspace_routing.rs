@@ -436,6 +436,7 @@ fn specification(roots: &[std::path::PathBuf], port_base: u16) -> SerenaSupervis
         // (optional_positive_f64 rejects it); programmatic specs can.
         lru_min_age_s: 0.0,
         max_processes: Some(3),
+        prewarm_roots: None,
         ready_timeout_s: 5.0,
         liveness_timeout_s: 2.0,
         liveness_cache_s: 30.0,

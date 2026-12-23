@@ -85,13 +85,21 @@ export class EngramZvecReadinessError extends Error {
   }
 }
 
-function runGit(args: string[], directory: string, timeoutMs = 5000): Promise<string> {
+/** One spawn implementation, two projections: runGit keeps the historical
+ * always-resolves semantics ("" on failure, never rejects); runGitStatus
+ * surfaces the exit status for callers that must distinguish a failed or
+ * timed-out lookup from a successful empty result. */
+function runGitStatus(args: string[], directory: string, timeoutMs = 5000): Promise<{ ok: boolean; stdout: string }> {
   return new Promise((resolve) => {
     execFile("git", args, { cwd: directory, timeout: timeoutMs }, (error, stdout) => {
-      if (error) resolve("")
-      else resolve(String(stdout || ""))
+      resolve({ ok: !error, stdout: String(stdout || "") })
     })
   })
+}
+
+async function runGit(args: string[], directory: string, timeoutMs = 5000): Promise<string> {
+  const { ok, stdout } = await runGitStatus(args, directory, timeoutMs)
+  return ok ? stdout : ""
 }
 
 async function detectBranch(directory: string): Promise<string | undefined> {
@@ -108,12 +116,16 @@ async function detectBranch(directory: string): Promise<string | undefined> {
 // Remotes cannot change within one plugin process; memoized so the
 // canonical remotes are detected once even though both the MCP identity
 // resolution and the cleanup wiring need them. Only SUCCESSFUL detections
-// are cached: a transient git failure returns [] without caching, so the
-// next caller retries. Growth is bounded by the number of distinct checkout
+// are cached: the memo body checks the exit status itself and evicts the
+// cache entry for a failed or timed-out lookup — the next caller retries.
+// A successful repository with no remotes is a valid empty list and IS
+// cached. Growth is bounded by the number of distinct checkout
 // directories the process sets up in.
-/** Outcome-aware git runner for probes that must distinguish failure from
- * empty output (the plain runGit helper resolves "" on error). */
-function runGitOutcome(args: string[], directory: string, timeoutMs = 5000): Promise<{ ok: boolean; stdout: string }> {
+/** One spawn implementation, two projections: runGit keeps the historical
+ * always-resolves semantics ("" on failure, never rejects); runGitStatus
+ * surfaces the exit status for callers that must distinguish a failed or
+ * timed-out lookup from a successful empty result. */
+function runGitStatus(args: string[], directory: string, timeoutMs = 5000): Promise<{ ok: boolean; stdout: string }> {
   return new Promise((resolve) => {
     execFile("git", args, { cwd: directory, timeout: timeoutMs }, (error, stdout) => {
       resolve({ ok: !error, stdout: String(stdout || "") })
@@ -121,12 +133,19 @@ function runGitOutcome(args: string[], directory: string, timeoutMs = 5000): Pro
   })
 }
 
+async function runGit(args: string[], directory: string, timeoutMs = 5000): Promise<string> {
+  const { ok, stdout } = await runGitStatus(args, directory, timeoutMs)
+  return ok ? stdout : ""
+}
+
 const remotesCache = new Map<string, Promise<{ ok: boolean; remotes: string[] }>>()
+/** Memoized origin-remotes detection with a success flag, for callers that
+ * must fail closed on a transient failure (the cleanup anchor). */
 function detectRemotesOutcome(directory: string): Promise<{ ok: boolean; remotes: string[] }> {
   let cached = remotesCache.get(directory)
   if (!cached) {
     cached = (async () => {
-      const out = await runGitOutcome(["remote", "-v"], directory)
+      const out = await runGitStatus(["remote", "-v"], directory)
       if (!out.ok) {
         // Transient failure: do not cache; the next caller retries.
         remotesCache.delete(directory)
@@ -147,7 +166,9 @@ function detectRemotesOutcome(directory: string): Promise<{ ok: boolean; remotes
   }
   return cached
 }
-function detectRemotes(directory: string): Promise<string[]> {
+
+/** Memoized origin-remotes detection for one checkout directory. */
+export function detectRemotes(directory: string): Promise<string[]> {
   return detectRemotesOutcome(directory).then((outcome) => outcome.remotes)
 }
 
@@ -559,12 +580,13 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => Promise<voi
   // Report-only unless the deployment policy sets apply: true.
   const cleanupPolicy = options.worktreeCleanup || {}
   // The evaluator is created when ANY route this repository's branches can
-  // resolve to opted in — not just this project's own route. This includes
-  // branch routes defined at the top level and the repository-mapped
-  // default project. Note: top-level branchRoutes SHADOW a repository
-  // mapping's own branchRoutes (resolveRepositoryOptions replaces the
-  // mapped routes when top-level routes exist), so collecting from both is
-  // exactly consistent with what resolveBranchRouteProject can resolve.
+  // resolve to opted in — not just this project's own route. Without an
+  // explicit options.project that includes branch routes defined at the
+  // top level and the repository-mapped default project (top-level
+  // branchRoutes SHADOW a repository mapping's own branchRoutes, so
+  // collecting from both matches what resolveBranchRouteProject can
+  // resolve); with an explicit options.project every branch resolves to
+  // it, so it is the only enablement target.
   // detectRemotes is memoized per directory; resolveEngramState usually
   // primed the canonical directory's entry already, though a worktree
   // location's routeDirectory can differ from canonicalDirectory, in which
@@ -587,15 +609,27 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => Promise<voi
   }
   const routeRemotes = remotesOutcome.remotes
   const routeResolvedOptions = resolveRepositoryOptions(routeBasename, routeRemotes, options)
-  const cleanupRouteTargets = new Set<string>([identity.project, canonicalIdentity.project])
-  // The repository-mapped default project: candidate branches without a
-  // branch route resolve to it via resolveBranchRouteProject.
-  if (routeResolvedOptions.project) cleanupRouteTargets.add(routeResolvedOptions.project)
-  for (const route of Object.values(options.branchRoutes || {})) {
-    if (route) cleanupRouteTargets.add(route)
-  }
-  for (const route of Object.values(routeResolvedOptions.branchRoutes || {})) {
-    if (route) cleanupRouteTargets.add(route)
+  // With an explicit options.project, every candidate branch resolves to
+  // that project (it overrides the repository mapping AND the branch
+  // routes), so enablement must consider only it — collecting branch-route
+  // targets here would arm non-Git pool trashing under a configuration
+  // whose Git candidates can never resolve to those routes. Without an
+  // explicit project, branch routes are reachable and are collected.
+  const cleanupRouteTargets = new Set<string>(
+    options.project
+      ? [options.project]
+      : [identity.project, canonicalIdentity.project],
+  )
+  if (!options.project) {
+    // The repository-mapped default project: candidate branches without a
+    // branch route resolve to it via resolveBranchRouteProject.
+    if (routeResolvedOptions.project) cleanupRouteTargets.add(routeResolvedOptions.project)
+    for (const route of Object.values(options.branchRoutes || {})) {
+      if (route) cleanupRouteTargets.add(route)
+    }
+    for (const route of Object.values(routeResolvedOptions.branchRoutes || {})) {
+      if (route) cleanupRouteTargets.add(route)
+    }
   }
   const cleanupEnabled =
     remotesOutcome.ok &&
@@ -696,7 +730,8 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => Promise<voi
       loadSessionStores: async () => {
         // The scan/prune schedule lives in the testable scanSessionStores
         // helper: mutation-free read, dead-key retention until entries age
-        // out, grace pruning for unprunable PIDs, observable page cap.
+        // out, live-owner keys never scan-pruned (owners remove their own
+        // empty store on write), a truncated page cap fails the refresh.
         return scanSessionStores({
           prefix: sessionStorePrefix,
           ownPid: process.pid,
@@ -716,9 +751,16 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => Promise<voi
         // matching the plugin-storage Schema.Json contract. Single-writer
         // semantics: the key receives exactly this instance's current
         // (pruned) map — merging with the previous content would resurrect
-        // entries pruned from memory. A same-PID restart drops the dead
-        // instance's recent observations; entries are recency-bounded and
-        // re-observed on the next session event.
+        // entries pruned from memory. An empty pruned map removes the key:
+        // live owners prune their own expired store (the scan never removes
+        // a live owner's key, so a fully-idle instance must not leave it
+        // behind forever). A same-PID restart drops the dead instance's
+        // recent observations; entries are recency-bounded and re-observed
+        // on the next session event.
+        if (Object.keys(state).length === 0) {
+          await ctx.storage.remove(sessionStoreKey)
+          return
+        }
         await ctx.storage.set(sessionStoreKey, JSON.parse(JSON.stringify(state)))
       },
       isBranchRouteEnabled: (branch: string) => {

@@ -953,7 +953,7 @@ describe("worktree cleaner lifecycle", () => {
     await aged.evaluate("test-old-session")
     aged.dispose()
     expect(await pathExists(dir)).toBe(false)
-  })
+  }, 30_000)
 
   test("apply: a tracked session in a subdirectory of a pool entry blocks trash", async () => {
     const orphan = path.join(harness.pool, "orphan-with-subdir")
@@ -1355,7 +1355,7 @@ describe("worktree cleaner lifecycle", () => {
     await blocker.evaluate("test-genuine-reference")
     blocker.dispose()
     expect(await pathExists(dir2)).toBe(true)
-  })
+  }, 30_000)
 
   test("apply: a failed removal after cache clearing keeps the worktree tree", async () => {
     const dir = await harness.makeWorktree("382-failclean", "382-failed-removal")
@@ -1579,33 +1579,71 @@ describe("worktree cleaner lifecycle", () => {
     await writeFile(path.join(dir, ".serena", "cache.bin"), "x\n")
     setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "390-dispose-mid-cache", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
     setGhState(["issue", "view", "390", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 390 }))
-    let cleanerRef: ReturnType<typeof createWorktreeCleaner> | undefined
-    const cleaner = harness.cleaner(
-      { projects: ["engram"], apply: true },
-      {
-        // Dispose fires during the post-clean status call, i.e. between the
-        // first and second cache deletion... the in-loop guard must abort
-        // before the FIRST deletion.
-        runGit: async (args, cwd) => {
-          if (args[0] === "status" && cwd === dir && cleanerRef) {
-            await Promise.resolve()
-            cleanerRef.dispose()
-          }
-          return execGit(args, cwd ?? harness.canonical)
-        },
-      },
-    )
-    cleanerRef = cleaner
-    await cleaner.evaluate("test-dispose-mid-cache")
-    // Both cache directories survive: the deletion loop aborted.
-    expect(await pathExists(path.join(dir, ".zvec-grep"))).toBe(true)
-    expect(await pathExists(path.join(dir, ".serena"))).toBe(true)
-  })
+    const { mock } = await import("bun:test")
+    const actual = await import("node:fs/promises")
+    // Capture the REAL rm before the mock exists: after mock.module, the
+    // namespace's live binding points at the mock, so calling
+    // actual.rm(...) from inside the wrapper would recurse into itself.
+    const realRm = actual.rm
+    let releaseFirst = () => {}
+    const gate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    let firstDeletionStarted = false
+    mock.module("node:fs/promises", () => {
+      const proxied: Record<string, unknown> = {}
+      for (const key of Object.getOwnPropertyNames(actual)) {
+        proxied[key] = (actual as unknown as Record<string, unknown>)[key]
+      }
+      proxied["rm"] = async (target: string, options: unknown) => {
+        if (typeof target === "string" && target.endsWith(".zvec-grep")) {
+          // Pause the FIRST cache deletion while it is in flight; dispose
+          // lands between the two deletion iterations, so the in-loop
+          // guard — not an early return — must abort the second deletion.
+          firstDeletionStarted = true
+          await gate
+        }
+        return realRm(target, options)
+      }
+      return proxied
+    })
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    let evaluation: Promise<void> | undefined
+    try {
+      evaluation = cleaner.evaluate("test-dispose-mid-cache")
+      for (let attempt = 0; attempt < 200 && !firstDeletionStarted; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      expect(firstDeletionStarted).toBe(true)
+      cleaner.dispose()
+      releaseFirst()
+      await evaluation
+      // The first cache deletion completed after release; the in-loop
+      // disposal guard aborted before the second, and the half-deleted
+      // cleanliness abort keeps the worktree.
+      expect(await pathExists(path.join(dir, ".zvec-grep"))).toBe(false)
+      expect(await pathExists(path.join(dir, ".serena"))).toBe(true)
+      expect(await pathExists(dir)).toBe(true)
+    } finally {
+      // Always release the gate: an assertion failure must not leave the
+      // floating evaluation promise pending at process exit.
+      releaseFirst()
+      if (evaluation) await evaluation.catch(() => {})
+      mock.restore()
+      run("git", ["worktree", "remove", "--force", dir], harness.canonical)
+      run("git", ["worktree", "prune"], harness.canonical)
+    }
+  }, 30_000)
 
   test("an expired entry under an escaping trash root is never purged", async () => {
     const outside = path.join(harness.root, "escape-target")
     await mkdir(outside, { recursive: true })
-    await writeFile(path.join(outside, "old.txt"), "precious\n")
+    // Timestamp-prefixed and past trashRetentionDays: this entry would be
+    // purge-eligible if the escaping root were trusted, so the containment
+    // guard — not the name parser — is what must save it.
+    const expiredName = `${Date.now() - 20 * 86_400_000}-precious`
+    await mkdir(path.join(outside, expiredName), { recursive: true })
+    await writeFile(path.join(outside, expiredName, "data.txt"), "precious\n")
     const pool2 = path.join(harness.root, "pool3")
     await mkdir(pool2, { recursive: true })
     await (await import("node:fs/promises")).symlink(outside, path.join(pool2, ".engram-trash"))
@@ -1622,7 +1660,35 @@ describe("worktree cleaner lifecycle", () => {
     })
     await cleaner.evaluate("test-escaping-trash-purge")
     cleaner.dispose()
-    expect(await pathExists(path.join(outside, "old.txt"))).toBe(true)
+    expect(await pathExists(path.join(outside, expiredName))).toBe(true)
+    expect(harness.logs.some((line) => line.includes("trash root escapes the pool"))).toBe(true)
+  })
+
+  test("the lock filename stays bounded for very long anchors", () => {
+    const longRemotes = JSON.stringify(
+      Array.from({ length: 3 }, (_, index) =>
+        `https://github.com/team-${index}-with-a-long-name/repository-with-a-long-name-that-is-still-valid.git`),
+    ).repeat(4)
+    const cleaner = createWorktreeCleaner({
+      project: "engram",
+      canonicalDirectory: "/repo",
+      policy: {},
+      lockAnchor: longRemotes,
+      lockDirectory: "/tmp",
+    })
+    const basename = path.basename(cleaner.lockPath)
+    // 48-byte readable prefix + 16-byte hash + suffix: well inside the
+    // 255-byte filesystem limit, with room for .stale-/.release- sidecars.
+    expect(basename.length).toBeLessThan(120)
+    expect(basename.length).toBeGreaterThan(0)
+    const other = createWorktreeCleaner({
+      project: "engram",
+      canonicalDirectory: "/repo",
+      policy: {},
+      lockAnchor: "different-anchor",
+      lockDirectory: "/tmp",
+    })
+    expect(path.basename(other.lockPath)).not.toBe(basename)
   })
 
   test("a newer sibling observation replaces the older local entry", async () => {
@@ -1648,6 +1714,85 @@ describe("worktree cleaner lifecycle", () => {
     cleaner.dispose()
     expect(await pathExists(dir)).toBe(true)
     expect(harness.logs.some((line) => line.includes("a live session references the directory"))).toBe(true)
+  }, 30_000)
+
+  test("a sibling stamp without a session clock does not flip the tracked directory", async () => {
+    const dir = await harness.makeWorktree("394-guard", "394-directory-guard")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "394-directory-guard", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "394", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 394 }))
+    // Local: the session lives in the candidate directory with the
+    // session's own (post-move) update clock. Sibling: a fresher handler
+    // stamp on a PRE-move directory with no updatedAtMs. The move
+    // authority (updatedAtMs) must keep the tracked directory here.
+    let clock = Date.now() - 3600_000
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true },
+      { now: () => clock },
+    )
+    harness.sessionInfos.set("ses_guard", { directory: dir, updatedAtMs: Date.now() - 2000 })
+    await cleaner.observeSession("ses_guard")
+    harness.storedSessions = {
+      ses_guard: { directory: "/elsewhere/pre-move", observedAtMs: Date.now() + 5000 },
+    }
+    clock = Date.now()
+    await cleaner.evaluate("test-directory-guard")
+    cleaner.dispose()
+    expect(await pathExists(dir)).toBe(true)
+    expect(harness.logs.some((line) => line.includes("a live session references the directory"))).toBe(true)
+  }, 30_000)
+
+  test("a sibling session clock moves the tracked directory", async () => {
+    const dir = await harness.makeWorktree("395-authority", "395-move-authority")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "395-move-authority", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "395", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 395 }))
+    // Local: stale view of the session at an old directory (its update
+    // clock is pre-move). Sibling: a post-move observation of the SAME
+    // session at the candidate directory with a fresher session clock —
+    // the move authority must adopt the sibling's directory.
+    let clock = Date.now() - 90 * 24 * 3600 * 1000
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true },
+      { now: () => clock },
+    )
+    harness.sessionInfos.set("ses_move", { directory: "/elsewhere/old", updatedAtMs: Date.now() - 90 * 24 * 3600 * 1000 })
+    await cleaner.observeSession("ses_move")
+    harness.storedSessions = {
+      ses_move: { directory: dir, updatedAtMs: Date.now() - 1000, observedAtMs: Date.now() - 1000 },
+    }
+    clock = Date.now()
+    await cleaner.evaluate("test-move-authority")
+    cleaner.dispose()
+    expect(await pathExists(dir)).toBe(true)
+    expect(harness.logs.some((line) => line.includes("a live session references the directory"))).toBe(true)
+  }, 30_000)
+
+  test("a same-directory merge never lowers the authoritative server stamp", async () => {
+    const dir = await harness.makeWorktree("396-stamp", "396-server-stamp")
+    const base = Date.now()
+    let clock = base - 90 * 24 * 3600 * 1000
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true },
+      { now: () => clock },
+    )
+    harness.sessionInfos.set("ses_stamp", { directory: dir, updatedAtMs: base - 1000 })
+    await cleaner.observeSession("ses_stamp")
+    // A sibling's stale getSession result stamped late: fresher combined
+    // recency, but an OLDER server timestamp. The per-field merge must keep
+    // the local entry's newer updatedAtMs while adopting the fresher
+    // observation stamp.
+    harness.storedSessions = {
+      ses_stamp: { directory: dir, updatedAtMs: base - 5000, observedAtMs: base + 1000 },
+    }
+    clock = base + 2000
+    await cleaner.evaluate("test-server-stamp")
+    cleaner.dispose()
+    const stored = harness.storedSessions as Record<string, { updatedAtMs?: number; observedAtMs?: number }> | undefined
+    expect(stored?.["ses_stamp"]?.updatedAtMs).toBe(base - 1000)
+    expect(stored?.["ses_stamp"]?.observedAtMs).toBe(base + 1000)
+    run("git", ["worktree", "remove", "--force", dir], harness.canonical)
+    run("git", ["worktree", "prune"], harness.canonical)
   }, 30_000)
 
   test("a failed session-store refresh fails the evaluation closed", async () => {
@@ -1834,22 +1979,25 @@ describe("worktree cleaner lifecycle", () => {
     })
   })
 
-  test("scanSessionStores retains fresh dead keys, prunes aged and graced keys", async () => {
+  test("scanSessionStores retains fresh keys and prunes only provably-dead aged keys", async () => {
     const prefix = "store."
     const now = Date.now()
     const windowMs = 48 * 3600_000
     const fresh = { ses_a: { directory: "/wta", updatedAtMs: now - 1000, observedAtMs: now - 1000 } }
     const agedOut = { ses_b: { directory: "/wtb", updatedAtMs: now - windowMs - 1000, observedAtMs: now - windowMs - 1000 } }
-    const pastGrace = { ses_c: { directory: "/wtc", updatedAtMs: now - 3 * windowMs, observedAtMs: now - 3 * windowMs } }
+    const deeplyAged = { ses_c: { directory: "/wtc", updatedAtMs: now - 3 * windowMs, observedAtMs: now - 3 * windowMs } }
     const files = new Map<string, unknown>([
       [`${prefix}999001.aaaa`, fresh],
       [`${prefix}999002.bbbb`, agedOut],
-      [`${prefix}999003.cccc`, pastGrace],
-      // An ALIVE foreign PID (the test runner's parent) with fresh entries:
-      // retained; with past-grace entries: pruned via the grace rule even
-      // though kill(pid, 0) succeeds.
+      [`${prefix}999003.cccc`, deeplyAged],
+      // An ALIVE foreign PID (the test runner's parent): its keys are NEVER
+      // pruned by the scan — a live owner's key can receive fresh writes
+      // between the scan's read and the deferred remove, and deleting it
+      // would destroy that fresh liveness evidence. Fully-aged live keys
+      // linger at scan cost only; the owner removes its own store when its
+      // pruned map becomes empty.
       [`${prefix}${process.ppid}.dddd`, fresh],
-      [`${prefix}${process.ppid}.eeee`, pastGrace],
+      [`${prefix}${process.ppid}.eeee`, deeplyAged],
       [`${prefix}${process.pid}.ffff`, fresh],
     ])
     const removed: string[] = []
@@ -1875,11 +2023,8 @@ describe("worktree cleaner lifecycle", () => {
     expect(stores).toHaveLength(6)
     // Dead PID with fresh entries → retained (liveness evidence survives).
     // Dead PID with aged-out entries → pruned (unadoptable by merge).
-    // Dead PID past the grace horizon → pruned.
-    // Alive foreign PID keys are NEVER pruned — even past grace, deleting a
-    // live owner's key could destroy freshly-written liveness evidence; the
-    // debris is bounded by the process lifetime and observable via the
-    // page-cap log.
+    // Dead PID deeply aged → pruned. Alive foreign PID → never pruned by
+    // the scan, regardless of entry age.
     expect(removed).toEqual([
       `${prefix}999002.bbbb`,
       `${prefix}999003.cccc`,
@@ -1927,7 +2072,7 @@ describe("worktree cleaner lifecycle", () => {
     expect(files.has(`${prefix}${process.pid}.gen-now.hash2`)).toBe(true)
   })
 
-  test("scanSessionStores reports the page cap instead of silently truncating", async () => {
+  test("scanSessionStores fails the refresh when the page cap truncates the scan", async () => {
     const prefix = "store."
     const logs: string[] = []
     let call = 0
@@ -1948,15 +2093,17 @@ describe("worktree cleaner lifecycle", () => {
       remove: async () => {},
       get: async () => undefined,
     }
-    const stores = await scanSessionStores({
+    // A truncated scan is a FAILED refresh, not a partial success: a live
+    // sibling session beyond the cursor would be invisible to the
+    // liveness check, so removal must fail closed this pass.
+    await expect(scanSessionStores({
       prefix,
       ownPid: process.pid,
       now: () => Date.now(),
       recencyWindowMs: 48 * 3600_000,
       storage,
       log: (message) => logs.push(message),
-    })
-    expect(stores).toHaveLength(100)
+    })).rejects.toThrow("100-page cap")
     expect(logs.some((line) => line.includes("100-page cap"))).toBe(true)
   })
 

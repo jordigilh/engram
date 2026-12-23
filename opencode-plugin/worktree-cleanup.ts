@@ -640,7 +640,9 @@ function entryRecencyMs(session: StoredSession | undefined): number {
  * A key is pruned ONLY when its owning PID is provably dead (ESRCH, or a
  * previous same-PID incarnation whose generation token differs) and its
  * entries have crossed the plain recency horizon — live-owner keys are
- * never pruned. Dead-PID keys have no writers (a PID-reusing successor
+ * never pruned (the owner prunes its own store when it writes;
+ * foreign-UID or zombie PIDs count as live, so their keys linger at scan
+ * cost only). Dead-PID keys have no writers (a PID-reusing successor
  * writes a new generation key), so the get→remove window carries no
  * destructive risk; the coordinated-deletion re-read remains as
  * belt-and-suspenders and fails closed on a read error. A dead key's
@@ -692,10 +694,17 @@ export async function scanSessionStores(input: SessionStoreScanInput): Promise<R
         ? Object.values(entry.value as Record<string, StoredSession>)
         : []
       // Dead-PID keys are pruned when every entry has crossed the plain
-      // recency horizon. (There is no separate grace rule: a stricter
-      // cutoff is implied by the plain horizon, so a multiplier would be
-      // dead logic. The graceMultiplier option is retained for input
-      // compatibility and ignored.)
+      // recency horizon. Only a PROVABLY DEAD owner's fully-aged key is
+      // removable: a live owner's key is never queued (between the scan's
+      // read and the deferred remove, the owner can persist fresh session
+      // activity, and the removal would delete that fresh liveness
+      // evidence). Live owners prune their own store when they write, and
+      // keys with unparseable PIDs or foreign-UID zombies are treated as
+      // live — a lingering key costs scan work only, never correctness.
+      // There is no separate grace rule: a stricter cutoff is implied by
+      // the plain horizon, so a multiplier would be dead logic. The
+      // graceMultiplier option is retained for input compatibility and
+      // ignored.
       const agedOut = entries.every(
         (session) => entryRecencyMs(session) < now() - recencyWindowMs,
       )
@@ -725,12 +734,16 @@ export async function scanSessionStores(input: SessionStoreScanInput): Promise<R
     await storage.remove(key).catch(() => {})
   }
   if (capped) {
-    // The 100-page cap is an unlikely-but-possible truncation: keep it
-    // observable instead of silently dropping sibling stores.
+    // The 100-page cap is an unlikely-but-possible truncation: a live
+    // sibling session beyond the cursor would be invisible to the liveness
+    // check, so the refresh FAILS (the caller keeps candidates and the
+    // periodic reconcile retries) instead of returning partial stores as
+    // a successful read.
     ;(input.log || (() => {}))(
       "[engram-plugin] worktree-cleanup session-store scan hit the 100-page cap; " +
-        "stores beyond the cap were not loaded this pass",
+        "treating the refresh as failed so removal fails closed this pass",
     )
+    throw new Error("session-store scan hit the 100-page cap; stores beyond the cursor were not loaded")
   }
   return stores
 }
@@ -746,6 +759,13 @@ export interface StoredSession {
    * reports no parsable update time, so unknown-recency entries cannot block
    * forever. */
   observedAtMs: number | undefined
+}
+
+/** The greater of two optional timestamps; undefined only when both are. */
+export function maxTimestamp(a: number | undefined, b: number | undefined): number | undefined {
+  if (a === undefined) return b
+  if (b === undefined) return a
+  return Math.max(a, b)
 }
 
 export interface WorktreeCleanerOptions {
@@ -989,11 +1009,13 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     path.join(process.env["HOME"] || homedir(), ".engram", "locks")
   const lockPath = path.join(
     lockDirectory,
-    // Fixed prefix + hash of the anchor ONLY: the anchor (repository
-    // remotes) can contain credential text, so no sanitized-but-readable
-    // portion may appear in the filename — it is rendered in log lines and
-    // metrics too. The hash is stable across restarts (same anchor → same
-    // file), so lock takeover still works.
+    // Fixed prefix + hash of the anchor ONLY — bounded (the filename length
+    // is constant, so a JSON-array anchor of many remotes can never hit
+    // ENAMETOOLONG) and credential-safe: the anchor (repository remotes)
+    // can contain credential text, so no sanitized-but-readable portion may
+    // appear in the filename — it is rendered in log lines and metrics too.
+    // The hash is stable across restarts (same anchor → same file), so lock
+    // takeover still works.
     `worktree-cleanup-${createHash("sha256")
       .update(options.lockAnchor ?? project)
       .digest("hex")
@@ -1255,8 +1277,22 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           // total tie keeps the local view (fail-closed toward whichever
           // the evaluator already holds; trash recovery bounds the error).
           if (existing.directory === candidate.directory) {
-            if (sessionRecencyMs(candidate)! > sessionRecencyMs(existing)!) {
-              sessionIndex.set(id, candidate)
+            // Same directory: merge the timestamps per field (max of each),
+            // unconditionally — timestamps only ever grow, so the max is
+            // monotonic and cannot regress liveness, while a wholesale
+            // replacement could LOWER updatedAtMs (a stale getSession
+            // result stamped late) — the field a later directory-conflict
+            // resolution treats as authoritative.
+            const merged: StoredSession = {
+              directory: candidate.directory,
+              updatedAtMs: maxTimestamp(existing.updatedAtMs, candidate.updatedAtMs),
+              observedAtMs: maxTimestamp(existing.observedAtMs, candidate.observedAtMs),
+            }
+            if (
+              merged.updatedAtMs !== existing.updatedAtMs ||
+              merged.observedAtMs !== existing.observedAtMs
+            ) {
+              sessionIndex.set(id, merged)
               adopted = true
             }
           } else {

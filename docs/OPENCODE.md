@@ -497,10 +497,13 @@ remove; `apply: true` is the explicit flag that enables removal. Listing the
 route in `projects` opts the route in; `enabled: true` is a deployment-wide
 escape hatch matching the `worktreeIndex` precedent. Only the
 canonical checkout's plugin instance evaluates, guarded by a lock directory
-beside `~/.engram/locks/worktree-cleanup-<project>.lock` (the legacy single
-file is kept as a tombstone while held, so mixed-version deployments still
-back off): each holder owns an entry named for its PID, process start hash,
-and an instance nonce under `worktree-cleanup-<project>.d/`, and a contender
+beside `~/.engram/locks/worktree-cleanup-<hash>.lock` (the legacy single
+file is kept as a tombstone while held, so deployments running any build
+that derives the same `worktree-cleanup-<hash>.lock` path still back off;
+unreleased dev revisions that derived a different filename do not
+coordinate with each other — run one revision per repository): each
+holder owns an entry named for its PID, process start hash,
+and an instance nonce under `worktree-cleanup-<hash>.d/`, and a contender
 sweeps an entry only when its holder is provably dead or PID-reused — a
 live or paused holder's entry is never touched. Evaluations trigger on startup, on
 `session.idle`/`worktree.updated` events (debounced), and on a periodic

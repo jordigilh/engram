@@ -1123,6 +1123,19 @@ describe("helpers", () => {
       expect(ops.files.get(fresh)?.content).toBe("not json")
     })
 
+    test("a stale entry with JSON-but-unusable pid is capture-swept, never plain-rm'ed", async () => {
+      // Content parses but the pid is null: the entry NAME also embeds a
+      // pid, but content decides — the stale entry must go through the
+      // atomic capture protocol (observable as a rename to a claim), not a
+      // bare rm that could race a replacement.
+      const bad = `${entriesDir}/111-x-aaaa.lock`
+      const ops = genOps(new Map([[bad, { content: `${JSON.stringify({ pid: null })}\n`, mtimeMs: 0 }]]))
+      const handle = await acquireGenerationsLock({ entriesDir, legacyPath, record: recordB, staleMs: 1_000, ops })
+      expect(handle.held).toBe(true)
+      expect(ops.files.has(bad)).toBe(false)
+      expect(ops.events.some((line) => line.startsWith("rename") && line.includes(bad))).toBe(true)
+    })
+
     test("a stale legacy record with an unusable pid is swept, not held forever", async () => {
       const ops = genOps(
         new Map([[legacyPath, { content: `${JSON.stringify({ pid: null })}\n`, mtimeMs: 0 }]]),

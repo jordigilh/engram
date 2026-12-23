@@ -332,11 +332,17 @@ type PluginContext = Parameters<Parameters<typeof Plugin.define>[0]["setup"]>[0]
 
 // Session events that feed the cleanup observer (schema-verified names:
 // @opencode/schema session-event.js and session-status-event.js).
+// `session.message.content.updated` closes the continuously-busy gap: a
+// session whose only in-window activity is message streaming would
+// otherwise miss liveness refreshes between the busy/idle status events.
+// It is high-frequency, so its persistence rides the debounced trailing
+// write (one storage write per second at most).
 const CLEANUP_SESSION_EVENTS = new Set([
   "session.idle",
   "session.status",
   "session.created",
   "session.moved",
+  "session.message.content.updated",
 ])
 
 // Events that schedule an evaluation. session.status is included alongside

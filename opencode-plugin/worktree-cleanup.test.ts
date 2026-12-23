@@ -405,6 +405,9 @@ describe("parseIssueOrPrNumber", () => {
     expect(parseGitHubSlug("https://evilgithub.com/o/r")).toBeUndefined()
     expect(parseGitHubSlug("https://github.com/single")).toBeUndefined()
     expect(parseGitHubSlug("")).toBeUndefined()
+    // github.com as a PATH SEGMENT on another host is not GitHub.
+    expect(parseGitHubSlug("https://gitlab.internal/github.com/o/r")).toBeUndefined()
+    expect(parseGitHubSlug("ssh://git@mirror.example.com/github.com/o/r")).toBeUndefined()
   })
 })
 

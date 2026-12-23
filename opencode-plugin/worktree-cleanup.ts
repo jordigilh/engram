@@ -491,7 +491,14 @@ export function stripRemoteCredentials(url: string): string {
  * candidates fail closed (kept).
  */
 export function parseGitHubSlug(url: string): string | undefined {
-  const match = /(?:^|[/@])github\.com[/:]([^/\s]+)\/([^\s/]+?)(?:\.git)?$/i.exec(url)
+  // Host-anchored: github.com must be the AUTHORITY (host) of the URL, not a
+  // path segment on another host (`gitlab.internal/github.com/o/r` and
+  // `ssh://git@mirror.example.com/github.com/o/r` yield undefined). Matching
+  // the authority requires github.com to follow the scheme separator (//)
+  // plus optional userinfo, or an scp-style `user@github.com:` prefix.
+  const match =
+    /^(?:[a-z]+:\/\/(?:[^/@\s]+@)?)github\.com[/:]([^/\s]+)\/([^\s/]+?)(?:\.git)?$/i.exec(url) ||
+    /^(?:[^@\s]+@)github\.com:([^/\s]+)\/([^\s/]+?)(?:\.git)?$/i.exec(url)
   return match ? `${match[1]}/${match[2]}` : undefined
 }
 

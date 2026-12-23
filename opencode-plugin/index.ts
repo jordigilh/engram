@@ -103,17 +103,28 @@ async function detectBranch(directory: string): Promise<string | undefined> {
   }
 }
 
-async function detectRemotes(directory: string): Promise<string[]> {
-  try {
-    const out = await runGit(["remote", "-v"], directory)
-    return out
-      .split(/\r?\n/)
-      .filter((line: string) => /\(fetch\)$/.test(line.trim()))
-      .map((line: string) => line.trim().split(/\s+/)[1])
-      .filter(Boolean)
-  } catch {
-    return []
+// Remotes cannot change within one plugin process; memoized so the
+// canonical remotes are detected once even though both the MCP identity
+// resolution and the cleanup wiring need them.
+const remotesCache = new Map<string, Promise<string[]>>()
+function detectRemotes(directory: string): Promise<string[]> {
+  let cached = remotesCache.get(directory)
+  if (!cached) {
+    cached = (async () => {
+      try {
+        const out = await runGit(["remote", "-v"], directory)
+        return out
+          .split(/\r?\n/)
+          .filter((line: string) => /\(fetch\)$/.test(line.trim()))
+          .map((line: string) => line.trim().split(/\s+/)[1])
+          .filter(Boolean)
+      } catch {
+        return []
+      }
+    })()
+    remotesCache.set(directory, cached)
   }
+  return cached
 }
 
 async function isGitWorktree(directory: string): Promise<boolean> {
@@ -301,6 +312,15 @@ const CLEANUP_SESSION_EVENTS = new Set([
   "session.status",
   "session.created",
   "session.moved",
+])
+
+// Events that schedule an evaluation. session.status is included alongside
+// the deprecated session.idle so a future OpenCode that stops emitting the
+// deprecated event degrades gracefully.
+const SCHEDULE_CLEANUP_EVENTS = new Set([
+  "session.idle",
+  "session.status",
+  "worktree.updated",
 ])
 
 /** Initialize Engram hooks and workspace-aware zvec readiness for this checkout. */
@@ -675,14 +695,9 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
             console.error(`[engram-plugin] worktree indexer event failed: ${message}`)
           })
         }
-        // Session/worktree event names verified against the installed
-        // @opencode/schema definitions: session.created (session-event.js),
-        // session.moved (session-event.js), session.status and session.idle
-        // (session-status-event.js; session.idle is marked deprecated there
-        // but still defined and emitted), and worktree.updated (worktree.js).
-        // Scheduling also consumes session.status so a future OpenCode that
-        // stops emitting the deprecated session.idle degrades gracefully.
-        if (worktreeCleaner && (type === "session.idle" || type === "session.status" || type === "worktree.updated")) {
+        // Event names verified against the installed @opencode/schema
+        // definitions (see the constants above).
+        if (worktreeCleaner && SCHEDULE_CLEANUP_EVENTS.has(type)) {
           worktreeCleaner.schedule(type)
         }
         const sessionID = readV2SessionID(event)

@@ -387,6 +387,14 @@ describe("parseIssueOrPrNumber", () => {
     },
   )
 
+  test("large GitHub numbers parse; compact 8-digit dates do not", () => {
+    expect(parseIssueOrPrNumber("fix-123456")).toEqual({ kind: "issue", number: 123456 })
+    expect(parseIssueOrPrNumber("pr-123456")).toEqual({ kind: "pr", number: 123456 })
+    expect(parseIssueOrPrNumber("123456-hotfix")).toEqual({ kind: "issue", number: 123456 })
+    expect(parseIssueOrPrNumber("20260122-hotfix")).toBeUndefined()
+    expect(parseIssueOrPrNumber("fix-20260122")).toBeUndefined()
+  })
+
   test("parseGitHubSlug anchors the host and allows dotted repo names", () => {
     expect(parseGitHubSlug("https://github.com/jordigilh/engram.git")).toBe("jordigilh/engram")
     expect(parseGitHubSlug("git@github.com:jordigilh/engram.git")).toBe("jordigilh/engram")
@@ -1815,6 +1823,29 @@ describe("worktree cleaner lifecycle", () => {
     expect(await pathExists(dir)).toBe(true)
     expect(harness.logs.some((line) => line.includes("cannot resolve a GitHub repository slug"))).toBe(true)
     run("git", ["remote", "set-url", "origin", "https://github.com/jordigilh/engram.git"], harness.canonical)
+  })
+
+  test("apply: a modified TRACKED file under a cache path is user data and keeps the worktree", async () => {
+    const dir = await harness.makeWorktree("394-tracked", "394-tracked-cache-file")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    // A tracked file under .serena (committed memories) with uncommitted
+    // modifications: the cache deletion must not destroy user work.
+    await mkdir(path.join(dir, ".serena"), { recursive: true })
+    await writeFile(path.join(dir, ".serena", "memories.md"), "committed\n")
+    run("git", ["add", ".serena"], dir)
+    run("git", ["commit", "-qm", "track serena memories"], dir)
+    await writeFile(path.join(dir, ".serena", "memories.md"), "UNCOMMITTED USER WORK\n")
+    const sha2 = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "394-tracked-cache-file", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha2 }]))
+    setGhState(["issue", "view", "394", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 394 }))
+    void sha
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    await cleaner.evaluate("test-tracked-cache-file")
+    cleaner.dispose()
+    // The uncommitted modification survives.
+    expect(await pathExists(path.join(dir, ".serena", "memories.md"))).toBe(true)
+    const content = await (await import("node:fs/promises")).readFile(path.join(dir, ".serena", "memories.md"), "utf8")
+    expect(content).toContain("UNCOMMITTED USER WORK")
   })
 
   test("lock: refuses to steal from a live PID with matching start time", async () => {

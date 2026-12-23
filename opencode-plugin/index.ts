@@ -553,16 +553,18 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
     // Per-instance storage keys: each plugin instance writes only its own
     // key, so cross-instance observation merges without a lost-update race;
     // the evaluator reads every instance's key through the prefix scan. The
-    // prefix is scoped to the REPOSITORY (hash of the canonical directory),
-    // NOT the route: a sibling worktree on a branch-routed release branch
-    // derives a different identity.project but shares this prefix, so its
-    // session observations stay visible to the canonical evaluator — an
-    // opted-in release worktree cannot be removed under a live session.
-    // The key hashes this SETUP's location directory, so sibling worktree
-    // setups of one project loaded in one process never collide.
+    // prefix is anchored to the REPOSITORY (basename + sorted origin
+    // remotes), NOT the route or the location: sibling worktree setups of
+    // one repo — including degenerate locations without project.canonical,
+    // where canonicalDirectory falls back to each sibling's own directory —
+    // share the prefix, so a branch-routed release sibling's live sessions
+    // stay visible to the canonical evaluator. The key hashes this SETUP's
+    // location directory, so sibling setups loaded in one process never
+    // collide on a key.
+    const repoAnchor = JSON.stringify([routeBasename, ...[...routeRemotes].sort()])
     const sessionStorePrefix =
       `engram.worktreeCleanup.sessions.${createHash("sha256")
-        .update(canonicalDirectory)
+        .update(repoAnchor)
         .digest("hex")
         .slice(0, 12)}.`
     const sessionStoreKey =

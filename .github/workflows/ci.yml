@@ -26,7 +26,8 @@ jobs:
           # worktree-cleanup.ts drops out of the lcov entirely, and
           # worktree-index.ts reports ~85 uncovered lines that 1.4.2 (and
           # 1.5.0-macOS) count as covered. A missing SF record is not true
-          # coverage. Re-evaluate when bun fixes the Linux lcov regression.
+          # missing SF records in parallel mode). No upstream bun issue is
+          # known at pin time; file one and link it here when re-evaluating.
           bun-version: 1.4.2
 
       - name: Install plugin deps

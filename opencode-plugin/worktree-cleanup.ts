@@ -79,8 +79,16 @@ export type ParsedReference =
  * Applies to every parse form (pr-, prefixed, leading) so no branch shape
  * bypasses the guard.
  */
+/**
+ * Validate a parsed number against date/version-shape guards. GitHub
+ * numbers can be large (`fix-123456` is a legitimate reference), so there
+ * is no length ceiling; the guards reject only date-shaped references:
+ * `-MM-DD` remainders in either separator style and 8-digit compact dates
+ * (`20260122`). Applies to every parse form (pr-, prefixed, leading) so
+ * no branch shape bypasses the guard.
+ */
 function parseReferenceNumber(kind: "issue" | "pr", number: string, remainder: string): ParsedReference | undefined {
-  if (number.length > 5) return undefined
+  if (/^(19|20)\d{6}$/.test(number)) return undefined
   // Date/version shapes in either separator style: `2026-12-22-release` and
   // `2026_12_22_release` are both rejected.
   if (/^[-_]\d{1,2}[-_]\d{1,2}($|[-_])/.test(remainder)) return undefined
@@ -90,13 +98,14 @@ function parseReferenceNumber(kind: "issue" | "pr", number: string, remainder: s
 /**
  * Extract the referenced issue or PR from a branch name. A `pr-`/`pr/`
  * prefix marks a PR number; fix/feat/… prefixes and a leading number mark an
- * issue. Date- and version-shaped numbers are deliberately rejected in every
- * form (`2026-12-22-release`, `20260122-hotfix`, `pr-20260122-hotfix`,
- * `fix-2026-12-22-release`): more than five digits or a `-MM-DD` remainder
- * is not a reference. Other ambiguous names return undefined and the
- * candidate is kept — unparseable stale worktrees are a documented residual.
- * The parsed number must still resolve to a real issue via gh before any
- * removal (fail closed on coincidental numbers).
+ * issue. Date-shaped numbers are deliberately rejected in every form
+ * (`2026-12-22-release`, `2026_12_22_release`, `20260122-hotfix`,
+ * `pr-2026-12-22-release`, `fix-2026_12_22_release`): `-MM-DD` remainders
+ * and 8-digit compact dates are not references. Large GitHub numbers
+ * (`fix-123456`) parse normally. Other ambiguous names return undefined and
+ * the candidate is kept — unparseable stale worktrees are a documented
+ * residual. The parsed number must still resolve to a real issue via gh
+ * before any removal (fail closed on coincidental numbers).
  */
 export function parseIssueOrPrNumber(branch: string): ParsedReference | undefined {
   const pr = /^pr[-/](\d+)(?=$|[-_/])/i.exec(branch)
@@ -801,6 +810,42 @@ export function parseWorktreeList(output: string): GitWorktreeEntry[] {
 }
 
 /**
+ * Parse `git status --porcelain -z` output into path/status entries. Status
+ * letters may be lowercase too (submodule states: `m` modified content, `t`
+ * untracked content); both -z record shapes are accepted (see
+ * parsePorcelainZ). Rename/copy continuations are paired so renames count
+ * as tracked dirt on the new path.
+ */
+export function parsePorcelainZEntries(
+  output: string,
+): Array<{ path: string; untracked: boolean }> {
+  const tokens = output.split("\0").filter(Boolean)
+  const entries: Array<{ path: string; untracked: boolean }> = []
+  const statusPrefix = /^[A-Za-z? ][A-Za-z? ] ./
+  const statusOnly = /^[A-Za-z? ][A-Za-z? ]$/
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index]!
+    if (statusPrefix.test(token)) {
+      entries.push({ path: token.slice(3), untracked: token.startsWith("??") })
+      if (/[RCrc]/.test(token.slice(0, 2))) index += 1
+    } else if (statusOnly.test(token)) {
+      const status = token
+      const next = tokens[index + 1]
+      if (next === undefined) break
+      entries.push({ path: next, untracked: status.startsWith("??") })
+      index += 1
+      if (/[RCrc]/.test(status)) index += 1
+    } else if (entries.length > 0) {
+      // Unpaired continuation of a previous record: not a path of its own.
+      continue
+    } else {
+      entries.push({ path: token, untracked: false })
+    }
+  }
+  return entries
+}
+
+/**
  * Parse `git status --porcelain -z` output into file paths. Two record
  * shapes exist across git versions: `XY <path>` in one NUL-terminated
  * record, or `XY\0<path>\0` where the space becomes a NUL. Status letters
@@ -810,34 +855,7 @@ export function parseWorktreeList(output: string): GitWorktreeEntry[] {
  * as tracked dirt on the new path and every continuation is paired.
  */
 export function parsePorcelainZ(output: string): string[] {
-  const tokens = output.split("\0").filter(Boolean)
-  const paths: string[] = []
-  const statusPrefix = /^[A-Za-z? ][A-Za-z? ] ./
-  const statusOnly = /^[A-Za-z? ][A-Za-z? ]$/
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index]!
-    if (statusPrefix.test(token)) {
-      // `XY <path>` in one record.
-      paths.push(token.slice(3))
-      if (/[RCrc]/.test(token.slice(0, 2))) index += 1
-    } else if (statusOnly.test(token)) {
-      // `XY\0<path>\0`: status-only token, path in the next token.
-      const status = token
-      const next = tokens[index + 1]
-      if (next === undefined) break
-      paths.push(next)
-      index += 1
-      if (/[RCrc]/.test(status)) index += 1
-    } else if (paths.length > 0) {
-      // Unpaired continuation of a previous record: not a path of its own.
-      continue
-    } else {
-      // Bare path with no status prefix should not occur with -z; treat it
-      // as a path so it is never silently dropped.
-      paths.push(token)
-    }
-  }
-  return paths
+  return parsePorcelainZEntries(output).map((entry) => entry.path)
 }
 
 /** Convert Session time fields (epoch, ISO, or Date-like) to epoch ms. */
@@ -1842,9 +1860,12 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     const statusArgs = ["status", "--porcelain", "-z", "--untracked-files=normal", "--", ":/"]
     const result = await runGit(statusArgs, directory)
     if (!result.ok) return undefined
-    const entries = parsePorcelainZ(result.stdout)
+    const entries = parsePorcelainZEntries(result.stdout)
     if (entries.length === 0) return true
-    const owned = entries.every((filePath) => isOwnedCachePath(filePath))
+    // Only UNTRACKED cache content is tool-owned: a MODIFIED TRACKED file
+    // inside .zvec-grep/.serena (e.g. committed Serena memories) is user
+    // work, and deleting it would destroy uncommitted modifications.
+    const owned = entries.every((entry) => entry.untracked && isOwnedCachePath(entry.path))
     if (!owned) return false
     if (!cleanCaches) return true // dry-run: report the removal apply would perform
     // Disposal is re-checked INSIDE the deletion loop: each cache directory
@@ -1855,7 +1876,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     }
     const after = await runGit(statusArgs, directory)
     if (!after.ok) return undefined
-    return parsePorcelainZ(after.stdout).length === 0
+    return parsePorcelainZEntries(after.stdout).length === 0
   }
 
 

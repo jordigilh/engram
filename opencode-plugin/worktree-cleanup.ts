@@ -1487,18 +1487,27 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       return false
     }
     // Trashed names must be unique: two same-basename candidates trashed in
-    // the same millisecond would otherwise collide.
+    // the same millisecond would otherwise collide. Only a confirmed ENOENT
+    // proves a name is free; any other stat error aborts the trash move
+    // (observable, fail-closed) instead of attempting an unverified rename.
     let name = `${now()}-${path.basename(candidate.directory)}`
     let target = path.join(trashDir, name)
+    let nameVerified = false
     for (let attempt = 1; ; attempt += 1) {
       try {
         await stat(target)
         name = `${now()}-${attempt}-${path.basename(candidate.directory)}`
         target = path.join(trashDir, name)
-      } catch {
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          log(`[engram-plugin] worktree-cleanup refused to trash into ${trashDir}: name probe failed (${(error as NodeJS.ErrnoException).code})`)
+          return false
+        }
+        nameVerified = true
         break
       }
     }
+    if (!nameVerified) return false
     if (disposed) return false
     await rename(candidate.directory, target)
     log(`[engram-plugin] worktree-cleanup trashed ${candidate.directory} -> ${target}`)
@@ -2025,8 +2034,11 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     if (scheduledTimer) clearTimeout(scheduledTimer)
     if (reconcileTimer) clearInterval(reconcileTimer)
     if (persistTimer) {
+      // Flush the pending trailing write: dispose is terminal for this
+      // instance, so the most recent observations must not be dropped.
       clearTimeout(persistTimer)
       persistTimer = undefined
+      void writeSessionIndex()
     }
     cache.clear()
   }

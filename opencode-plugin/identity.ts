@@ -13,6 +13,7 @@
 // this implements.
 import type { WorktreeIndexPolicy } from "./worktree-index"
 import type { WorktreeCleanupPolicy } from "./worktree-cleanup"
+import { stripRemoteCredentials } from "./worktree-cleanup"
 import type { PluginArtifactExpectation } from "./build-info"
 
 /** Query parameter carried by every generated or explicit Engram MCP URL. */
@@ -71,8 +72,10 @@ export function normalizeRepositoryRemote(remote: string): string {
   // Same credential stripping as detectRemotes (AFTER the conventional
   // git@/ssh://git@ forms are converted): a configured remote key embedding
   // credentials (a common private-mirror/PAT pattern) must still match the
-  // credential-free detected remote, and vice versa.
-  normalized = normalized.replace(/^(https?|ssh|git|file):\/\/[^/]*@/i, "$1://")
+  // credential-free detected remote, and vice versa. A credential-stripped
+  // ssh:// URL (no git@ left) also converges to https:// so both sides of
+  // the comparison land on one canonical form.
+  normalized = stripRemoteCredentials(normalized).replace(/^ssh:\/\//i, "https://")
   return normalized.replace(/\.git$/, "")
 }
 
@@ -153,7 +156,9 @@ export function projectFromRepositoryMappingFlag(
 /**
  * Resolve the gateway route a candidate branch maps to, with exactly the
  * precedence the plugin's own routing (resolveEngramState) uses: repository
- * mappings are resolved from the remotes, a branch route overrides a
+ * options are resolved from the remotes of the caller-provided basename —
+ * which resolveEngramState sets to the CANONICAL checkout's basename for
+ * every worktree in the project — a branch route overrides a
  * repository-mapped default, and an explicit top-level project wins over
  * both. Used by the worktree cleanup's cross-route protection (#356).
  */

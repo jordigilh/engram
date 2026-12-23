@@ -687,11 +687,12 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => Promise<voi
     // gateway route than this project (release routes, sibling mappings);
     // such a worktree is only cleaned when THAT route opted in. Resolution
     // mirrors the plugin's real routing (resolveEngramState) exactly,
-    // including the projectFromRepositoryMapping precedence and per-checkout
-    // directory basenames (release-suffixed worktree names included).
-    const resolveRouteForBranch = (branch: string, checkoutDirectory: string): string =>
+    // including the projectFromRepositoryMapping precedence — repository
+    // options are resolved from the CANONICAL checkout's basename, which is
+    // what resolveEngramState uses for every worktree in the project.
+    const resolveRouteForBranch = (branch: string): string =>
       resolveBranchRouteProject({
-        directoryBasename: repositoryDirectoryBasename(checkoutDirectory),
+        directoryBasename: routeBasename,
         branch,
         remotes: routeRemotes,
         options,
@@ -754,8 +755,8 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => Promise<voi
         }
         await ctx.storage.set(sessionStoreKey, JSON.parse(JSON.stringify(state)))
       },
-      isBranchRouteEnabled: (branch: string, checkoutDirectory: string) => {
-        const route = resolveRouteForBranch(branch, checkoutDirectory)
+      isBranchRouteEnabled: (branch: string) => {
+        const route = resolveRouteForBranch(branch)
         return shouldCleanupWorktrees(route, cleanupPolicy)
       },
       refreshWorktrees: async () => {

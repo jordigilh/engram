@@ -806,12 +806,9 @@ export interface WorktreeCleanerOptions {
   /**
    * Whether a candidate branch's gateway route opted into cleanup. Branches
    * that resolve to a route without `worktreeCleanup` enabled are kept
-   * (cross-route protection, docs/OPENCODE.md). The candidate's own
-   * directory basename is provided so route resolution mirrors the plugin's
-   * real routing per checkout (release-suffix basenames included), not just
-   * the canonical checkout's.
+   * (cross-route protection, docs/OPENCODE.md).
    */
-  isBranchRouteEnabled?: (branch: string, directory: string) => boolean
+  isBranchRouteEnabled?: (branch: string) => boolean
   refreshWorktrees?: () => Promise<void>
   realpath?: (target: string) => Promise<string>
   lockDirectory?: string
@@ -1414,6 +1411,24 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
    */
   async function observeSession(sessionID: string, options?: { immediate?: boolean }): Promise<void> {
     if (disposed || !sessionID || !getSession) return
+    // High-frequency events are throttled PER SESSION BEFORE the storage
+    // round-trip: when the freshest evidence is inside the debounce window,
+    // neither the session.get call nor the O(n) prune runs — streaming
+    // bursts cost one refresh per session per second instead of one per
+    // chunk. Terminal events bypass this (immediate persistence is their
+    // whole point). The existing entry is untouched, so a quick
+    // session.moved after a recent observation keeps its prior directory
+    // until the window elapses — bounded by the debounce window.
+    if (!options?.immediate) {
+      const existingEarly = sessionIndex.get(sessionID)
+      if (
+        existingEarly &&
+        existingEarly.observedAtMs !== undefined &&
+        now() - existingEarly.observedAtMs < PERSIST_DEBOUNCE_MS
+      ) {
+        return
+      }
+    }
     await ensureSessionIndex()
     let info: { directory: string; updatedAtMs: number | undefined } | undefined
     try {
@@ -1425,14 +1440,6 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     // must not persist into a torn-down storage port.
     if (disposed) return
     const existing = sessionIndex.get(sessionID)
-    // High-frequency events are throttled PER SESSION: when the freshest
-    // evidence is inside the debounce window, the storage round-trip (and
-    // the O(n) prune) is skipped — streaming bursts cost one refresh per
-    // session per second instead of one per chunk. Terminal events bypass
-    // this (immediate persistence is their whole point).
-    if (!options?.immediate && existing && existing.observedAtMs !== undefined) {
-      if (now() - existing.observedAtMs < PERSIST_DEBOUNCE_MS) return
-    }
     // An unresolvable session (terminal event for an already-deleted
     // session) must not manufacture fresh liveness evidence: the existing
     // entry is preserved unchanged, and a never-seen session is not created.
@@ -1513,14 +1520,16 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
    * audit's 13 stale removals all had branches on their own repos' origins,
    * so they still land; a branch merely pushed to an unrelated fork/remote
    * no longer authorizes removal. When the origin cannot be resolved to a
-   * GitHub slug the caller fails closed (github "unknown" → keep), and a
-   * missing origin remote here also fails closed.
+   * GitHub slug the caller fails closed (github "unknown" → keep). The
+   * already-resolved repo slug is threaded in — evaluate resolved it once,
+   * so this probe costs no per-candidate `git remote get-url` subprocess.
    */
-  async function commitsRemoteReachable(branch: string, directory: string): Promise<boolean | undefined> {
-    const originUrl = await runGit(["remote", "get-url", "origin"], canonicalDirectory)
-    if (!originUrl.ok) return undefined
-    // Credentials stripped before parsing so no derived text carries them.
-    if (!parseGitHubSlug(stripRemoteCredentials(originUrl.stdout.trim()))) return undefined
+  async function commitsRemoteReachable(
+    branch: string,
+    directory: string,
+    repo: string | undefined,
+  ): Promise<boolean | undefined> {
+    if (!repo) return undefined
     const result = await runGit(
       ["rev-list", "--count", `${branch}`, "--not", "--remotes=origin", "--"],
       directory,
@@ -1619,7 +1628,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     // Cross-route protection: a branch mapping to a gateway route whose
     // deployment policy did not opt into cleanup is kept. Computed before
     // the early-return block so a non-opted route spends no gh subprocess.
-    const routeEnabled = isBranchRouteEnabled && branch ? isBranchRouteEnabled(branch, entry.directory) : true
+    const routeEnabled = isBranchRouteEnabled && branch ? isBranchRouteEnabled(branch) : true
     // Cheapest gates first: the canonical checkout, detached HEADs,
     // unparseable branches, and non-opted routes are kept regardless of
     // GitHub state, so no dirty/reachability/gh subprocess is spent on them.
@@ -1681,7 +1690,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         decision: keep(dirty ? "dirty worktree" : "Git status unavailable"),
       }
     }
-    const reachable = await commitsRemoteReachable(branch, entry.directory)
+    const reachable = await commitsRemoteReachable(branch, entry.directory, repo)
     // Anti-storm cache: gh facts keyed by local facts, reused inside their
     // own TTL so unchanged candidates cost no gh subprocess.
     const localKey = `${branch}|${headSha}|${dirty}`
@@ -2531,7 +2540,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         ? await fetchGithubFacts({ runGh, repo, branch, parsed })
         : "unknown"
     if (github !== "unknown") recordGhResult(github, candidate.directory)
-    const reachable = branch ? await commitsRemoteReachable(branch, candidate.directory) : undefined
+    const reachable = branch ? await commitsRemoteReachable(branch, candidate.directory, repo) : undefined
     const locked = await isWorktreeLocked(candidate.directory)
     return decideWorktreeRemoval({
       ...candidate,
@@ -2543,7 +2552,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       lockUnknown: locked === undefined,
       // The branch may have changed since the decision pass: re-resolve the
       // route opt-in from the re-read branch, not the stale value.
-      routeEnabled: isBranchRouteEnabled && branch ? isBranchRouteEnabled(branch, candidate.directory) : candidate.routeEnabled,
+      routeEnabled: isBranchRouteEnabled && branch ? isBranchRouteEnabled(branch) : candidate.routeEnabled,
       branch,
       headSha,
       github,

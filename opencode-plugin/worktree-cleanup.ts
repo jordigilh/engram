@@ -1548,8 +1548,15 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
   async function purgeTrash(): Promise<void> {
     for (const targetReal of await listPurgeableTrash()) {
       if (disposed) return
-      await rm(targetReal, { recursive: true, force: true })
-      log(`[engram-plugin] worktree-cleanup purged trash entry ${targetReal}`)
+      try {
+        await rm(targetReal, { recursive: true, force: true })
+        log(`[engram-plugin] worktree-cleanup purged trash entry ${targetReal}`)
+      } catch (error) {
+        // A busy/protected entry must not abort the remaining purges; the
+        // periodic reconcile retries it on the next pass.
+        const message = error instanceof Error ? error.message : String(error)
+        log(`[engram-plugin] worktree-cleanup failed to purge ${targetReal}: ${message}`)
+      }
     }
   }
 
@@ -1696,6 +1703,11 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     // a lock-contended cycle nor a transient git failure consumes it.
     const release = acquired.release
     try {
+      // Evict expired gh-facts cache entries so the map cannot grow without
+      // bound across evaluations (the TTL only governs reuse, not eviction).
+      for (const [key, entry] of cache) {
+        if (now() - entry.fetchedAt >= GH_FACTS_TTL_MS) cache.delete(key)
+      }
       // Retry a previously failed registry refresh even when this pass makes
       // no removals, so OpenCode's inventory cannot drift stale.
       if (refreshPending) await refreshRegistry()

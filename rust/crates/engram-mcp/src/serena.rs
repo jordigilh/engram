@@ -1415,7 +1415,7 @@ impl SerenaSupervisor {
     /// Fresh young-death marker for this key: an insert now is part of a
     /// live start-then-die cycle and must not clear the accounting.
     /// Callers must hold the state lock.
-    fn young_death_fresh(state: &mut SupervisorState, key: &str, now: f64, window: f64) -> bool {
+    fn young_death_fresh(state: &SupervisorState, key: &str, now: f64, window: f64) -> bool {
         state
             .young_death_at
             .get(key)
@@ -1908,7 +1908,7 @@ impl SerenaSupervisor {
         // (older than one restart window) is dropped with the clear.
         let young_death_fresh_now = budget.is_some()
             && Self::young_death_fresh(
-                &mut state,
+                &state,
                 &key,
                 self.clock.now(),
                 self.restart_cooldown.as_secs_f64(),

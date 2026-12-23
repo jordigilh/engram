@@ -2704,10 +2704,57 @@ describe("worktree cleaner lifecycle", () => {
       recencyWindowMs: windowMs,
       graceMultiplier: 2,
       storage,
+      // No live setup owns gen-old: it is a dead prior incarnation.
+      isGenerationLive: (generation) => generation === "gen-now",
     })
     expect(stores).toHaveLength(2)
     expect(removed).toEqual([`${prefix}${process.pid}.gen-old.hash1`])
     expect(files.has(`${prefix}${process.pid}.gen-now.hash2`)).toBe(true)
+  })
+
+  test("a same-PID sibling setup's key is never pruned, even fully aged", async () => {
+    // Sibling setups in ONE process share the pid and the prefix but not
+    // the generation: a different generation is NOT enough to prove death.
+    const prefix = "store."
+    const now = Date.now()
+    const windowMs = 1000
+    const agedSibling = { ses: { directory: "/wt", updatedAtMs: now - 3 * windowMs, observedAtMs: now - 3 * windowMs } }
+    const files = new Map<string, unknown>([[`${prefix}${process.pid}.gen-sib.hash1`, agedSibling]])
+    const removed: string[] = []
+    const storage = {
+      scan: async (options: { prefix: string; after?: string; limit: number }) => ({
+        entries: [...files.entries()]
+          .filter(([key]) => key.startsWith(options.prefix))
+          .map(([key, value]) => ({ key, value })),
+      }),
+      remove: async (key: string) => {
+        removed.push(key)
+        files.delete(key)
+      },
+      get: async (key: string) => files.get(key),
+    }
+    const stores = await scanSessionStores({
+      prefix,
+      ownPid: process.pid,
+      ownGeneration: "gen-now",
+      now: () => now,
+      recencyWindowMs: windowMs,
+      storage,
+      isGenerationLive: (generation) => generation === "gen-now" || generation === "gen-sib",
+    })
+    expect(stores).toHaveLength(1)
+    expect(removed).toEqual([])
+    // And without the callback the branch fails closed entirely.
+    const stores2 = await scanSessionStores({
+      prefix,
+      ownPid: process.pid,
+      ownGeneration: "gen-now",
+      now: () => now,
+      recencyWindowMs: windowMs,
+      storage,
+    })
+    expect(stores2).toHaveLength(1)
+    expect(removed).toEqual([])
   })
 
   test("scanSessionStores fails the refresh when the page cap truncates the scan", async () => {

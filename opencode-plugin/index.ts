@@ -122,6 +122,12 @@ async function detectBranch(directory: string): Promise<string | undefined> {
 // cached. Growth is bounded by the number of distinct checkout
 // directories the process sets up in.
 const remotesCache = new Map<string, Promise<{ ok: boolean; remotes: string[] }>>()
+/** Live plugin-setup incarnations in THIS process, keyed by session-store
+ * generation token: sibling setups in one process share the pid and the
+ * store prefix but NOT the generation, so the scan's same-PID pruning
+ * treats a different-generation key as dead only when no live setup owns
+ * that generation. */
+const liveSetupGenerations = new Set<string>()
 /** Memoized origin-remotes detection with a success flag, for callers that
  * must fail closed on a transient failure (the cleanup anchor). */
 function detectRemotesOutcome(directory: string): Promise<{ ok: boolean; remotes: string[] }> {
@@ -567,6 +573,9 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => Promise<voi
   // resolveRepositoryOptions pass are skipped entirely for the (common)
   // unconfigured deployments.
   const cleanupConfigured = options.worktreeCleanup !== undefined
+  /** This setup's session-store generation token, set inside the cleanup
+   * wiring block; the teardown unregisters it from liveSetupGenerations. */
+  let sessionGeneration: string | undefined
   const cleanupPossible =
     cleanupConfigured &&
     (cleanupPolicy.enabled === true || (cleanupPolicy.projects?.length ?? 0) > 0)
@@ -673,13 +682,19 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => Promise<voi
     // be pruned by age without ever touching a live owner's key — the
     // coordinated-deletion re-read in scanSessionStores closes the remaining
     // scan-to-removal window for the CURRENT generation's key.
-    const sessionGeneration = createHash("sha256")
+    const generation = createHash("sha256")
       .update(`${process.pid}-${Date.now()}-${Math.random()}`)
       .digest("hex")
       .slice(0, 8)
+    sessionGeneration = generation
+    // Registered for the scan's same-PID liveness check: sibling setups in
+    // ONE process share the pid and the store prefix but not the
+    // generation, so a different generation is only provably a dead prior
+    // incarnation when no live setup owns it.
+    liveSetupGenerations.add(generation)
     const sessionStoreKey =
       `${sessionStorePrefix}${process.pid}.` +
-      `${sessionGeneration}.` +
+      `${generation}.` +
       `${createHash("sha256").update(directory).digest("hex").slice(0, 8)}`
     const recencyWindowMs =
       (cleanupPolicy.recentSessionWindowHours ?? DEFAULT_RECENT_SESSION_WINDOW_HOURS) * 3600_000
@@ -727,9 +742,9 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => Promise<voi
         return scanSessionStores({
           prefix: sessionStorePrefix,
           ownPid: process.pid,
-          ownGeneration: sessionGeneration,
-          now: () => Date.now(),
+          ownGeneration: sessionGeneration,          now: () => Date.now(),
           recencyWindowMs,
+          isGenerationLive: (generation) => liveSetupGenerations.has(generation ?? ""),
           storage: {
             scan: (options) => ctx.storage.scan(options),
             remove: (key) => ctx.storage.remove(key),
@@ -797,9 +812,13 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => Promise<voi
           if (sessionID) {
             // Terminal idle/status events persist their observation
             // immediately (a crash drops at most one in-flight record);
-            // high-frequency created/moved events keep the debounced
+            // session.moved is ALSO immediate: the throttle would drop the
+            // move inside its window and the index would keep the OLD
+            // directory, so liveSessionFor would never protect the new
+            // one; high-frequency created events keep the debounced
             // trailing write.
-            const immediate = type === "session.idle" || type === "session.status"
+            const immediate =
+              type === "session.idle" || type === "session.status" || type === "session.moved"
             void worktreeCleaner.observeSession(sessionID, { immediate }).catch((error: unknown) => {
               const message = error instanceof Error ? error.message : String(error)
               console.error(`[engram-plugin] worktree-cleanup session observation failed: ${message}`)
@@ -817,6 +836,7 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => Promise<voi
   return async () => {
     controller.abort()
     worktreeIndexer?.dispose()
+    if (sessionGeneration) liveSetupGenerations.delete(sessionGeneration)
     // Await the cleaner's teardown so in-flight persistence (including the
     // flush of the pending trailing write) lands before the storage port is
     // torn down. The SDK Cleanup contract is `() => Promise<void> | void`;

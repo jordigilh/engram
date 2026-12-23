@@ -836,12 +836,24 @@ export async function removeOwnRecordAt(input: {
     return
   }
   // Foreign replacement mid-window: restore without clobbering.
+  let restored = false
   try {
     await ops.link(claimPath, target)
-  } catch {
-    /* target occupied: the successor's lock stands */
+    restored = true
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      restored = true // target occupied by a successor: its lock stands
+    } else {
+      // EXDEV/EPERM/EACCES...: the restore did NOT happen. RETAIN the
+      // captured copy — destroying it would leave a live foreign holder
+      // with no lock and no successor either — and make it observable.
+      const message = error instanceof Error ? error.message : String(error)
+      input.log?.(`[engram-plugin] worktree-cleanup could not restore captured lock ${claimPath}: ${message}`)
+    }
   }
-  await ops.rm(claimPath).catch(() => {})
+  if (restored) {
+    await ops.rm(claimPath).catch(() => {})
+  }
 }
 
 /**
@@ -936,15 +948,30 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
     let mtimeMs: number
     try {
       mtimeMs = (await ops.stat(target)).mtimeMs
-    } catch {
-      return { kind: "skip", raw: undefined } // vanished between readdir and stat: not ours to touch
+    } catch (error) {
+      // Only confirmed absence (ENOENT — vanished between readdir and
+      // stat) is conclusive: skip. Transient errors (EIO, EMFILE...) could
+      // hide a live holder: fail closed as a contender.
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return { kind: "skip", raw: undefined }
+      }
+      return { kind: "contender", raw: undefined }
     }
     let raw: string | undefined
+    let readFailed = false
     try {
       raw = await ops.readFile(target)
-    } catch {
-      raw = undefined
+    } catch (error) {
+      // Only a confirmed read failure on a PRESENT file makes the record
+      // unreadable (the malformed path, below). ENOENT means it vanished:
+      // skip. Any other error (EIO, EMFILE...) could hide a live holder's
+      // record: fail closed as a contender.
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return { kind: "skip", raw: undefined }
+      }
+      readFailed = true
     }
+    if (readFailed) return { kind: "contender", raw: undefined }
     const parsed = parseLockRecord(raw)
     // Malformed is decided by CONTENT alone: unparseable JSON, or a record
     // without a usable pid, always routes to the stale-gated atomic capture
@@ -1268,6 +1295,12 @@ export interface SessionStoreScanInput {
   graceMultiplier?: number
   storage: SessionStoreScanApi
   log?: (message: string) => void
+  /** Whether a same-PID store key with this generation is owned by a LIVE
+   * setup in this process. Sibling setups share the pid and the prefix but
+   * not the generation, so a different generation is only provably dead
+   * when no live setup owns it; without the callback the branch fails
+   * closed (never dead). */
+  isGenerationLive?: (generation: string | undefined) => boolean
 }
 
 /** Freshest recency evidence of a stored session entry. */
@@ -1322,11 +1355,12 @@ export async function scanSessionStores(input: SessionStoreScanInput): Promise<R
         input.ownGeneration !== undefined &&
         segments[1] !== input.ownGeneration
       ) {
-        // Same PID, PREVIOUS incarnation: that generation's writer no
-        // longer exists (the current incarnation writes only its own
-        // generation key), so the key is dead for pruning purposes once
-        // its entries age out.
-        dead = true
+        // Same PID, different generation: a PREVIOUS incarnation (its writer
+        // no longer exists) — unless a live SIBLING setup in this process
+        // owns that generation (sibling setups share the pid and the prefix
+        // but not the generation). Without a liveness callback the branch
+        // fails closed: never prune what may be a live sibling's key.
+        dead = input.isGenerationLive ? !input.isGenerationLive(segments[1]) : false
       }
       if (entry.value && typeof entry.value === "object") {
         stores.push(entry.value as Record<string, StoredSession>)
@@ -3078,6 +3112,21 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
             )
             continue
           }
+          // Post-cleanliness liveness boundary: the cache deletion above is
+          // asynchronous (git status + recursive rm), and a session event
+          // observed during it must still protect the worktree — Git does
+          // not enforce session liveness, only this check does.
+          if (!(await mergeStoredSessions())) {
+            log(`[engram-plugin] worktree-cleanup kept ${candidate.directory}: session-store refresh failed after the cache cleanup`)
+            continue
+          }
+          pruneSessionIndex()
+          if (await liveSessionFor(finalReal)) {
+            log(`[engram-plugin] worktree-cleanup kept ${candidate.directory}: a live session appeared during the cache cleanup`)
+            continue
+          }
+          if (disposed) return
+          if (!(await keepLockOrAbort())) return
           const removed = await runRemovalGit(["worktree", "remove", candidate.directory], canonicalDirectory)
           if (removed.ok) {
             removals += 1

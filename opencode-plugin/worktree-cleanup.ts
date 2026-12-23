@@ -632,7 +632,6 @@ export interface GenerationsLockOps {
    * final name is never visible mid-write, so a concurrent sweeper can
    * never observe an empty entry. */
   writeTempRename(temp: string, final: string, content: string): Promise<void>
-  utimes(path: string, atime: Date, mtime: Date): Promise<void>
   kill(pid: number, signal: 0): void
   ps(pid: number): Promise<string | undefined>
   now(): number
@@ -750,6 +749,31 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
   const ownMatch = (parsed: Partial<LockRecord> | undefined): boolean =>
     Boolean(parsed && parsed.pid === record.pid && parsed.startedAt === record.startedAt && parsed.nonce === nonce)
 
+  // True once a won legacy takeover (or our own leftover) has written OUR
+  // record to legacyPath. Every back-off after that point must remove the
+  // tombstone — otherwise our live pid blocks every contender while we hold
+  // nothing, leaking the lock until this process exits.
+  let tombstoneOurs = false
+  const releaseTombstone = async (): Promise<void> => {
+    if (!tombstoneOurs) return
+    try {
+      const raw = await ops.readFile(legacyPath).catch(() => undefined)
+      let parsed: Partial<LockRecord> | undefined
+      try {
+        parsed = JSON.parse(raw || "") as Partial<LockRecord>
+      } catch {
+        parsed = undefined
+      }
+      if (ownMatch(parsed)) await ops.rm(legacyPath).catch(() => {})
+    } catch {
+      /* best effort: a stale tombstone is swept by the next legacy sweep */
+    }
+  }
+  const backoff = async (): Promise<{ held: false }> => {
+    await releaseTombstone()
+    return { held: false }
+  }
+
   /** Probe a foreign pid: "dead" | "reused" | "live" | "unknown". */
   const probeHolder = (pid: number): "dead" | "reused" | "live" | "unknown" => {
     try {
@@ -794,8 +818,9 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
       if (ops.now() - mtimeMs < staleMs) return "contender"
       return "sweep-malformed"
     }
-    if (probeHolder(pid) === "dead") return "sweep"
-    if (probeHolder(pid) === "unknown") return "contender"
+    const holderState = probeHolder(pid)
+    if (holderState === "dead") return "sweep"
+    if (holderState === "unknown") return "contender"
     // Live pid: PID reuse (recorded start differs from the live process's
     // start) proves the recorded holder is gone. Entry names embed the
     // start hash, so the reused process's own entry has a different name —
@@ -814,7 +839,9 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
     try {
       names = await ops.readdir(dir)
     } catch {
-      return false // unreadable directory: treat as contender (fail closed)
+      // Unreadable directory: a live contender may be invisible inside it,
+      // so fail CLOSED (report a contender and back off).
+      return true
     }
     let contender = false
     for (const name of names) {
@@ -891,6 +918,7 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
     }
     if (ownMatch(parsed)) {
       // our own tombstone from a previous acquire: refreshed below
+      tombstoneOurs = true
     } else if (parsed === undefined) {
       // Malformed legacy (includes a directory at the path): only a STALE
       // one is sweepable through the capture protocol; a fresh one may be
@@ -914,6 +942,7 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
           log,
         })
         if (won) {
+          tombstoneOurs = true
           log(`[engram-plugin] worktree-cleanup stole stale lock ${legacyPath} (pid unknown malformed=true)`)
         }
       } else {
@@ -954,6 +983,7 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
             log,
           })
           if (won) {
+            tombstoneOurs = true
             log(
               `[engram-plugin] worktree-cleanup stole stale lock ${legacyPath} ` +
                 `(pid ${pid} dead=${pidDead} reused=${startMismatch === true})`,
@@ -975,32 +1005,44 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
   }
 
   // Entries directory sweep.
-  if (await sweepDir(entriesDir, () => true)) return { held: false }
+  if (await sweepDir(entriesDir, () => true)) return backoff()
 
   // -- write phase ---------------------------------------------------------
-  await ops.writeTempRename(tempPath, entryPath, recordJSON).catch(async (error: unknown) => {
+  try {
+    await ops.writeTempRename(tempPath, entryPath, recordJSON)
+  } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
-    if (code !== "EEXIST") throw error
-    // Our own leftover from this instance (a release that failed): adopt.
-    const raw = await ops.readFile(entryPath).catch(() => "")
-    let parsed: Partial<LockRecord> | undefined
-    try {
-      parsed = JSON.parse(raw) as Partial<LockRecord>
-    } catch {
-      parsed = undefined
+    let adopted = false
+    if (code === "EEXIST") {
+      // Our own leftover from this instance (a release that failed): adopt.
+      const raw = await ops.readFile(entryPath).catch(() => "")
+      let parsed: Partial<LockRecord> | undefined
+      try {
+        parsed = JSON.parse(raw) as Partial<LockRecord>
+      } catch {
+        parsed = undefined
+      }
+      adopted = ownMatch(parsed)
     }
-    if (!ownMatch(parsed)) throw error
-  })
+    if (!adopted) {
+      // Debris, collision, or a filesystem error: never hold, never leak
+      // the tombstone, never crash the evaluation loop.
+      const message = error instanceof Error ? error.message : String(error)
+      log(`[engram-plugin] worktree-cleanup could not write lock entry ${entryPath}: ${message}`)
+      return backoff()
+    }
+  }
 
   // -- rescan phase --------------------------------------------------------
   if (await sweepDir(entriesDir, (name) => name !== entryName)) {
     await ops.rm(entryPath).catch(() => {})
-    return { held: false }
+    return backoff()
   }
 
   // -- legacy tombstone ----------------------------------------------------
   try {
     await ops.writeFileExclusive(legacyPath, recordJSON)
+    tombstoneOurs = true
   } catch {
     // EEXIST: a foreign legacy holder appeared after the sweep (an old
     // build acquired concurrently). Back off; our entry goes with us.
@@ -1013,8 +1055,9 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
     }
     if (!ownMatch(parsed)) {
       await ops.rm(entryPath).catch(() => {})
-      return { held: false }
+      return backoff()
     }
+    tombstoneOurs = true
   }
 
   return { held: true, entryPath, tempPath }
@@ -1521,7 +1564,6 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         await writeFile(temp, content, { flag: "wx" })
         await rename(temp, final)
       },
-      utimes: (target, atime, mtime) => utimes(target, atime, mtime),
       kill: (pid, signal) => process.kill(pid, signal),
       ps: (pid) => runPs(["-o", "lstart=", "-p", String(pid)]).then((result) =>
         result.ok ? result.stdout.trim() || undefined : undefined),

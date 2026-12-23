@@ -949,6 +949,61 @@ describe("helpers", () => {
       expect(ops.files.get(legacyPath)?.content).toBe(`${JSON.stringify(recordB)}\n`)
       void recordC
     })
+
+    test("a back-off after a won legacy takeover releases OUR tombstone (no lock leak)", async () => {
+      // Stale dead legacy lock + a live contender entry in the dir: the
+      // takeover wins (our record lands at legacyPath), but the entries
+      // sweep then backs off — the tombstone must be removed, or our live
+      // pid would block every contender while we hold nothing.
+      const contenderEntry = `${entriesDir}/111-<hash>-aaaa.lock`.replace("<hash>", "x")
+      const ops = genOps(
+        new Map([
+          [legacyPath, { content: `${JSON.stringify({ pid: 555, startedAt: "start-old" })}\n`, mtimeMs: 0 }],
+          [contenderEntry, { content: `${JSON.stringify(recordA)}\n`, mtimeMs: 9_999 }],
+        ]),
+        { alive: (pid) => (pid === 555 ? "dead" : "live"), starts: { 111: "start-a" } },
+      )
+      const handle = await acquireGenerationsLock({ entriesDir, legacyPath, record: recordB, staleMs: 1_000, ops })
+      expect(handle.held).toBe(false)
+      expect(ops.files.has(legacyPath)).toBe(false)
+      expect(ops.files.get(contenderEntry)?.content).toBe(`${JSON.stringify(recordA)}\n`)
+    })
+
+    test("a rescan-phase back-off removes our entry and releases the tombstone", async () => {
+      // A contender entry appears between the sweep and the rescan (scripted
+      // via afterWrite): we must drop our entry AND the tombstone we wrote
+      // by winning the legacy takeover.
+      const contenderEntry = `${entriesDir}/111-<hash>-aaaa.lock`.replace("<hash>", "x")
+      const ops = genOps(
+        new Map([[legacyPath, { content: `${JSON.stringify({ pid: 555, startedAt: "start-old" })}\n`, mtimeMs: 0 }]]),
+        {
+          alive: (pid) => (pid === 555 ? "dead" : "live"),
+          starts: { 111: "start-a" },
+          afterWrite: async (name) => {
+            if (name.endsWith(".lock") && !ops.files.has(contenderEntry)) {
+              ops.files.set(contenderEntry, { content: `${JSON.stringify(recordA)}\n`, mtimeMs: 9_999 })
+            }
+          },
+        },
+      )
+      const handle = await acquireGenerationsLock({ entriesDir, legacyPath, record: recordB, staleMs: 1_000, ops })
+      expect(handle.held).toBe(false)
+      expect(ops.files.has(legacyPath)).toBe(false)
+      const ownEntry = [...ops.files.keys()].find((key) => key.includes("-bbbb.lock"))
+      expect(ownEntry).toBeUndefined()
+      expect(ops.files.has(contenderEntry)).toBe(true)
+    })
+
+    test("an unreadable entries directory fails closed (no acquisition)", async () => {
+      const ops = genOps(new Map())
+      ops.readdir = async () => {
+        const eio = new Error("EIO")
+        ;(eio as NodeJS.ErrnoException).code = "EIO"
+        throw eio
+      }
+      const handle = await acquireGenerationsLock({ entriesDir, legacyPath, record: recordB, staleMs: 1_000, ops })
+      expect(handle.held).toBe(false)
+    })
   })
   test("parseTrashEntryAgeMs", () => {
     expect(parseTrashEntryAgeMs("1700000000000-name")).toBe(1700000000000)

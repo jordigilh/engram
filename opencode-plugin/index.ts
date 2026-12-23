@@ -16,6 +16,7 @@
 // checkout directory.
 import { Plugin } from "@opencode/plugin"
 import { execFile } from "node:child_process"
+import { createHash } from "node:crypto"
 import { realpath } from "node:fs/promises"
 import * as path from "node:path"
 import {

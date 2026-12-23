@@ -25,9 +25,10 @@ jobs:
           # (3010/3477) with the SAME tests passing — in parallel test mode
           # worktree-cleanup.ts drops out of the lcov entirely, and
           # worktree-index.ts reports ~85 uncovered lines that 1.4.2 (and
-          # 1.5.0-macOS) count as covered. A missing SF record is not true
-          # missing SF records in parallel mode). No upstream bun issue is
-          # known at pin time; file one and link it here when re-evaluating.
+          # 1.5.0-macOS) count as covered — both bun bugs, not test gaps
+          # (a file missing from the lcov cannot be uncovered code). No
+          # upstream bun issue is known at pin time; file one and link it
+          # here when re-evaluating.
           bun-version: 1.4.2
 
       - name: Install plugin deps

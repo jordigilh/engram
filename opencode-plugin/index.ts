@@ -507,6 +507,11 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
   // instance evaluates, so sibling sessions never race a second evaluator.
   // Report-only unless the deployment policy sets apply: true.
   const cleanupPolicy = options.worktreeCleanup || {}
+  // Cheap pre-check: without any opt-in surface, skip the remote-detection
+  // subprocess entirely — cleanupEnabled can never become true.
+  const cleanupPossible =
+    cleanupPolicy.enabled !== false &&
+    (cleanupPolicy.enabled === true || (cleanupPolicy.projects?.length ?? 0) > 0)
   // The evaluator is created when ANY route this repository's branches can
   // resolve to opted in — not just this project's own route. This includes
   // branch routes defined at the top level AND inside repository mappings
@@ -514,7 +519,7 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
   // opted-in route target must never silently lack an evaluator, and the
   // per-candidate route gate keeps every non-opted branch's worktrees.
   const routeBasename = repositoryDirectoryBasename(canonicalDirectory)
-  const routeRemotes = await detectRemotes(canonicalDirectory)
+  const routeRemotes = cleanupPossible ? await detectRemotes(canonicalDirectory) : []
   const routeResolvedOptions = resolveRepositoryOptions(routeBasename, routeRemotes, options)
   const cleanupRouteTargets = new Set<string>([identity.project, canonicalIdentity.project])
   for (const route of Object.values(options.branchRoutes || {})) {
@@ -668,7 +673,9 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
         // session.moved (session-event.js), session.status and session.idle
         // (session-status-event.js; session.idle is marked deprecated there
         // but still defined and emitted), and worktree.updated (worktree.js).
-        if (worktreeCleaner && (type === "session.idle" || type === "worktree.updated")) {
+        // Scheduling also consumes session.status so a future OpenCode that
+        // stops emitting the deprecated session.idle degrades gracefully.
+        if (worktreeCleaner && (type === "session.idle" || type === "session.status" || type === "worktree.updated")) {
           worktreeCleaner.schedule(type)
         }
         const sessionID = readV2SessionID(event)

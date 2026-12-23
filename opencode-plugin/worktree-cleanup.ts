@@ -80,17 +80,12 @@ export type ParsedReference =
  * bypasses the guard.
  */
 /**
- * Validate a parsed number against date/version-shape guards. GitHub
- * numbers can be large (`fix-123456` is a legitimate reference), so there
- * is no length ceiling; the guards reject only date-shaped references:
- * `-MM-DD` remainders in either separator style and 8-digit compact dates
- * (`20260122`). Applies to every parse form (pr-, prefixed, leading) so
- * no branch shape bypasses the guard.
+ * Validate a parsed number against date-shape guards: 8-digit compact dates
+ * and `-MM-DD`/`_MM_DD` remainders are not references; large GitHub numbers
+ * parse normally. Applies to every parse form (pr-, prefixed, leading).
  */
 function parseReferenceNumber(kind: "issue" | "pr", number: string, remainder: string): ParsedReference | undefined {
   if (/^(19|20)\d{6}$/.test(number)) return undefined
-  // Date/version shapes in either separator style: `2026-12-22-release` and
-  // `2026_12_22_release` are both rejected.
   if (/^[-_]\d{1,2}[-_]\d{1,2}($|[-_])/.test(remainder)) return undefined
   return { kind, number: Number(number) }
 }
@@ -1457,6 +1452,28 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       }
     }
     const dirty = await gitIsDirty(entry.directory)
+    // Dirty/unavailable candidates are kept by the gate matrix before any
+    // GitHub consultation: skip the reachability probe and gh subprocesses.
+    if (dirty !== false) {
+      return {
+        candidate: {
+          directory: entry.directory,
+          kind: "git",
+          isCanonical: candidateReal === canonicalReal,
+          isBare: false,
+          isLocked: entry.locked === true,
+          routeEnabled,
+          branch,
+          headSha,
+          dirty,
+          liveSession: await liveSessionFor(candidateReal),
+          insideConfiguredPool: false,
+          removeForeignRepositories: false,
+          github: "unknown",
+        },
+        decision: keep(dirty ? "dirty worktree" : "Git status unavailable"),
+      }
+    }
     const reachable = await commitsRemoteReachable(branch, entry.directory)
     // Anti-storm cache: gh facts keyed by local facts, reused inside their
     // own TTL so unchanged candidates cost no gh subprocess.
@@ -1870,9 +1887,18 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     if (!cleanCaches) return true // dry-run: report the removal apply would perform
     // Disposal is re-checked INSIDE the deletion loop: each cache directory
     // is a separate destructive mutation, and dispose can fire between them.
-    for (const name of PLUGIN_OWNED_CACHE_PATHS) {
-      if (disposed) return undefined
-      await rm(path.join(directory, name), { recursive: true, force: true })
+    // A locked/busy cache file (running indexer) fails the cleanliness check
+    // closed instead of aborting the whole removal pass with a half-deleted
+    // tree.
+    try {
+      for (const name of PLUGIN_OWNED_CACHE_PATHS) {
+        if (disposed) return undefined
+        await rm(path.join(directory, name), { recursive: true, force: true })
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      log(`[engram-plugin] worktree-cleanup could not clear plugin-owned caches in ${directory}: ${message}`)
+      return undefined
     }
     const after = await runGit(statusArgs, directory)
     if (!after.ok) return undefined

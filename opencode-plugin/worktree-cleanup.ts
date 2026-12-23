@@ -593,10 +593,6 @@ export interface SessionStoreScanInput {
   ownPid: number
   now: () => number
   recencyWindowMs: number
-  /** Grace multiplier: a key whose every entry is older than
-   * `multiplier * recencyWindowMs` is pruned regardless of PID liveness, so
-   * foreign-UID or zombie PIDs cannot retain fully-aged keys forever. */
-  graceMultiplier?: number
   storage: SessionStoreScanApi
   log?: (message: string) => void
 }
@@ -605,15 +601,15 @@ export interface SessionStoreScanInput {
  * Scan every per-instance session store under the prefix and decide which
  * dead-instance keys to prune. Mutation-free read path: dead keys are
  * collected during the scan and removed only after the pagination loop.
- * A key is pruned when its owning PID is provably dead (ESRCH) or when all
- * its entries are older than the grace horizon — live-owner keys with
- * recent entries are always retained, and a dead key's entries are still
- * returned so a recently-dead instance's sessions keep blocking removal.
+ * A key is pruned ONLY when its owning PID is provably dead (ESRCH) and
+ * every entry has aged out — a dead key's entries are still returned
+ * until they age, so a recently-dead instance's sessions keep blocking
+ * removal. Live-owner keys are never pruned by the scan (the owner prunes
+ * its own store when it writes); foreign-UID or zombie PIDs count as
+ * live, so their keys linger at scan cost only.
  */
 export async function scanSessionStores(input: SessionStoreScanInput): Promise<Record<string, StoredSession>[]> {
   const { prefix, ownPid, now, recencyWindowMs, storage } = input
-  const graceMultiplier = input.graceMultiplier ?? 2
-  const graceCutoff = now() - graceMultiplier * recencyWindowMs
   const stores: Array<Record<string, StoredSession>> = []
   const deadKeys: string[] = []
   let after: string | undefined = undefined
@@ -647,13 +643,16 @@ export async function scanSessionStores(input: SessionStoreScanInput): Promise<R
         const recency = Math.max(session?.updatedAtMs ?? 0, session?.observedAtMs ?? 0)
         return recency < now() - recencyWindowMs
       })
-      // Grace prune: fully-aged keys are removable regardless of liveness;
-      // their entries are unadoptable by the merge's expiry filter anyway.
-      const pastGrace = entries.length > 0 && entries.every((session) => {
-        const recency = Math.max(session?.updatedAtMs ?? 0, session?.observedAtMs ?? 0)
-        return recency < graceCutoff
-      })
-      if ((dead && agedOut) || pastGrace) deadKeys.push(entry.key)
+      // Only a PROVABLY DEAD owner's fully-aged key is removable here. A
+      // live owner's key is never queued by the scan: between the scan's
+      // read and the deferred remove, the owner can persist fresh session
+      // activity to the same key, and the removal would delete that fresh
+      // liveness evidence (an active session's worktree could then pass
+      // the removal boundary). Live owners prune their own store when they
+      // write (an empty pruned map removes the key), and keys with
+      // unparseable PIDs or foreign-UID zombies are treated as live — a
+      // lingering key costs scan work only, never correctness.
+      if (dead && agedOut) deadKeys.push(entry.key)
     }
     after = scanned.next
     if (!after) break
@@ -664,12 +663,16 @@ export async function scanSessionStores(input: SessionStoreScanInput): Promise<R
     await storage.remove(key).catch(() => {})
   }
   if (capped) {
-    // The 100-page cap is an unlikely-but-possible truncation: keep it
-    // observable instead of silently dropping sibling stores.
+    // The 100-page cap is an unlikely-but-possible truncation: a live
+    // sibling session beyond the cursor would be invisible to the liveness
+    // check, so the refresh FAILS (the caller keeps candidates and the
+    // periodic reconcile retries) instead of returning partial stores as
+    // a successful read.
     ;(input.log || (() => {}))(
       "[engram-plugin] worktree-cleanup session-store scan hit the 100-page cap; " +
-        "stores beyond the cap were not loaded this pass",
+        "treating the refresh as failed so removal fails closed this pass",
     )
+    throw new Error("session-store scan hit the 100-page cap; stores beyond the cursor were not loaded")
   }
   return stores
 }
@@ -928,11 +931,17 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     path.join(process.env["HOME"] || homedir(), ".engram", "locks")
   const lockPath = path.join(
     lockDirectory,
-    // Collision-free: sanitized name plus a short hash of the anchor.
-    `worktree-cleanup-${(options.lockAnchor ?? project).replace(/[^a-z0-9-]/gi, "-")}-${createHash("sha256")
+    // Collision-free AND bounded: a short readable prefix of the sanitized
+    // anchor plus its hash. The anchor can be a JSON array of every remote
+    // URL, and the full sanitized form overflows the filesystem's name
+    // limit (255 bytes on APFS/ext4) with a handful of long remotes —
+    // ENAMETOOLONG would make acquireLock fail on every attempt, silently
+    // disabling cleanup. The 48-byte cap leaves ample room for the `.lock`
+    // and takeover/release sidecar suffixes.
+    `${(options.lockAnchor ?? project).replace(/[^a-z0-9-]/gi, "-").slice(0, 48)}-${createHash("sha256")
       .update(options.lockAnchor ?? project)
       .digest("hex")
-      .slice(0, 8)}.lock`,
+      .slice(0, 16)}.lock`,
   )
 
   const cache = new Map<string, CachedGhFacts>()

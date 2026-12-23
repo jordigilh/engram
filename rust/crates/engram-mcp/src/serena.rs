@@ -1375,15 +1375,7 @@ impl SerenaSupervisor {
     /// maps happen under the state mutex and per-key spawns are serialized
     /// by the key lock, so the threshold crossing is atomic.
     async fn record_failed_start(&self, key: &str) {
-        let mut state = self.state.lock().await;
-        let count = state.failed_starts.entry(key.to_string()).or_insert(0);
-        *count += 1;
-        if *count >= self.restart_loop_threshold {
-            state.restart_loop_until.insert(
-                key.to_string(),
-                self.clock.now() + self.restart_cooldown.as_secs_f64(),
-            );
-        }
+        self.record_start_failure(key, false).await;
     }
 
     /// Count a young death and mark it (issue #363): the accounting clear
@@ -1392,17 +1384,24 @@ impl SerenaSupervisor {
     /// accumulate across calls and other removal paths instead of erasing
     /// on the first clean respawn.
     async fn record_young_death(&self, key: &str) {
+        self.record_start_failure(key, true).await;
+    }
+
+    /// Shared accounting for one failed start — threshold arming, plus the
+    /// young-death marker insert when requested — under a single state
+    /// lock, so the threshold crossing is atomic.
+    async fn record_start_failure(&self, key: &str, young_death: bool) {
+        let now = self.clock.now();
         let mut state = self.state.lock().await;
-        state
-            .young_death_at
-            .insert(key.to_string(), self.clock.now());
+        if young_death {
+            state.young_death_at.insert(key.to_string(), now);
+        }
         let count = state.failed_starts.entry(key.to_string()).or_insert(0);
         *count += 1;
         if *count >= self.restart_loop_threshold {
-            state.restart_loop_until.insert(
-                key.to_string(),
-                self.clock.now() + self.restart_cooldown.as_secs_f64(),
-            );
+            state
+                .restart_loop_until
+                .insert(key.to_string(), now + self.restart_cooldown.as_secs_f64());
         }
     }
 

@@ -17,6 +17,7 @@ import {
   parsePorcelainZ,
   parseTrashEntryAgeMs,
   parseWorktreeList,
+  scanSessionStores,
   shouldCleanupWorktrees,
   shouldStealLock,
   takeOverStaleLock,
@@ -374,6 +375,13 @@ describe("parseIssueOrPrNumber", () => {
 
   test.each(["pr-20260122-hotfix", "pr-2026-12-22-release", "fix-2026-12-22-release", "feat-20260122-hotfix"])(
     "%s is a date/version shape in every prefix form",
+    (branch) => {
+      expect(parseIssueOrPrNumber(branch)).toBeUndefined()
+    },
+  )
+
+  test.each(["2026_12_22-release", "fix-2026_12_22_release", "pr-2026_12_22"])(
+    "%s is a date shape with underscore separators",
     (branch) => {
       expect(parseIssueOrPrNumber(branch)).toBeUndefined()
     },
@@ -1551,7 +1559,125 @@ describe("worktree cleaner lifecycle", () => {
     expect(refreshCalls).toBeGreaterThanOrEqual(1)
   })
 
-  test("a failed registry refresh is retried on the next evaluation", async () => {    const dir = await harness.makeWorktree("386-refresh", "386-refresh-retry")
+  test("a store refresh failing only at the removal boundary keeps the candidate", async () => {
+    const dir = await harness.makeWorktree("393-boundaryfail", "393-boundary-refresh-failure")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "393-boundary-refresh-failure", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "393", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 393 }))
+    let merges = 0
+    let reverified = false
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true },
+      {
+        loadSessionStores: async () => {
+          merges += 1
+          // First merge (evaluation start) succeeds; the removal-boundary
+          // merge fails once the candidate has passed re-verification.
+          if (reverified && merges > 1) throw new Error("storage hiccup at the boundary")
+          return []
+        },
+        runGh: async (args) => {
+          if (args.includes("--head") && args.includes("393-boundary-refresh-failure")) {
+            // The re-verification's gh call: the NEXT merge is the boundary.
+            reverified = true
+          }
+          return harness.runGh(args)
+        },
+      },
+    )
+    await cleaner.evaluate("test-boundary-failure")
+    cleaner.dispose()
+    expect(await pathExists(dir)).toBe(true)
+    expect(
+      harness.logs.some((line) =>
+        line.includes("session-store refresh failed at the removal boundary"),
+      ),
+    ).toBe(true)
+  }, 30_000)
+
+  test("scanSessionStores retains fresh dead keys, prunes aged and graced keys", async () => {
+    const prefix = "store."
+    const now = Date.now()
+    const windowMs = 48 * 3600_000
+    const fresh = { ses_a: { directory: "/wta", updatedAtMs: now - 1000, observedAtMs: now - 1000 } }
+    const agedOut = { ses_b: { directory: "/wtb", updatedAtMs: now - windowMs - 1000, observedAtMs: now - windowMs - 1000 } }
+    const pastGrace = { ses_c: { directory: "/wtc", updatedAtMs: now - 3 * windowMs, observedAtMs: now - 3 * windowMs } }
+    const files = new Map<string, unknown>([
+      [`${prefix}999001.aaaa`, fresh],
+      [`${prefix}999002.bbbb`, agedOut],
+      [`${prefix}999003.cccc`, pastGrace],
+      // An ALIVE foreign PID (the test runner's parent) with fresh entries:
+      // retained; with past-grace entries: pruned via the grace rule even
+      // though kill(pid, 0) succeeds.
+      [`${prefix}${process.ppid}.dddd`, fresh],
+      [`${prefix}${process.ppid}.eeee`, pastGrace],
+      [`${prefix}${process.pid}.ffff`, fresh],
+    ])
+    const removed: string[] = []
+    const storage = {
+      scan: async (options: { prefix: string; after?: string; limit: number }) => ({
+        entries: [...files.entries()]
+          .filter(([key]) => key.startsWith(options.prefix))
+          .map(([key, value]) => ({ key, value })),
+      }),
+      remove: async (key: string) => {
+        removed.push(key)
+      },
+    }
+    const stores = await scanSessionStores({
+      prefix,
+      ownPid: process.pid,
+      now: () => now,
+      recencyWindowMs: windowMs,
+      storage,
+    })
+    // All stores returned, including the dead-but-fresh instance's.
+    expect(stores).toHaveLength(6)
+    // Dead PID with fresh entries → retained (liveness evidence survives).
+    // Dead PID with aged-out entries → pruned (unadoptable by merge).
+    // Dead PID past the grace horizon → pruned regardless of liveness.
+    // Alive foreign PID with fresh entries → retained; past grace → pruned.
+    expect(removed).toEqual([
+      `${prefix}999002.bbbb`,
+      `${prefix}999003.cccc`,
+      `${prefix}${process.ppid}.eeee`,
+    ])
+  })
+
+  test("scanSessionStores reports the page cap instead of silently truncating", async () => {
+    const prefix = "store."
+    const logs: string[] = []
+    let call = 0
+    const storage = {
+      scan: async (options: { prefix: string; after?: string; limit: number }) => {
+        call += 1
+        if (call <= 100) {
+          return {
+            entries: [{
+              key: `${prefix}9999${call}.hash`,
+              value: { ses: { directory: `/wt${call}`, updatedAtMs: Date.now(), observedAtMs: Date.now() } },
+            }],
+            next: `cursor-${call}`,
+          }
+        }
+        return { entries: [] }
+      },
+      remove: async () => {},
+    }
+    const stores = await scanSessionStores({
+      prefix,
+      ownPid: process.pid,
+      now: () => Date.now(),
+      recencyWindowMs: 48 * 3600_000,
+      storage,
+      log: (message) => logs.push(message),
+    })
+    expect(stores).toHaveLength(100)
+    expect(logs.some((line) => line.includes("100-page cap"))).toBe(true)
+  })
+
+  test("a failed registry refresh is retried on the next evaluation", async () => {
+    const dir = await harness.makeWorktree("386-refresh", "386-refresh-retry")
     const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
     setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "386-refresh-retry", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
     setGhState(["issue", "view", "386", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 386 }))

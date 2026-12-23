@@ -45,6 +45,7 @@ import {
 import {
   createWorktreeCleaner,
   DEFAULT_RECENT_SESSION_WINDOW_HOURS,
+  scanSessionStores,
   shouldCleanupWorktrees,
   toEpochMs,
   type StoredSession,
@@ -546,13 +547,18 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
     // Per-instance storage keys: each plugin instance writes only its own
     // key, so cross-instance observation merges without a lost-update race;
     // the evaluator reads every instance's key through the prefix scan. The
-    // prefix is scoped to this project's route so instances never adopt (or
-    // churn) foreign projects' observations, and the key hashes this SETUP's
-    // location directory (not the shared project canonical), so sibling
-    // worktree setups of one project loaded in one process never collide.
+    // prefix is scoped to the REPOSITORY (hash of the canonical directory),
+    // NOT the route: a sibling worktree on a branch-routed release branch
+    // derives a different identity.project but shares this prefix, so its
+    // session observations stay visible to the canonical evaluator — an
+    // opted-in release worktree cannot be removed under a live session.
+    // The key hashes this SETUP's location directory, so sibling worktree
+    // setups of one project loaded in one process never collide.
     const sessionStorePrefix =
-      `engram.worktreeCleanup.sessions.${identity.project.replace(/[^a-z0-9-]/gi, "-")}` +
-      `-${createHash("sha256").update(identity.project).digest("hex").slice(0, 8)}.`
+      `engram.worktreeCleanup.sessions.${createHash("sha256")
+        .update(canonicalDirectory)
+        .digest("hex")
+        .slice(0, 12)}.`
     const sessionStoreKey =
       `${sessionStorePrefix}${process.pid}.` +
       `${createHash("sha256").update(directory).digest("hex").slice(0, 8)}`
@@ -594,72 +600,20 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
         }
       },
       loadSessionStores: async () => {
-        // Mutation-free read path: dead-PID keys are collected during the
-        // scan and removed only after the pagination loop completes, so a
-        // removal can never shift the cursor past a sibling's key. Follow
-        // the scan cursor so no instance's store is missed.
-        const stores: Array<Record<string, StoredSession>> = []
-        const deadKeys: string[] = []
-        let after: string | undefined = undefined
-        let capped = false
-        for (let page = 0; page < 100; page += 1) {
-          const scanned = await ctx.storage.scan({
-            prefix: sessionStorePrefix,
-            ...(after ? { after } : {}),
-            limit: 100,
-          })
-          for (const entry of scanned.entries) {
-            // Key format: <prefix><pid>.<hash>; parse the PID defensively.
-            const pid = Number(entry.key.slice(sessionStorePrefix.length).split(".")[0])
-            let dead = false
-            if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
-              try {
-                process.kill(pid, 0)
-              } catch (error) {
-                if ((error as NodeJS.ErrnoException).code === "ESRCH") {
-                  dead = true
-                }
-              }
-            }
-            if (entry.value && typeof entry.value === "object") {
-              stores.push(entry.value as Record<string, StoredSession>)
-            }
-            // A dead instance's key is retained until every entry ages out
-            // of the recency window: its liveness evidence must survive the
-            // instance, and the evaluator persists adopted entries into its
-            // own key, so removing an expired key loses nothing. PID reuse
-            // cannot resurrect a retained key's removal decision because a
-            // recycled PID's key parses as alive (kill succeeds) and is kept.
-            if (dead && entry.value && typeof entry.value === "object") {
-              const recencyCutoff = Date.now() - recencyWindowMs
-              const agedOut = Object.values(entry.value as Record<string, StoredSession>).every(
-                (session) => {
-                  const recency = Math.max(
-                    session?.updatedAtMs ?? 0,
-                    session?.observedAtMs ?? 0,
-                  )
-                  return recency < recencyCutoff
-                },
-              )
-              if (agedOut) deadKeys.push(entry.key)
-            }
-          }
-          after = scanned.next
-          if (!after) break
-          if (page === 99) capped = true
-        }
-        for (const key of deadKeys) {
-          await ctx.storage.remove(key)
-        }
-        if (capped) {
-          // The 100-page cap is an unlikely-but-possible truncation: keep it
-          // observable instead of silently dropping sibling stores.
-          console.error(
-            "[engram-plugin] worktree-cleanup session-store scan hit the 100-page cap; " +
-              "stores beyond the cap were not loaded this pass",
-          )
-        }
-        return stores
+        // The scan/prune schedule lives in the testable scanSessionStores
+        // helper: mutation-free read, dead-key retention until entries age
+        // out, grace pruning for unprunable PIDs, observable page cap.
+        return scanSessionStores({
+          prefix: sessionStorePrefix,
+          ownPid: process.pid,
+          now: () => Date.now(),
+          recencyWindowMs,
+          storage: {
+            scan: (options) => ctx.storage.scan(options),
+            remove: (key) => ctx.storage.remove(key),
+          },
+          log: (message) => console.error(message),
+        })
       },
       saveSessions: async (state) => {
         // JSON round-trip: StoredSession's optional fields become plain JSON,

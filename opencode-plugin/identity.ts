@@ -142,7 +142,7 @@ export function resolveBranchRouteProject(input: {
   directoryBasename: string
   branch: string
   remotes: string[]
-  options: RepositoryIdentityOptions
+  options: EngramPluginOptions
 }): string {
   const resolved = resolveRepositoryOptions(input.directoryBasename, input.remotes, input.options)
   return deriveIdentity({

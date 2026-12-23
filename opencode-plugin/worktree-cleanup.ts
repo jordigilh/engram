@@ -81,7 +81,9 @@ export type ParsedReference =
  */
 function parseReferenceNumber(kind: "issue" | "pr", number: string, remainder: string): ParsedReference | undefined {
   if (number.length > 5) return undefined
-  if (/^-\d{1,2}-\d{1,2}($|[-_])/.test(remainder)) return undefined
+  // Date/version shapes in either separator style: `2026-12-22-release` and
+  // `2026_12_22_release` are both rejected.
+  if (/^[-_]\d{1,2}[-_]\d{1,2}($|[-_])/.test(remainder)) return undefined
   return { kind, number: Number(number) }
 }
 
@@ -555,11 +557,16 @@ export async function takeOverStaleLock(input: LockTakeoverInput): Promise<boole
     }
     return false
   }
+  let written = false
   try {
     await ops.writeExclusive(lockPath, newRecord)
+    written = true
     await ops.rm(stalePath)
     return true
   } catch {
+    // If our record landed, the takeover SUCCEEDED even when the stale-copy
+    // cleanup failed: reporting failure would leak a lock nobody releases.
+    if (written) return true
     // Another contender wrote first: leave their lock in place.
     try {
       await ops.rm(stalePath)
@@ -568,6 +575,105 @@ export async function takeOverStaleLock(input: LockTakeoverInput): Promise<boole
     }
     return false
   }
+}
+
+// ---------------------------------------------------------------------------
+// Session-store scan (wiring helper; testable with an injected storage)
+// ---------------------------------------------------------------------------
+
+/** Minimal storage surface the session-store scan needs. */
+export interface SessionStoreScanApi {
+  scan: (options: { prefix: string; after?: string; limit: number }) => Promise<{
+    entries: ReadonlyArray<{ key: string; value: unknown }>
+    next?: string
+  }>
+  remove: (key: string) => Promise<void>
+}
+
+export interface SessionStoreScanInput {
+  prefix: string
+  ownPid: number
+  now: () => number
+  recencyWindowMs: number
+  /** Grace multiplier: a key whose every entry is older than
+   * `multiplier * recencyWindowMs` is pruned regardless of PID liveness, so
+   * foreign-UID or zombie PIDs cannot retain fully-aged keys forever. */
+  graceMultiplier?: number
+  storage: SessionStoreScanApi
+  log?: (message: string) => void
+}
+
+/**
+ * Scan every per-instance session store under the prefix and decide which
+ * dead-instance keys to prune. Mutation-free read path: dead keys are
+ * collected during the scan and removed only after the pagination loop.
+ * A key is pruned when its owning PID is provably dead (ESRCH) or when all
+ * its entries are older than the grace horizon — live-owner keys with
+ * recent entries are always retained, and a dead key's entries are still
+ * returned so a recently-dead instance's sessions keep blocking removal.
+ */
+export async function scanSessionStores(input: SessionStoreScanInput): Promise<Record<string, StoredSession>[]> {
+  const { prefix, ownPid, now, recencyWindowMs, storage } = input
+  const graceMultiplier = input.graceMultiplier ?? 2
+  const graceCutoff = now() - graceMultiplier * recencyWindowMs
+  const stores: Array<Record<string, StoredSession>> = []
+  const deadKeys: string[] = []
+  let after: string | undefined = undefined
+  let capped = false
+  for (let page = 0; page < 100; page += 1) {
+    const scanned = await storage.scan({
+      prefix,
+      ...(after ? { after } : {}),
+      limit: 100,
+    })
+    for (const entry of scanned.entries) {
+      // Key format: <prefix><pid>.<hash>; parse the PID defensively.
+      const pid = Number(entry.key.slice(prefix.length).split(".")[0])
+      let dead = false
+      if (Number.isInteger(pid) && pid > 0 && pid !== ownPid) {
+        try {
+          process.kill(pid, 0)
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ESRCH") {
+            dead = true
+          }
+        }
+      }
+      if (entry.value && typeof entry.value === "object") {
+        stores.push(entry.value as Record<string, StoredSession>)
+      }
+      const entries = entry.value && typeof entry.value === "object"
+        ? Object.values(entry.value as Record<string, StoredSession>)
+        : []
+      const agedOut = entries.every((session) => {
+        const recency = Math.max(session?.updatedAtMs ?? 0, session?.observedAtMs ?? 0)
+        return recency < now() - recencyWindowMs
+      })
+      // Grace prune: fully-aged keys are removable regardless of liveness;
+      // their entries are unadoptable by the merge's expiry filter anyway.
+      const pastGrace = entries.length > 0 && entries.every((session) => {
+        const recency = Math.max(session?.updatedAtMs ?? 0, session?.observedAtMs ?? 0)
+        return recency < graceCutoff
+      })
+      if ((dead && agedOut) || pastGrace) deadKeys.push(entry.key)
+    }
+    after = scanned.next
+    if (!after) break
+    if (page === 99) capped = true
+  }
+  for (const key of deadKeys) {
+    // Best-effort: a pruning hiccup must never fail the evaluation closed.
+    await storage.remove(key).catch(() => {})
+  }
+  if (capped) {
+    // The 100-page cap is an unlikely-but-possible truncation: keep it
+    // observable instead of silently dropping sibling stores.
+    ;(input.log || (() => {}))(
+      "[engram-plugin] worktree-cleanup session-store scan hit the 100-page cap; " +
+        "stores beyond the cap were not loaded this pass",
+    )
+  }
+  return stores
 }
 
 // ---------------------------------------------------------------------------
@@ -1009,7 +1115,9 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     if (!loadSessionStores) return true
     try {
       const stores = await loadSessionStores()
-      if (!Array.isArray(stores)) return true
+      // A malformed envelope is a FAILED refresh, not an empty one: the one
+      // place a liveness gate must never fail open.
+      if (!Array.isArray(stores)) return false
       let adopted = false
       for (const stored of stores) {
         if (!stored || typeof stored !== "object") continue
@@ -1642,8 +1750,8 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
    * outside is never purgeable). Shared by the purge and the dry-run count
    * so the report never promises destruction apply would not perform.
    */
-  async function listPurgeableTrash(): Promise<string[]> {
-    const purgeable: string[] = []
+  async function listPurgeableTrash(): Promise<Array<{ targetReal: string; trashDir: string }>> {
+    const purgeable: Array<{ targetReal: string; trashDir: string }> = []
     for (const pool of policy.poolDirectories || []) {
       let poolReal: string
       let trashDir: string
@@ -1677,15 +1785,29 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         // Re-checked at the deletion boundary: an entry that resolves
         // outside the trash root (symlink escape) is never purgeable.
         if (!isPathInside(trashDir, targetReal) || targetReal === trashDir) continue
-        purgeable.push(targetReal)
+        purgeable.push({ targetReal, trashDir })
       }
     }
     return purgeable
   }
 
   async function purgeTrash(): Promise<void> {
-    for (const targetReal of await listPurgeableTrash()) {
+    for (const { targetReal, trashDir } of await listPurgeableTrash()) {
       if (disposed) return
+      // Re-verify at the deletion boundary: the listing happened earlier in
+      // this pass, and the path may have been replaced by a restore script
+      // or a fresh trash entry in the interim. Age, realpath, and
+      // containment must all still hold; any mismatch skips the entry.
+      const ageMs = parseTrashEntryAgeMs(path.basename(targetReal))
+      if (ageMs === undefined || now() - ageMs < trashRetentionMs) continue
+      let currentReal: string
+      try {
+        currentReal = await realpath(targetReal)
+      } catch {
+        continue
+      }
+      if (currentReal !== targetReal) continue
+      if (!isPathInside(trashDir, currentReal) || currentReal === trashDir) continue
       try {
         await rm(targetReal, { recursive: true, force: true })
         log(`[engram-plugin] worktree-cleanup purged trash entry ${targetReal}`)
@@ -1992,6 +2114,13 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         // confirmation above can take minutes of gh/git waits, long past
         // the lock's staleness threshold.
         if (!(await keepLockOrAbort())) return
+        // Tail-window tightening: a session event can resolve during the
+        // heartbeat's awaits; the map is re-read once more (the realpath
+        // cache makes the second pass ~free).
+        if (await liveSessionFor(finalReal)) {
+          log(`[engram-plugin] worktree-cleanup kept ${candidate.directory}: a live session appeared during confirmation`)
+          continue
+        }
         if (decision.action === "remove") {
           // Disposal must abort even an already-confirmed removal: no
           // destructive action outlives its owner.
@@ -2053,19 +2182,21 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       return undefined
     }
     const liveSession = await liveSessionFor(candidateReal)
-    if (candidate.kind === "nongit") {
-      // Re-probe the classification instead of trusting the decision pass:
-      // a directory that gained a `.git` entry or became a bare repository
-      // between the pool scan and the trash move must not be trashed as an
-      // orphan shell. lstat semantics: a dangling `.git` symlink still
-      // proves an entry; only confirmed absence continues.
-      const gitEntry = await probeGitEntry(candidateReal)
-      if (gitEntry !== "absent") return undefined
-      const bareProbe = await runGit(["rev-parse", "--is-bare-repository"], candidateReal)
-      if (bareProbe.ok && bareProbe.stdout.trim() === "true") return undefined
-      // Ancestor re-check against a FRESH worktree listing: a worktree
-      // registered beneath this directory since the scan must keep it, and
-      // a failed listing fails closed.
+    if (candidate.kind === "nongit" || candidate.kind === "foreign") {
+      if (candidate.kind === "nongit") {
+        // Re-probe the classification instead of trusting the decision pass:
+        // a directory that gained a `.git` entry or became a bare repository
+        // between the pool scan and the trash move must not be trashed as an
+        // orphan shell. lstat semantics: a dangling `.git` symlink still
+        // proves an entry; only confirmed absence continues.
+        const gitEntry = await probeGitEntry(candidateReal)
+        if (gitEntry !== "absent") return undefined
+        const bareProbe = await runGit(["rev-parse", "--is-bare-repository"], candidateReal)
+        if (bareProbe.ok && bareProbe.stdout.trim() === "true") return undefined
+      }
+      // Ancestor re-check against a FRESH worktree listing for BOTH
+      // trash-bound kinds: a worktree registered beneath this directory
+      // since the scan must keep it, and a failed listing fails closed.
       const listing = await runGit(["worktree", "list", "--porcelain"], canonicalDirectory)
       if (!listing.ok) return undefined
       for (const registered of parseWorktreeList(listing.stdout)) {
@@ -2079,8 +2210,10 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           return undefined
         }
       }
-      const fresh: WorktreeCandidate = { ...candidate, liveSession }
-      return decideWorktreeRemoval(fresh)
+      if (candidate.kind === "nongit") {
+        const fresh: WorktreeCandidate = { ...candidate, liveSession }
+        return decideWorktreeRemoval(fresh)
+      }
     }
     const dirty = await gitIsDirty(candidate.directory)
     if (candidate.kind === "foreign") {

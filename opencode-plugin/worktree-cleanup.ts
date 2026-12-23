@@ -826,7 +826,11 @@ export interface WorktreeCleanerOptions {
 
 function defaultRun(binary: string, args: string[], cwd: string | undefined, timeoutMs: number): Promise<ProcessResult> {
   return new Promise((resolve) => {
-    execFile(binary, args, { cwd, timeout: timeoutMs }, (error, stdout, stderr) => {
+    // 16 MiB: gh JSON payloads embed full PR bodies (--json number,title,body
+    // --limit 100) that can exceed Node's 1 MiB default; an
+    // ERR_CHILD_PROCESS_STDIO_MAXBUFFER overflow would fail closed AND arm
+    // the gh backoff for healthy candidates with verbose descriptions.
+    execFile(binary, args, { cwd, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
       resolve({ ok: !error, stdout: String(stdout || ""), stderr: String(stderr || "") })
     })
   })
@@ -2163,7 +2167,6 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     candidate: WorktreeCandidate,
     decision: CleanupDecision,
     repo: string | undefined,
-    cleanCaches: boolean,
   ): Promise<{ proceed: boolean; reason: string; decision?: CleanupDecision }> {
     const reverified = await reverify(candidate, repo)
     if (!reverified) {
@@ -2173,7 +2176,10 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       return { proceed: false, reason: `state changed during evaluation (${reverified.reason})` }
     }
     if (decision.action === "remove") {
-      const removalClean = await isRemovalClean(candidate.directory, cleanCaches)
+      // Report-only cleanliness: the actual cache deletion is deferred until
+      // every keep-capable gate has passed, so a late liveness/lock keep
+      // never leaves a half-cleaned tree behind.
+      const removalClean = await isRemovalClean(candidate.directory, false)
       if (removalClean === false) {
         return { proceed: false, reason: "non-tool dirt present" }
       }
@@ -2325,7 +2331,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         // equals what apply would do: the full gate re-runs with fresh
         // fetchers, then the authoritative cleanliness check runs with the
         // branch's cache-clearing mode.
-        const confirmed = await confirmRemoval(candidate, decision, repo, apply)
+        const confirmed = await confirmRemoval(candidate, decision, repo)
         if (disposed) return
         if (!confirmed.proceed) {
           log(
@@ -2377,6 +2383,17 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           // Disposal must abort even an already-confirmed removal: no
           // destructive action outlives its owner.
           if (disposed) return
+          // NOW the cache deletion happens: every keep-capable gate above
+          // has passed, so the only paths past this point are removal or a
+          // git-level refusal (caches rebuild on the next index pass).
+          const removalClean = await isRemovalClean(candidate.directory, true)
+          if (removalClean !== true) {
+            log(
+              `[engram-plugin] worktree-cleanup kept ${candidate.directory}: ` +
+                `${removalClean === false ? "non-tool dirt appeared" : "removal cleanliness unavailable"}`,
+            )
+            continue
+          }
           const removed = await runRemovalGit(["worktree", "remove", candidate.directory], canonicalDirectory)
           if (removed.ok) {
             removals += 1

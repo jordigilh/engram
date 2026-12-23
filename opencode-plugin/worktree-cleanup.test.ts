@@ -1071,29 +1071,38 @@ describe("helpers", () => {
       expect(logs.some((line) => line.includes("could not restore captured lock"))).toBe(true)
     })
 
-    test("a nonce-less record still round-trips: ownMatch matches the serialized tombstone", async () => {
-      // record.nonce undefined → serialized JSON omits the key → parsed
-      // round-trip yields undefined. The comparator must normalize both
-      // sides, or releaseTombstone would never remove our own tombstone.
+    test("a nonce-less record is assigned a generated nonce and never matches foreign nonce-less tombstones", async () => {
+      // record.nonce undefined: a nonce is GENERATED (never ""), so the
+      // serialized record always round-trips AND can never match a
+      // pre-generations build's nonce-less legacy tombstone even when
+      // pid+start coincide.
       const nonceless = { pid: 222, startedAt: "start-b" } as LockRecord
       const realhash = createHash("sha256").update("start-b").digest("hex").slice(0, 8)
-      // A previous acquire left our tombstone at the legacy path.
+      // A pre-generations-style tombstone (no nonce) with OUR pid+start.
       const ops = genOps(
         new Map([[legacyPath, { content: `${JSON.stringify(nonceless)}\n`, mtimeMs: 9_999 }]]),
         { alive: () => "live", starts: { 222: "start-b" } },
       )
       const handle = await acquireGenerationsLock({ entriesDir, legacyPath, record: nonceless, staleMs: 1_000, ops })
-      expect(handle.held).toBe(true)
-      // The pre-existing tombstone was adopted as ours (ownMatch normalizes
-      // the missing nonce on both sides) rather than blocking acquisition.
-      const tombstone = parseLockRecord(ops.files.get(legacyPath)?.content)
-      expect(tombstone?.pid).toBe(222)
-      expect(tombstone?.startedAt).toBe("start-b")
-      // The fresh ENTRY carries the normalized record (nonce: "") so every
-      // later round-trip compares equal.
-      const entries = [...ops.files.keys()].filter((key) => key.startsWith(entriesDir) && key.endsWith(".lock"))
-      expect(entries).toEqual([`${entriesDir}/222-${realhash}-.lock`])
-      expect(ops.files.get(entries[0] ?? "")?.content).toBe(`${JSON.stringify({ pid: 222, startedAt: "start-b", nonce: "" })}\n`)
+      // The nonce-less tombstone does NOT match us (generated nonce): the
+      // well-formed branch sees our own live pid and backs off.
+      expect(handle.held).toBe(false)
+      expect(ops.files.get(legacyPath)?.content).toBe(`${JSON.stringify(nonceless)}\n`)
+
+      // With no tombstone at all, the acquire holds and both the entry and
+      // the tombstone carry the GENERATED nonce.
+      const ops2 = genOps(new Map(), { alive: () => "live", starts: { 222: "start-b" } })
+      const handle2 = await acquireGenerationsLock({ entriesDir, legacyPath, record: nonceless, staleMs: 1_000, ops: ops2 })
+      expect(handle2.held).toBe(true)
+      const entries = [...ops2.files.keys()].filter((key) => key.startsWith(entriesDir) && key.endsWith(".lock"))
+      expect(entries).toHaveLength(1)
+      const entryRecord = parseLockRecord(ops2.files.get(entries[0] ?? "")?.content)
+      expect(typeof entryRecord?.nonce).toBe("string")
+      expect((entryRecord?.nonce ?? "").length).toBeGreaterThan(0)
+      expect(entries[0]).toContain(`222-${realhash}-`)
+      const tombstoneRecord = parseLockRecord(ops2.files.get(legacyPath)?.content)
+      expect(tombstoneRecord?.nonce).toBe(entryRecord?.nonce)
+      void realhash
     })
 
     test("sweepOwnDebris: false reports our own entry as a contender instead of removing it", async () => {

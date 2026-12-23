@@ -473,6 +473,27 @@ function readProcessStart(pid: number, runPs: (args: string[]) => Promise<Proces
   )
 }
 
+/** Probe a lock-holder pid: "dead" (ESRCH proves it) | "live" (kill
+ * succeeded, or EPERM — the process exists but is not ours) | "unknown"
+ * (fail closed). Shared by the generations core's sweeps and the
+ * lock-directory sidecar sweep so the probe contract lives in one place. */
+export function probeLockHolder(
+  kill: (pid: number, signal: 0) => void,
+  pid: number,
+): "dead" | "live" | "unknown" {
+  try {
+    kill(pid, 0)
+  } catch (error) {
+    // EPERM means the process exists but is not ours: alive. Only ESRCH
+    // proves the holder dead; anything else is unknown-and-kept.
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === "ESRCH") return "dead"
+    if (code === "EPERM") return "live"
+    return "unknown"
+  }
+  return "live"
+}
+
 /** Parse a lock record from raw bytes; undefined when absent or garbage.
  * Single source of truth for the ownership-check contract (read → parse →
  * compare) used by acquisition, release, and the heartbeat. */
@@ -841,10 +862,12 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
   const sweepOwnDebris = input.sweepOwnDebris !== false
   const log = ops.log || (() => {})
   const logMetric = ops.logMetric || (() => {})
-  // Normalize the nonce ONCE and serialize the NORMALIZED record: an
-  // undefined nonce must round-trip through JSON to the same value the
-  // comparator uses, or ownMatch could never match our own tombstone.
-  const nonce = record.nonce ?? ""
+  // Normalize the nonce ONCE, GENERATING one when the record omits it: a
+  // nonce-less record would make ownMatch compare (parsed.nonce ?? "") ===
+  // "" — matching a pre-generations build's nonce-less legacy tombstone
+  // whenever pid+start coincide. A generated nonce makes every record
+  // instance-unique and the serialized form always round-trips.
+  const nonce = record.nonce ?? randomBytes(4).toString("hex")
   const normalizedRecord: LockRecord = { pid: record.pid, startedAt: record.startedAt, nonce }
   const starthash = record.startedAt
     ? createHash("sha256").update(record.startedAt).digest("hex").slice(0, 8)
@@ -887,20 +910,8 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
     return { held: false }
   }
 
-  /** Probe a foreign pid: "dead" (ESRCH) | "live" | "unknown" (fail closed). */
-  const probeHolder = (pid: number): "dead" | "live" | "unknown" => {
-    try {
-      ops.kill(pid, 0)
-    } catch (error) {
-      // EPERM means the process exists but is not ours: alive. Only ESRCH
-      // proves the holder dead; anything else is unknown-and-kept.
-      const code = (error as NodeJS.ErrnoException).code
-      if (code === "ESRCH") return "dead"
-      if (code === "EPERM") return "live"
-      return "unknown"
-    }
-    return "live"
-  }
+  /** Probe a foreign pid via the shared contract. */
+  const probeHolder = (pid: number): "dead" | "live" | "unknown" => probeLockHolder(ops.kill, pid)
 
   /** Classify one snapshot of a foreign entry. Returns the kind plus the
    * raw bytes read (the caller reuses them as the capture identity check,
@@ -1065,14 +1076,43 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
     writeExclusive: ops.writeFileExclusive,
     now: ops.now,
   }
+  /** Capture-sweep the stale legacy holder and write our tombstone in one
+   * atomic step. Returns false when a live holder stands at legacyPath
+   * (fresh/replaced captured copy) — the caller must back off. */
+  const takeOverLegacy = async (raw: string | undefined, stealLog: string): Promise<boolean> => {
+    const won = await takeOverStaleLock({
+      lockPath: legacyPath,
+      expectedRaw: raw,
+      staleMs,
+      newRecord: recordJSON,
+      ops: takeoverOps,
+      log,
+    })
+    if (won) {
+      tombstoneOurs = true
+      log(stealLog)
+    } else {
+      log(`[engram-plugin] worktree-cleanup skipped evaluation: legacy lock held by a live holder`)
+    }
+    return won
+  }
+  // Only the READ/STAT is guarded: the decision logic below must not have
+  // its back-off returns swallowed as "no legacy lock" by a throwing
+  // injected log/logMetric callback.
+  let raw: string | undefined
+  let legacyStats: { mtimeMs: number } | undefined
   try {
-    let raw: string | undefined
     try {
       raw = await ops.readFile(legacyPath)
     } catch {
       raw = undefined // absent, unreadable, or a directory (EISDIR)
     }
-    const stats = await ops.stat(legacyPath)
+    legacyStats = await ops.stat(legacyPath)
+  } catch {
+    legacyStats = undefined // no legacy lock: proceed
+  }
+  if (legacyStats) {
+    const stats = legacyStats
     const parsed = parseLockRecord(raw)
     if (ownMatch(parsed) && sweepOwnDebris) {
       // Our own leftover tombstone from a previous acquire (no evaluation
@@ -1097,22 +1137,12 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
         // holder, so it counts as a contender.
         const mtimeAgeMs = ops.now() - stats.mtimeMs
         if (mtimeAgeMs >= staleMs) {
-          const won = await takeOverStaleLock({
-            lockPath: legacyPath,
-            expectedRaw: raw,
-            staleMs,
-            newRecord: recordJSON,
-            ops: takeoverOps,
-            log,
-          })
-          if (won) {
-            tombstoneOurs = true
-            log(`[engram-plugin] worktree-cleanup stole stale lock ${legacyPath} (malformed or unusable pid)`)
-          } else {
-            // The captured copy was fresh or replaced mid-window: a live
-            // holder stands at legacyPath. Back off — proceeding would let
-            // this build hold while a pre-generations holder still does.
-            log(`[engram-plugin] worktree-cleanup skipped evaluation: legacy lock held by a live holder`)
+          if (
+            !(await takeOverLegacy(
+              raw,
+              `[engram-plugin] worktree-cleanup stole stale lock ${legacyPath} (malformed or unusable pid)`,
+            ))
+          ) {
             return { held: false }
           }
         } else {
@@ -1131,28 +1161,13 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
           recordedStart && currentStart !== undefined ? currentStart !== recordedStart : undefined
         const mtimeAgeMs = ops.now() - stats.mtimeMs
         if (shouldStealLock({ mtimeAgeMs, pidDead, startMismatch }, staleMs)) {
-          // Capture-sweep the stale legacy holder and write our tombstone
-          // in one atomic step (the rename is the winner election; a
-          // replacement's fresh mtime or differing record is restored).
-          const won = await takeOverStaleLock({
-            lockPath: legacyPath,
-            expectedRaw: raw,
-            staleMs,
-            newRecord: recordJSON,
-            ops: takeoverOps,
-            log,
-          })
-          if (won) {
-            tombstoneOurs = true
-            log(
+          if (
+            !(await takeOverLegacy(
+              raw,
               `[engram-plugin] worktree-cleanup stole stale lock ${legacyPath} ` +
                 `(pid ${pid} dead=${pidDead} reused=${startMismatch === true})`,
-            )
-          } else {
-            // The captured copy was fresh or replaced mid-window: a live
-            // holder stands at legacyPath. Back off — proceeding would let
-            // this build hold while a pre-generations holder still does.
-            log(`[engram-plugin] worktree-cleanup skipped evaluation: legacy lock held by a live holder`)
+            ))
+          ) {
             return { held: false }
           }
         } else {
@@ -1164,8 +1179,6 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
         }
       }
     }
-  } catch {
-    /* no legacy lock (stat failed): proceed */
   }
 
   // Entries directory sweep.
@@ -1693,12 +1706,8 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           if (!match) continue
           const pid = Number(match[1])
           if (!Number.isInteger(pid) || pid <= 0) continue
-          try {
-            process.kill(pid, 0)
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code === "ESRCH") {
-              await rm(path.join(lockDirectory, name), { force: true })
-            }
+          if (probeLockHolder((target, signal) => process.kill(target, signal), pid) === "dead") {
+            await rm(path.join(lockDirectory, name), { force: true })
           }
         }
       } catch {

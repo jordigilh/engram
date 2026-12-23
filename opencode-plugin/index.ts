@@ -769,10 +769,13 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
     }
   })()
 
-  return () => {
+  return async () => {
     controller.abort()
     worktreeIndexer?.dispose()
-    worktreeCleaner?.dispose()
+    // Await the cleaner's teardown so in-flight persistence (including the
+    // flush of the pending trailing write) lands before the storage port is
+    // torn down.
+    await worktreeCleaner?.dispose()
     readySessions.clear()
     pendingSessionReadiness.clear()
   }

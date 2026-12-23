@@ -490,6 +490,21 @@ describe("helpers", () => {
         files.set(to, file)
         events.push(`rename ${from} -> ${to}`)
       },
+      link: async (from: string, to: string) => {
+        const file = files.get(from)
+        if (!file) {
+          const missing = new Error(`ENOENT ${from}`)
+          ;(missing as NodeJS.ErrnoException).code = "ENOENT"
+          throw missing
+        }
+        if (files.has(to)) {
+          const exists = new Error(`EEXIST ${to}`)
+          ;(exists as NodeJS.ErrnoException).code = "EEXIST"
+          throw exists
+        }
+        files.set(to, file)
+        events.push(`link ${from} -> ${to}`)
+      },
       readFile: async (target: string) => {
         const file = files.get(target)
         if (!file) throw new Error(`ENOENT ${target}`)
@@ -609,17 +624,20 @@ describe("helpers", () => {
       expect(ops.files.has(`${lockPath}.stale-${process.pid}`)).toBe(false)
     })
 
-    test("a replacement written during the restore window is not clobbered", async () => {
+    test("a successor appearing during the restore window is never clobbered (structured path)", async () => {
       const clock = { now: 10_000 }
       const ops = scriptedOps(new Map([[lockPath, { content: staleRecord, mtimeMs: 9_999 }]]), clock)
-      // The contender writes at lockPath right after our rename: restore
-      // must drop the renamed copy instead of clobbering the fresh lock.
-      const originalStat = ops.stat
-      ops.stat = async (target: string) => {
-        if (target === lockPath && !ops.files.has(lockPath)) {
+      // The EXACT interleaving the takeover must survive: the capture wins,
+      // the renamed copy is judged fresh (a contender's replacement), and a
+      // THIRD successor writes its exclusive lock at lockPath in the window
+      // between the staleness judgment and the restore. link() must refuse
+      // to overwrite it — the old stat-then-rename restore clobbered here.
+      const originalLink = ops.link
+      ops.link = async (from: string, to: string) => {
+        if (to === lockPath && !ops.files.has(lockPath)) {
           ops.files.set(lockPath, { content: replacementRecord(), mtimeMs: clock.now })
         }
-        return originalStat(target)
+        return originalLink(from, to)
       }
       const won = await takeOverStaleLock({
         lockPath,
@@ -629,7 +647,76 @@ describe("helpers", () => {
         ops,
       })
       expect(won).toBe(false)
+      // The successor's lock stands untouched; the captured copy is dropped.
       expect(ops.files.get(lockPath)?.content).toBe(replacementRecord())
+      expect(ops.files.has(`${lockPath}.stale-${process.pid}`)).toBe(false)
+    })
+
+    test("a successor appearing during the restore window is never clobbered (malformed path)", async () => {
+      const clock = { now: 10_000 }
+      const ops = scriptedOps(new Map([[lockPath, { content: "not json", mtimeMs: 9_999 }]]), clock)
+      const originalLink = ops.link
+      ops.link = async (from: string, to: string) => {
+        if (to === lockPath && !ops.files.has(lockPath)) {
+          ops.files.set(lockPath, { content: replacementRecord(), mtimeMs: clock.now })
+        }
+        return originalLink(from, to)
+      }
+      const won = await takeOverStaleLock({
+        lockPath,
+        expectedRaw: undefined,
+        staleMs: 1_000,
+        newRecord,
+        ops,
+      })
+      expect(won).toBe(false)
+      expect(ops.files.get(lockPath)?.content).toBe(replacementRecord())
+      expect(ops.files.has(`${lockPath}.stale-${process.pid}`)).toBe(false)
+    })
+
+    test("a restore into a free path lands the captured copy back atomically", async () => {
+      const clock = { now: 10_000 }
+      const replacement = replacementRecord()
+      // Content-differs replacement with a stale-looking mtime: the restore
+      // runs with NO successor — the contender's lock must land back at
+      // lockPath intact via the link (no clobber, no loss).
+      const ops = scriptedOps(new Map([[lockPath, { content: replacement, mtimeMs: 0 }]]), clock)
+      const won = await takeOverStaleLock({
+        lockPath,
+        expectedRaw: staleRecord,
+        staleMs: 1_000,
+        newRecord,
+        ops,
+      })
+      expect(won).toBe(false)
+      expect(ops.files.get(lockPath)?.content).toBe(replacement)
+      expect(ops.files.has(`${lockPath}.stale-${process.pid}`)).toBe(false)
+    })
+
+    test("an unexpected link failure retains the captured lock and fails the recovery", async () => {
+      const clock = { now: 10_000 }
+      const ops = scriptedOps(new Map([[lockPath, { content: staleRecord, mtimeMs: 9_999 }]]), clock)
+      // link() fails with a NON-EEXIST error (hardlink-incapable
+      // filesystem) while lockPath is empty: the captured holder's record
+      // must be RETAINED — destroying it would leave the holder with no
+      // lock and no successor either — and the takeover must fail.
+      const logs: string[] = []
+      ops.link = async () => {
+        const eperm = new Error("EPERM link")
+        ;(eperm as NodeJS.ErrnoException).code = "EPERM"
+        throw eperm
+      }
+      const won = await takeOverStaleLock({
+        lockPath,
+        expectedRaw: staleRecord,
+        staleMs: 1_000,
+        newRecord,
+        ops,
+        log: (message) => logs.push(message),
+      })
+      expect(won).toBe(false)
+      expect(ops.files.has(`${lockPath}.stale-${process.pid}`)).toBe(true)
+      expect(logs.some((line) => line.includes("could not restore captured lock"))).toBe(true)
     })
   })
   test("parseTrashEntryAgeMs", () => {

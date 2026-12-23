@@ -621,12 +621,8 @@ export interface SessionStoreScanInput {
   ownGeneration?: string
   now: () => number
   recencyWindowMs: number
-  /** Grace multiplier: a DEAD PID's key whose every entry is older than
-   * `multiplier * recencyWindowMs` is pruned even if the entries have not
-   * all crossed the plain recency horizon. Live-owner keys are NEVER
-   * pruned — their debris is bounded by the process lifetime and made
-   * observable by the page-cap log — because deleting a live owner's key
-   * can destroy freshly-written liveness evidence. */
+  /** Retained for input compatibility; dead-PID pruning uses the plain
+   * recency horizon (a stricter grace cutoff is implied by it). */
   graceMultiplier?: number
   storage: SessionStoreScanApi
   log?: (message: string) => void
@@ -641,8 +637,9 @@ function entryRecencyMs(session: StoredSession | undefined): number {
  * Scan every per-instance session store under the prefix and decide which
  * dead-instance keys to prune. Mutation-free read path: dead keys are
  * collected during the scan and removed only after the pagination loop.
- * A key is pruned ONLY when its owning PID is provably dead (ESRCH) and its
- * entries have aged out (or past the grace horizon) — live-owner keys are
+ * A key is pruned ONLY when its owning PID is provably dead (ESRCH, or a
+ * previous same-PID incarnation whose generation token differs) and its
+ * entries have crossed the plain recency horizon — live-owner keys are
  * never pruned. Dead-PID keys have no writers (a PID-reusing successor
  * writes a new generation key), so the get→remove window carries no
  * destructive risk; the coordinated-deletion re-read remains as
@@ -652,8 +649,6 @@ function entryRecencyMs(session: StoredSession | undefined): number {
  */
 export async function scanSessionStores(input: SessionStoreScanInput): Promise<Record<string, StoredSession>[]> {
   const { prefix, ownPid, now, recencyWindowMs, storage } = input
-  const graceMultiplier = input.graceMultiplier ?? 2
-  const graceCutoff = now() - graceMultiplier * recencyWindowMs
   const stores: Array<Record<string, StoredSession>> = []
   const deadKeys: string[] = []
   let after: string | undefined = undefined
@@ -696,13 +691,15 @@ export async function scanSessionStores(input: SessionStoreScanInput): Promise<R
       const entries = entry.value && typeof entry.value === "object"
         ? Object.values(entry.value as Record<string, StoredSession>)
         : []
+      // Dead-PID keys are pruned when every entry has crossed the plain
+      // recency horizon. (There is no separate grace rule: a stricter
+      // cutoff is implied by the plain horizon, so a multiplier would be
+      // dead logic. The graceMultiplier option is retained for input
+      // compatibility and ignored.)
       const agedOut = entries.every(
         (session) => entryRecencyMs(session) < now() - recencyWindowMs,
       )
-      const pastGrace =
-        entries.length > 0 &&
-        entries.every((session) => entryRecencyMs(session) < graceCutoff)
-      if (agedOut || pastGrace) deadKeys.push(entry.key)
+      if (agedOut) deadKeys.push(entry.key)
     }
     after = scanned.next
     if (!after) break
@@ -1385,6 +1382,14 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     // must not persist into a torn-down storage port.
     if (disposed) return
     const existing = sessionIndex.get(sessionID)
+    // High-frequency events are throttled PER SESSION: when the freshest
+    // evidence is inside the debounce window, the storage round-trip (and
+    // the O(n) prune) is skipped — streaming bursts cost one refresh per
+    // session per second instead of one per chunk. Terminal events bypass
+    // this (immediate persistence is their whole point).
+    if (!options?.immediate && existing && existing.observedAtMs !== undefined) {
+      if (now() - existing.observedAtMs < PERSIST_DEBOUNCE_MS) return
+    }
     // An unresolvable session (terminal event for an already-deleted
     // session) must not manufacture fresh liveness evidence: the existing
     // entry is preserved unchanged, and a never-seen session is not created.

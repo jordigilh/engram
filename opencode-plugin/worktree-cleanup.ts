@@ -74,12 +74,6 @@ export type ParsedReference =
   | { kind: "pr"; number: number }
 
 /**
- * Validate a parsed number against the date/version-shape guards: more than
- * five digits, or a `-MM-DD` remainder, is not an issue/PR reference.
- * Applies to every parse form (pr-, prefixed, leading) so no branch shape
- * bypasses the guard.
- */
-/**
  * Validate a parsed number against date-shape guards: 8-digit compact dates
  * and `-MM-DD`/`_MM_DD` remainders are not references; large GitHub numbers
  * parse normally. Applies to every parse form (pr-, prefixed, leading).
@@ -697,6 +691,13 @@ export interface WorktreeCleanerOptions {
   project: string
   canonicalDirectory: string
   policy: WorktreeCleanupPolicy
+  /**
+   * Repository identity anchoring the evaluation lock (sorted origin
+   * remotes). Defaults to `project`: sibling worktree instances of one
+   * repository can resolve to different branch-routed projects, and two
+   * locks keyed by route would let two evaluators run against one repo.
+   */
+  lockAnchor?: string
   now?: () => number
   log?: (message: string) => void
   logMetric?: (event: CleanupMetricEvent) => void
@@ -927,9 +928,9 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     path.join(process.env["HOME"] || homedir(), ".engram", "locks")
   const lockPath = path.join(
     lockDirectory,
-    // Collision-free: sanitized name plus a short hash of the exact project.
-    `worktree-cleanup-${project.replace(/[^a-z0-9-]/gi, "-")}-${createHash("sha256")
-      .update(project)
+    // Collision-free: sanitized name plus a short hash of the anchor.
+    `worktree-cleanup-${(options.lockAnchor ?? project).replace(/[^a-z0-9-]/gi, "-")}-${createHash("sha256")
+      .update(options.lockAnchor ?? project)
       .digest("hex")
       .slice(0, 8)}.lock`,
   )

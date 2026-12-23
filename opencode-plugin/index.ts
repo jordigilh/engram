@@ -522,6 +522,9 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
   const routeRemotes = cleanupPossible ? await detectRemotes(canonicalDirectory) : []
   const routeResolvedOptions = resolveRepositoryOptions(routeBasename, routeRemotes, options)
   const cleanupRouteTargets = new Set<string>([identity.project, canonicalIdentity.project])
+  // The repository-mapped default project: candidate branches without a
+  // branch route resolve to it via resolveBranchRouteProject.
+  if (routeResolvedOptions.project) cleanupRouteTargets.add(routeResolvedOptions.project)
   for (const route of Object.values(options.branchRoutes || {})) {
     if (route) cleanupRouteTargets.add(route)
   }
@@ -558,15 +561,18 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
     // Per-instance storage keys: each plugin instance writes only its own
     // key, so cross-instance observation merges without a lost-update race;
     // the evaluator reads every instance's key through the prefix scan. The
-    // prefix is anchored to the REPOSITORY (basename + sorted origin
-    // remotes), NOT the route or the location: sibling worktree setups of
-    // one repo — including degenerate locations without project.canonical,
-    // where canonicalDirectory falls back to each sibling's own directory —
-    // share the prefix, so a branch-routed release sibling's live sessions
-    // stay visible to the canonical evaluator. The key hashes this SETUP's
-    // location directory, so sibling setups loaded in one process never
-    // collide on a key.
-    const repoAnchor = JSON.stringify([routeBasename, ...[...routeRemotes].sort()])
+    // prefix is anchored to the REPOSITORY (sorted origin remotes; basename
+    // only when there are none), NOT the route or the location: sibling
+    // worktree setups of one repo — including degenerate locations without
+    // project.canonical, where canonicalDirectory falls back to each
+    // sibling's own directory — share the prefix, so a branch-routed release
+    // sibling's live sessions stay visible to the canonical evaluator. The
+    // key hashes this SETUP's location directory, so sibling setups loaded
+    // in one process never collide on a key. The evaluation lock is anchored
+    // to the same repo identity so branch-routed siblings never run two
+    // evaluators against one repository.
+    const repoAnchor =
+      routeRemotes.length > 0 ? JSON.stringify([...routeRemotes].sort()) : routeBasename
     const sessionStorePrefix =
       `engram.worktreeCleanup.sessions.${createHash("sha256")
         .update(repoAnchor)
@@ -591,6 +597,7 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
       })
     worktreeCleaner = createWorktreeCleaner({
       project: identity.project,
+      lockAnchor: repoAnchor,
       canonicalDirectory,
       policy: cleanupPolicy,
       observeOnly: !isCanonicalInstance,

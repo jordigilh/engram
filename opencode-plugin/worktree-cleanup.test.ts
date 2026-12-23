@@ -1378,6 +1378,40 @@ describe("worktree cleaner lifecycle", () => {
     expect(harness.logs.some((line) => line.includes("live session appeared during confirmation"))).toBe(true)
   })
 
+  test("a sibling instance's mid-confirmation observation keeps the worktree", async () => {
+    const dir = await harness.makeWorktree("389-sibling", "389-sibling-observation")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "389-sibling-observation", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "389", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 389 }))
+    // The sibling instance's store gains a live session during the
+    // confirmation phase; the evaluator must adopt it at the final boundary.
+    let headCalls = 0
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true },
+      {
+        runGh: async (args) => {
+          if (args.includes("--head") && args.includes("389-sibling-observation")) {
+            headCalls += 1
+            if (headCalls === 2) {
+              harness.storedSessions = {
+                ses_sibling: {
+                  directory: dir,
+                  updatedAtMs: Date.now(),
+                  observedAtMs: Date.now(),
+                },
+              }
+            }
+          }
+          return harness.runGh(args)
+        },
+      },
+    )
+    await cleaner.evaluate("test-sibling-observation")
+    cleaner.dispose()
+    expect(await pathExists(dir)).toBe(true)
+    expect(harness.logs.some((line) => line.includes("live session appeared during confirmation"))).toBe(true)
+  })
+
   test("a non-GitHub origin keeps every candidate and logs the slug failure", async () => {
     run("git", ["remote", "set-url", "origin", "https://gitlab.com/jordigilh/engram.git"], harness.canonical)
     const dir = await harness.makeWorktree("388-gitlab", "388-non-github-origin")

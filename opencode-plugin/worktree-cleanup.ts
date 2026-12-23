@@ -1816,13 +1816,16 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         }
         // Final liveness boundary: the confirmation queries above can take
         // minutes (gh subprocess waits), so session liveness is re-read
-        // immediately before the destructive action.
+        // immediately before the destructive action — including entries
+        // sibling instances observed and persisted during the confirmation.
         let finalReal: string
         try {
           finalReal = await realpath(candidate.directory)
         } catch {
           continue
         }
+        await mergeStoredSessions()
+        pruneSessionIndex()
         if (await liveSessionFor(finalReal)) {
           log(`[engram-plugin] worktree-cleanup kept ${candidate.directory}: a live session appeared during confirmation`)
           continue

@@ -1579,24 +1579,37 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           continue
         }
         if (knownGitPaths.has(entryReal) || entryReal === canonicalReal) continue
-        // A pool entry that CONTAINS the canonical checkout or a registered
-        // worktree (e.g. `/pool/group` when canonical is
-        // `/pool/group/repo`) is an ancestor of live data: trashing it
-        // would destroy everything beneath. Direct orphan siblings stay
-        // eligible.
+        // Both containment directions are guarded: an entry that CONTAINS
+        // the canonical checkout or a registered worktree would destroy
+        // everything beneath it when trashed, and an entry strictly INSIDE
+        // one of them is live working-tree content misconfigured into the
+        // pool — never an orphan. Direct orphan siblings stay eligible.
         if (isPathInside(entryReal, canonicalReal) && entryReal !== canonicalReal) {
           log(`[engram-plugin] worktree-cleanup keep ${entryPath}: contains the canonical checkout`)
           continue
         }
+        if (isPathInside(canonicalReal, entryReal)) {
+          log(`[engram-plugin] worktree-cleanup keep ${entryPath}: lives inside the canonical checkout`)
+          continue
+        }
         let containsRegistered = false
+        let insideRegistered = false
         for (const known of knownGitPaths) {
           if (isPathInside(entryReal, known) && entryReal !== known) {
             containsRegistered = true
             break
           }
+          if (isPathInside(known, entryReal)) {
+            insideRegistered = true
+            break
+          }
         }
         if (containsRegistered) {
           log(`[engram-plugin] worktree-cleanup keep ${entryPath}: contains a registered worktree`)
+          continue
+        }
+        if (insideRegistered) {
+          log(`[engram-plugin] worktree-cleanup keep ${entryPath}: lives inside a registered worktree`)
           continue
         }
         // Only directories are removal candidates: a stray file in the pool

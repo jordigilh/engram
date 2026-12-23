@@ -1409,6 +1409,30 @@ describe("worktree cleaner lifecycle", () => {
     run("git", ["worktree", "remove", "--force", path.join(group, "wt")], harness.canonical)
   }, 30_000)
 
+  test("apply: keeps a pool entry that lives inside the canonical checkout", async () => {
+    // A misconfigured pool directory beneath the live working tree: its
+    // subdirectories are ordinary repo content, never orphan shells.
+    const innerPool = path.join(harness.canonical, "nested-pool")
+    await mkdir(innerPool, { recursive: true })
+    const orphan = path.join(innerPool, "looks-like-orphan")
+    await mkdir(orphan, { recursive: true })
+    const cleaner = createWorktreeCleaner({
+      project: "engram",
+      canonicalDirectory: harness.canonical,
+      policy: { poolDirectories: [innerPool], apply: true, projects: ["engram"] },
+      log: (message) => harness.logs.push(message),
+      lockDirectory: harness.lockDir,
+      minEvaluationIntervalMs: 0,
+      lockStaleMs: 1,
+      loadSessionStores: async () => [],
+      runGh: async () => ({ ok: true, stdout: "[]", stderr: "" }),
+    })
+    await cleaner.evaluate("test-descendant-pool-entry")
+    cleaner.dispose()
+    expect(await pathExists(orphan)).toBe(true)
+    expect(harness.logs.some((line) => line.includes("lives inside the canonical checkout"))).toBe(true)
+  }, 30_000)
+
   test("apply: skips a pool whose trash root escapes the pool", async () => {
     const outside = path.join(harness.root, "escaped-trash")
     await mkdir(outside, { recursive: true })

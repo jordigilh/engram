@@ -121,23 +121,6 @@ async function detectBranch(directory: string): Promise<string | undefined> {
 // A successful repository with no remotes is a valid empty list and IS
 // cached. Growth is bounded by the number of distinct checkout
 // directories the process sets up in.
-/** One spawn implementation, two projections: runGit keeps the historical
- * always-resolves semantics ("" on failure, never rejects); runGitStatus
- * surfaces the exit status for callers that must distinguish a failed or
- * timed-out lookup from a successful empty result. */
-function runGitStatus(args: string[], directory: string, timeoutMs = 5000): Promise<{ ok: boolean; stdout: string }> {
-  return new Promise((resolve) => {
-    execFile("git", args, { cwd: directory, timeout: timeoutMs }, (error, stdout) => {
-      resolve({ ok: !error, stdout: String(stdout || "") })
-    })
-  })
-}
-
-async function runGit(args: string[], directory: string, timeoutMs = 5000): Promise<string> {
-  const { ok, stdout } = await runGitStatus(args, directory, timeoutMs)
-  return ok ? stdout : ""
-}
-
 const remotesCache = new Map<string, Promise<{ ok: boolean; remotes: string[] }>>()
 /** Memoized origin-remotes detection with a success flag, for callers that
  * must fail closed on a transient failure (the cleanup anchor). */

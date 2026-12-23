@@ -16,6 +16,12 @@ describe("buildSystemRecall", () => {
     expect(text).toMatch(/find_symbol\/find_referencing_symbols .*Serena backend is present/is)
     // Retry discipline: retry the same tool before switching on retryable.
     expect(text).toMatch(/retryable: true.*retry the SAME tool before switching/is)
+    // Build-parallelism bound for shared hosts (issue #365).
+    expect(text).toMatch(/go build -p 4.*go test -p 4/is)
+    expect(text).toMatch(/cargo --jobs 4.*mvn -T 4.*make -j 4/is)
+    expect(text).toMatch(/golangci-lint --concurrency 4/is)
+    expect(text).toMatch(/check .?uptime.*load exceeds ~2x cores/is)
+    expect(text).toMatch(/starves shared services.*SIGKILL/is)
     expect(text).toMatch(/search_for_pattern only for raw text\/regex/i)
     expect(text).toContain("engram")
   })

@@ -14,6 +14,12 @@ describe("buildCompactionContext", () => {
     expect(ctx).toMatch(/zvec_grep_codegraph_capabilities/)
     expect(ctx).toMatch(/find_symbol\/find_referencing_symbols .*Serena backend is present/is)
     expect(ctx).toMatch(/retryable: true.*retry the SAME tool before switching/is)
+    // Build-parallelism bound for shared hosts (issue #365).
+    expect(ctx).toMatch(/go build -p 4.*go test -p 4/is)
+    expect(ctx).toMatch(/cargo --jobs 4.*mvn -T 4.*make -j 4/is)
+    expect(ctx).toMatch(/golangci-lint --concurrency 4/is)
+    expect(ctx).toMatch(/check .?uptime.*load exceeds ~2x cores/is)
+    expect(ctx).toMatch(/starves shared services.*SIGKILL/is)
     expect(ctx).toMatch(/search_for_pattern only for raw text\/regex/i)
     expect(ctx).toContain("engram")
   })

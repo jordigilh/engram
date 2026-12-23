@@ -1400,15 +1400,38 @@ impl SerenaSupervisor {
     async fn record_start_failure(&self, key: &str, young_death: bool) {
         let now = self.clock.now();
         let mut state = self.state.lock().await;
+        Self::record_start_failure_locked(
+            &mut state,
+            key,
+            now,
+            young_death,
+            self.restart_loop_threshold,
+            self.restart_cooldown.as_secs_f64(),
+        );
+    }
+
+    /// Lock-held core of the failed-start accounting. The cap-pressure
+    /// pre-pass calls this inline under the state lock so the observation
+    /// lands atomically with the entry's removal: a concurrent budgeted
+    /// call for the reclaimed key cannot insert-and-clear between the
+    /// removal and the recording (CodeRabbit, PR #364 round 3).
+    fn record_start_failure_locked(
+        state: &mut SupervisorState,
+        key: &str,
+        now: f64,
+        young_death: bool,
+        threshold: u32,
+        cooldown_secs: f64,
+    ) {
         if young_death {
             state.young_death_at.insert(key.to_string(), now);
         }
         let count = state.failed_starts.entry(key.to_string()).or_insert(0);
         *count += 1;
-        if *count >= self.restart_loop_threshold {
+        if *count >= threshold {
             state
                 .restart_loop_until
-                .insert(key.to_string(), now + self.restart_cooldown.as_secs_f64());
+                .insert(key.to_string(), now + cooldown_secs);
         }
     }
 
@@ -1661,7 +1684,7 @@ impl SerenaSupervisor {
             // entry here is safe under the state lock, unlike the socket
             // liveness probe which must never run while holding it.
             if let Some(max) = self.max_processes {
-                let mut reclaimed: Vec<(String, Entry, bool)> = Vec::new();
+                let mut reclaimed: Vec<Entry> = Vec::new();
                 {
                     let mut state = self.state.lock().await;
                     if state.processes.len() + state.starting + state.retiring.len() >= max {
@@ -1678,15 +1701,28 @@ impl SerenaSupervisor {
                                 // A budgeted caller reclaiming another
                                 // workspace's exited YOUNG entry preserves
                                 // the pending young-death observation for
-                                // that key (CodeRabbit, PR #364): a later
-                                // replacement's clean insert must not erase
-                                // a cycle it never observed. Unbudgeted
-                                // sweeps (evict_idle, watchdog) stay exempt
-                                // from counting; established entries dying
-                                // are normal lifecycle either way.
-                                let died_young = budget.is_some()
-                                    && now - entry.started_at < self.restart_cooldown.as_secs_f64();
-                                reclaimed.push((key, entry, died_young));
+                                // that key, recorded ATOMICALLY WITH THE
+                                // REMOVAL under this lock (CodeRabbit, PR
+                                // #364 round 3): a concurrent budgeted
+                                // call for the reclaimed key cannot
+                                // insert-and-clear between the removal
+                                // and the recording. Unbudgeted sweeps
+                                // (evict_idle, watchdog) stay exempt from
+                                // counting; established entries dying are
+                                // normal lifecycle either way.
+                                if budget.is_some()
+                                    && now - entry.started_at < self.restart_cooldown.as_secs_f64()
+                                {
+                                    Self::record_start_failure_locked(
+                                        &mut state,
+                                        &key,
+                                        now,
+                                        true,
+                                        self.restart_loop_threshold,
+                                        self.restart_cooldown.as_secs_f64(),
+                                    );
+                                }
+                                reclaimed.push(entry);
                             }
                         }
                     }
@@ -1698,23 +1734,16 @@ impl SerenaSupervisor {
                     // this future can be cancelled between awaits. A
                     // cancellation here abandons the wait, never the
                     // cleanup. Awaiting the handles before the loop retry
-                    // keeps port reuse deterministic.
-                    let mut young_deaths: Vec<String> = Vec::new();
+                    // keeps port reuse deterministic. The accounting
+                    // already landed under the lock above; there is no
+                    // await between the removal, the recording, and this
+                    // cleanup registration.
                     let mut handles = Vec::with_capacity(reclaimed.len());
-                    for (key, entry, died_young) in reclaimed {
-                        if died_young {
-                            young_deaths.push(key);
-                        }
+                    for entry in reclaimed {
                         handles.push(spawn_retire(Arc::clone(&self.state), entry));
                     }
                     for handle in handles {
                         let _ = handle.await;
-                    }
-                    // Accounting after the cleanup is registered and
-                    // awaited (best-effort under cancellation, same
-                    // ordering as the retire branch).
-                    for key in young_deaths {
-                        self.record_young_death(&key).await;
                     }
                     continue;
                 }
@@ -6207,6 +6236,132 @@ mod tests {
             "unbudgeted callers never count"
         );
         assert!(!state.young_death_at.contains_key(&beta_key));
+    }
+
+    // CodeRabbit PR #364 round 3: the young-death observation must land
+    // atomically with the pre-pass removal, so a concurrent budgeted
+    // replacement for the reclaimed key — spawning while the retirement is
+    // still blocked — cannot insert-and-clear a cycle it never observed.
+    struct GatedRetireProcess {
+        inner: FakeProcess,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl ManagedProcess for GatedRetireProcess {
+        fn pid(&self) -> u32 {
+            self.inner.pid()
+        }
+
+        fn has_exited(&mut self) -> bool {
+            self.inner.has_exited()
+        }
+
+        async fn terminate(&mut self) {
+            self.release.notified().await;
+            self.inner.terminate().await;
+        }
+    }
+
+    struct GatedRetireLauncher {
+        next_pid: AtomicU32,
+        release: Arc<tokio::sync::Notify>,
+        alive: StdMutex<Vec<Arc<AtomicBool>>>,
+        terminated: Arc<StdMutex<Vec<u32>>>,
+    }
+
+    #[async_trait]
+    impl ProcessLauncher for GatedRetireLauncher {
+        async fn launch(&self, _spec: LaunchSpec) -> Result<Box<dyn ManagedProcess>, String> {
+            let pid = self.next_pid.fetch_add(1, Ordering::SeqCst);
+            let alive = Arc::new(AtomicBool::new(true));
+            self.alive.lock().unwrap().push(Arc::clone(&alive));
+            Ok(Box::new(GatedRetireProcess {
+                inner: FakeProcess {
+                    pid,
+                    alive,
+                    terminated: Arc::clone(&self.terminated),
+                    die_at: None,
+                },
+                release: Arc::clone(&self.release),
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_replacement_during_a_blocked_reclaim_keeps_the_count() {
+        let launcher = Arc::new(GatedRetireLauncher {
+            next_pid: AtomicU32::new(300),
+            release: Arc::new(tokio::sync::Notify::new()),
+            alive: StdMutex::new(Vec::new()),
+            terminated: Arc::new(StdMutex::new(Vec::new())),
+        });
+        let probe = alive_probe();
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.allowed_roots = vec!["/alpha".into(), "/beta".into()];
+        settings.max_processes = Some(1);
+        // Refuse live-victim eviction so alpha's post-reclaim pass cannot
+        // evict beta's replacement; the refusal is the expected outcome.
+        settings.lru_min_age_s = 1000.0;
+        settings.restart_loop_threshold = 3;
+        let supervisor = Arc::new(supervised(
+            &settings,
+            Arc::clone(&launcher),
+            probe,
+            Arc::clone(&clock),
+        ));
+        let budget = CallWaitBudget::new(Duration::from_secs(60), Duration::from_millis(50));
+        let beta_key = normalize_path(Path::new("/beta"))
+            .to_string_lossy()
+            .into_owned();
+
+        // beta holds the single slot, then dies young.
+        supervisor.ensure("/beta").await.expect("beta start");
+        launcher
+            .alive
+            .lock()
+            .unwrap()
+            .last()
+            .expect("beta process")
+            .store(false, Ordering::SeqCst);
+
+        // alpha's budgeted call reclaims beta's dead entry; the retirement
+        // parks inside terminate() on the gate.
+        let alpha_task = {
+            let supervisor = Arc::clone(&supervisor);
+            let budget = budget.clone();
+            tokio::spawn(
+                async move { supervisor.ensure_with_budget("/alpha", Some(&budget)).await },
+            )
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // A concurrent budgeted beta call spawns a clean replacement while
+        // the reclaim is still mid-retirement. The young death recorded at
+        // removal must survive this insert.
+        supervisor
+            .ensure_with_budget("/beta", Some(&budget))
+            .await
+            .expect("beta replacement during the blocked reclaim");
+        {
+            let state = supervisor.state.lock().await;
+            assert_eq!(
+                state.failed_starts.get(&beta_key).copied(),
+                Some(1),
+                "the young death recorded at removal survives the concurrent insert"
+            );
+            assert!(state.young_death_at.contains_key(&beta_key));
+        }
+
+        // Release the blocked retirement; alpha completes (its own spawn is
+        // refused by the LRU guard now that beta's replacement holds the
+        // slot — proving the reclaim actually parked on the gate).
+        launcher.release.notify_one();
+        match alpha_task.await.expect("alpha task") {
+            Err(SupervisorError::EvictionRefused { .. }) => {}
+            other => panic!("expected EvictionRefused after the reclaim, got {other:?}"),
+        }
     }
 
     // Issue #363 cell (c): a start-then-die cycle arms the restart loop —

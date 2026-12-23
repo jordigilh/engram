@@ -1859,6 +1859,7 @@ describe("worktree cleaner lifecycle", () => {
       remove: async (key: string) => {
         removed.push(key)
       },
+      get: async (key: string) => files.get(key),
     }
     const stores = await scanSessionStores({
       prefix,
@@ -1871,13 +1872,16 @@ describe("worktree cleaner lifecycle", () => {
     expect(stores).toHaveLength(6)
     // Dead PID with fresh entries → retained (liveness evidence survives).
     // Dead PID with aged-out entries → pruned (unadoptable by merge).
-    // Dead PID past the grace horizon → pruned regardless of liveness.
-    // Alive foreign PID with fresh entries → retained; past grace → pruned.
+    // Dead PID past the grace horizon → pruned.
+    // Alive foreign PID keys are NEVER pruned — even past grace, deleting a
+    // live owner's key could destroy freshly-written liveness evidence; the
+    // debris is bounded by the process lifetime and observable via the
+    // page-cap log.
     expect(removed).toEqual([
       `${prefix}999002.bbbb`,
       `${prefix}999003.cccc`,
-      `${prefix}${process.ppid}.eeee`,
     ])
+    expect(files.has(`${prefix}${process.ppid}.eeee`)).toBe(true)
   })
 
   test("scanSessionStores reports the page cap instead of silently truncating", async () => {
@@ -1899,6 +1903,7 @@ describe("worktree cleaner lifecycle", () => {
         return { entries: [] }
       },
       remove: async () => {},
+      get: async () => undefined,
     }
     const stores = await scanSessionStores({
       prefix,

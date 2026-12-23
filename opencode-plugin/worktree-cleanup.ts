@@ -477,7 +477,9 @@ function readProcessStart(pid: number, runPs: (args: string[]) => Promise<Proces
  * intact.
  */
 export function stripRemoteCredentials(url: string): string {
-  return url.replace(/^(https?|ssh|git|file):\/\/[^/@]+@/i, "$1://")
+  // `[^/]*@` backtracks to the LAST `@` before the first `/`, so a password
+  // containing `@` is stripped whole (`user:p@ss@host` → `host`).
+  return url.replace(/^(https?|ssh|git|file):\/\/[^/]*@/i, "$1://")
 }
 
 /**
@@ -598,8 +600,9 @@ export interface SessionStoreScanApi {
   }>
   remove: (key: string) => Promise<void>
   /** Re-read a single key: used to re-verify staleness immediately before a
-   * deferred deletion, closing the scan-to-removal race. */
-  get?: (key: string) => Promise<unknown>
+   * deferred deletion, closing the scan-to-removal race. Required — omitting
+   * it would silently disable coordinated deletion. */
+  get: (key: string) => Promise<unknown>
 }
 
 export interface SessionStoreScanInput {
@@ -607,22 +610,34 @@ export interface SessionStoreScanInput {
   ownPid: number
   now: () => number
   recencyWindowMs: number
-  /** Grace multiplier: a key whose every entry is older than
-   * `multiplier * recencyWindowMs` is pruned regardless of PID liveness, so
-   * foreign-UID or zombie PIDs cannot retain fully-aged keys forever. */
+  /** Grace multiplier: a DEAD PID's key whose every entry is older than
+   * `multiplier * recencyWindowMs` is pruned even if the entries have not
+   * all crossed the plain recency horizon. Live-owner keys are NEVER
+   * pruned — their debris is bounded by the process lifetime and made
+   * observable by the page-cap log — because deleting a live owner's key
+   * can destroy freshly-written liveness evidence. */
   graceMultiplier?: number
   storage: SessionStoreScanApi
   log?: (message: string) => void
+}
+
+/** Freshest recency evidence of a stored session entry. */
+function entryRecencyMs(session: StoredSession | undefined): number {
+  return Math.max(session?.updatedAtMs ?? 0, session?.observedAtMs ?? 0)
 }
 
 /**
  * Scan every per-instance session store under the prefix and decide which
  * dead-instance keys to prune. Mutation-free read path: dead keys are
  * collected during the scan and removed only after the pagination loop.
- * A key is pruned when its owning PID is provably dead (ESRCH) or when all
- * its entries are older than the grace horizon — live-owner keys with
- * recent entries are always retained, and a dead key's entries are still
- * returned so a recently-dead instance's sessions keep blocking removal.
+ * A key is pruned ONLY when its owning PID is provably dead (ESRCH) and its
+ * entries have aged out (or past the grace horizon) — live-owner keys are
+ * never pruned. Dead-PID keys have no writers (a PID-reusing successor
+ * writes a new generation key), so the get→remove window carries no
+ * destructive risk; the coordinated-deletion re-read remains as
+ * belt-and-suspenders and fails closed on a read error. A dead key's
+ * entries are still returned so a recently-dead instance's sessions keep
+ * blocking removal.
  */
 export async function scanSessionStores(input: SessionStoreScanInput): Promise<Record<string, StoredSession>[]> {
   const { prefix, ownPid, now, recencyWindowMs, storage } = input
@@ -639,7 +654,7 @@ export async function scanSessionStores(input: SessionStoreScanInput): Promise<R
       limit: 100,
     })
     for (const entry of scanned.entries) {
-      // Key format: <prefix><pid>.<hash>; parse the PID defensively.
+      // Key format: <prefix><pid>.<gen>.<hash>; parse the PID defensively.
       const pid = Number(entry.key.slice(prefix.length).split(".")[0])
       let dead = false
       if (Number.isInteger(pid) && pid > 0 && pid !== ownPid) {
@@ -654,51 +669,38 @@ export async function scanSessionStores(input: SessionStoreScanInput): Promise<R
       if (entry.value && typeof entry.value === "object") {
         stores.push(entry.value as Record<string, StoredSession>)
       }
+      if (!dead) continue
       const entries = entry.value && typeof entry.value === "object"
         ? Object.values(entry.value as Record<string, StoredSession>)
         : []
-      const agedOut = entries.every((session) => {
-        const recency = Math.max(session?.updatedAtMs ?? 0, session?.observedAtMs ?? 0)
-        return recency < now() - recencyWindowMs
-      })
-      // Grace prune: fully-aged keys are removable regardless of liveness;
-      // their entries are unadoptable by the merge's expiry filter anyway.
-      const pastGrace = entries.length > 0 && entries.every((session) => {
-        const recency = Math.max(session?.updatedAtMs ?? 0, session?.observedAtMs ?? 0)
-        return recency < graceCutoff
-      })
-      if ((dead && agedOut) || pastGrace) deadKeys.push(entry.key)
+      const agedOut = entries.every(
+        (session) => entryRecencyMs(session) < now() - recencyWindowMs,
+      )
+      const pastGrace =
+        entries.length > 0 &&
+        entries.every((session) => entryRecencyMs(session) < graceCutoff)
+      if (agedOut || pastGrace) deadKeys.push(entry.key)
     }
     after = scanned.next
     if (!after) break
     if (page === 99) capped = true
   }
   for (const key of deadKeys) {
-    // Coordinated deletion: the scan snapshot can be stale — a live owner
-    // (or a PID-reusing successor of the same generation) may have written
-    // fresh liveness evidence between the scan and this deferred removal.
-    // Re-read the key and skip deletion when any entry is no longer
-    // expired; deleting fresh evidence could let cleanup remove a worktree
-    // in use. Best-effort throughout: a pruning hiccup must never fail the
-    // evaluation closed.
-    if (storage.get) {
-      try {
-        const current = await storage.get(key)
-        if (current && typeof current === "object") {
-          const stillExpired = Object.values(current as Record<string, StoredSession>).every(
-            (session) => {
-              const recency = Math.max(
-                session?.updatedAtMs ?? 0,
-                session?.observedAtMs ?? 0,
-              )
-              return recency < now() - recencyWindowMs
-            },
-          )
-          if (!stillExpired) continue
-        }
-      } catch {
-        /* unreadable: proceed with the best-effort removal */
+    // Coordinated deletion: the scan snapshot can be stale. Re-read the key
+    // and skip deletion when any entry is no longer expired; a FAILED
+    // re-read also skips (fail closed) — deleting liveness evidence whose
+    // staleness could not be re-verified is the dangerous direction, and
+    // the key ages into a later prune anyway.
+    try {
+      const current = await storage.get(key)
+      if (current && typeof current === "object") {
+        const stillExpired = Object.values(current as Record<string, StoredSession>).every(
+          (session) => entryRecencyMs(session) < now() - recencyWindowMs,
+        )
+        if (!stillExpired) continue
       }
+    } catch {
+      continue // unreadable: skip the deletion (fail closed)
     }
     await storage.remove(key).catch(() => {})
   }
@@ -1277,13 +1279,13 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         clearTimeout(persistTimer)
         persistTimer = undefined
       }
-      void writeSessionIndex()
+      trackWrite(writeSessionIndex())
       return
     }
     const since = now() - lastPersistAt
     if (since >= PERSIST_DEBOUNCE_MS) {
       lastPersistAt = now()
-      void writeSessionIndex()
+      trackWrite(writeSessionIndex())
       return
     }
     // Trailing write: at most one write per debounce window even under
@@ -1292,10 +1294,18 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       persistTimer = setTimeout(() => {
         persistTimer = undefined
         lastPersistAt = now()
-        void writeSessionIndex()
+        trackWrite(writeSessionIndex())
       }, PERSIST_DEBOUNCE_MS - since)
       persistTimer.unref?.()
     }
+  }
+
+  /** In-flight persistence writes: dispose() awaits them so the final
+   * terminal observation is never silently dropped mid-teardown. */
+  const pendingWrites = new Set<Promise<void>>()
+  function trackWrite(write: Promise<void>): void {
+    pendingWrites.add(write)
+    void write.finally(() => pendingWrites.delete(write))
   }
 
   function writeSessionIndex(): Promise<void> {
@@ -1348,6 +1358,9 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     } catch {
       info = undefined
     }
+    // Teardown can race the getSession await: a post-dispose completion
+    // must not persist into a torn-down storage port.
+    if (disposed) return
     const existing = sessionIndex.get(sessionID)
     // An unresolvable session (terminal event for an already-deleted
     // session) must not manufacture fresh liveness evidence: the existing
@@ -1434,7 +1447,9 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
    */
   async function commitsRemoteReachable(branch: string, directory: string): Promise<boolean | undefined> {
     const originUrl = await runGit(["remote", "get-url", "origin"], canonicalDirectory)
-    if (!originUrl.ok || !parseGitHubSlug(originUrl.stdout.trim())) return undefined
+    if (!originUrl.ok) return undefined
+    // Credentials stripped before parsing so no derived text carries them.
+    if (!parseGitHubSlug(stripRemoteCredentials(originUrl.stdout.trim()))) return undefined
     const result = await runGit(
       ["rev-list", "--count", `${branch}`, "--not", "--remotes=origin", "--"],
       directory,
@@ -1447,7 +1462,9 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
   async function resolveRepoSlug(): Promise<string | undefined> {
     const result = await runGit(["remote", "get-url", "origin"], canonicalDirectory)
     if (!result.ok) return undefined
-    return parseGitHubSlug(result.stdout.trim())
+    // Credentials stripped before parsing so no derived text (slug, gh
+    // --repo args, error text rendered into metrics) carries them.
+    return parseGitHubSlug(stripRemoteCredentials(result.stdout.trim()))
   }
 
   // Session realpaths are resolved once per evaluation (the session set is
@@ -2150,14 +2167,9 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       // A failed refresh fails the whole evaluation closed: sibling
       // liveness evidence must be current before any destructive decision.
       const wasLoaded = sessionIndexLoaded
-      if (!(await ensureSessionIndex())) {
-        log(
-          "[engram-plugin] worktree-cleanup skipped evaluation: session-store refresh failed; " +
-            "sibling liveness cannot be verified",
-        )
-        return
-      }
-      if (wasLoaded && !(await mergeStoredSessions())) {
+      const indexReady =
+        (await ensureSessionIndex()) && (!wasLoaded || (await mergeStoredSessions()))
+      if (!indexReady) {
         log(
           "[engram-plugin] worktree-cleanup skipped evaluation: session-store refresh failed; " +
             "sibling liveness cannot be verified",
@@ -2500,7 +2512,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     }
   }
 
-  function dispose(): void {
+  async function dispose(): Promise<void> {
     disposed = true
     if (scheduledTimer) clearTimeout(scheduledTimer)
     if (reconcileTimer) clearInterval(reconcileTimer)
@@ -2509,9 +2521,14 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       // instance, so the most recent observations must not be dropped.
       clearTimeout(persistTimer)
       persistTimer = undefined
-      void writeSessionIndex()
+      trackWrite(writeSessionIndex())
     }
     cache.clear()
+    // Await in-flight persistence (including the flush above and any
+    // observeSession that raced teardown) so the final terminal observation
+    // lands before the storage port is torn down. Returns a promise; the
+    // plugin's teardown may await it, and fire-and-forget callers are safe.
+    await Promise.allSettled([...pendingWrites])
   }
 
   return {

@@ -132,6 +132,20 @@ export function deriveIdentity(input: DeriveIdentityInput): ResolvedIdentity {
 }
 
 /**
+ * Mapping-precedence flag shared by the plugin's real routing
+ * (resolveEngramState) and the cleanup route resolver
+ * (resolveBranchRouteProject) so their parity is structural, not
+ * hand-duplicated: a repository-mapped default project is only selected
+ * when no explicit top-level project exists.
+ */
+export function projectFromRepositoryMappingFlag(
+  topLevel: RepositoryIdentityOptions | undefined,
+  resolved: RepositoryIdentityOptions,
+): boolean {
+  return !topLevel?.project && Boolean(resolved.project)
+}
+
+/**
  * Resolve the gateway route a candidate branch maps to, with exactly the
  * precedence the plugin's own routing (resolveEngramState) uses: repository
  * mappings are resolved from the remotes, a branch route overrides a
@@ -149,7 +163,7 @@ export function resolveBranchRouteProject(input: {
     directoryBasename: input.directoryBasename,
     branch: input.branch,
     options: resolved,
-    projectFromRepositoryMapping: !input.options.project && Boolean(resolved.project),
+    projectFromRepositoryMapping: projectFromRepositoryMappingFlag(input.options, resolved),
   }).project
 }
 

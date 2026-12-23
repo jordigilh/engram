@@ -23,6 +23,7 @@ import {
   buildMcpServerConfigV2,
   deriveIdentity,
   mergeMcpEditor,
+  projectFromRepositoryMappingFlag,
   resolveBranchRouteProject,
   resolveRepositoryOptions,
   withWorkspaceContext,
@@ -110,31 +111,44 @@ async function detectBranch(directory: string): Promise<string | undefined> {
 // are cached: a transient git failure returns [] without caching, so the
 // next caller retries. Growth is bounded by the number of distinct checkout
 // directories the process sets up in.
-const remotesCache = new Map<string, Promise<string[]>>()
-function detectRemotes(directory: string): Promise<string[]> {
+/** Outcome-aware git runner for probes that must distinguish failure from
+ * empty output (the plain runGit helper resolves "" on error). */
+function runGitOutcome(args: string[], directory: string, timeoutMs = 5000): Promise<{ ok: boolean; stdout: string }> {
+  return new Promise((resolve) => {
+    execFile("git", args, { cwd: directory, timeout: timeoutMs }, (error, stdout) => {
+      resolve({ ok: !error, stdout: String(stdout || "") })
+    })
+  })
+}
+
+const remotesCache = new Map<string, Promise<{ ok: boolean; remotes: string[] }>>()
+function detectRemotesOutcome(directory: string): Promise<{ ok: boolean; remotes: string[] }> {
   let cached = remotesCache.get(directory)
   if (!cached) {
     cached = (async () => {
-      try {
-        const out = await runGit(["remote", "-v"], directory)
-        return out
-          .split(/\r?\n/)
-          .filter((line: string) => /\(fetch\)$/.test(line.trim()))
-          .map((line: string) => line.trim().split(/\s+/)[1])
-          .filter(Boolean)
-          // Strip userinfo credentials at parse time so no downstream
-          // consumer (repo anchors, hashes, log lines, metrics) ever sees
-          // credential text.
-          .map((remote: string) => stripRemoteCredentials(remote))
-      } catch {
+      const out = await runGitOutcome(["remote", "-v"], directory)
+      if (!out.ok) {
         // Transient failure: do not cache; the next caller retries.
         remotesCache.delete(directory)
-        return []
+        return { ok: false, remotes: [] }
       }
+      const remotes = out.stdout
+        .split(/\r?\n/)
+        .filter((line: string) => /\(fetch\)$/.test(line.trim()))
+        .map((line: string) => line.trim().split(/\s+/)[1])
+        .filter(Boolean)
+        // Strip userinfo credentials at parse time so no downstream
+        // consumer (repo anchors, hashes, log lines, metrics) ever sees
+        // credential text.
+        .map((remote: string) => stripRemoteCredentials(remote))
+      return { ok: true, remotes }
     })()
     remotesCache.set(directory, cached)
   }
   return cached
+}
+function detectRemotes(directory: string): Promise<string[]> {
+  return detectRemotesOutcome(directory).then((outcome) => outcome.remotes)
 }
 
 async function isGitWorktree(directory: string): Promise<boolean> {
@@ -179,18 +193,19 @@ async function resolveEngramState(
   const remotes = await detectRemotes(routeDirectory)
   const identityOptions = resolveRepositoryOptions(directoryBasename, remotes, options)
 
+  const mappingFlag = projectFromRepositoryMappingFlag(options, identityOptions)
   const identity = deriveIdentity({
     directoryBasename,
     branch,
     options: identityOptions,
-    projectFromRepositoryMapping: !options.project && Boolean(identityOptions.project),
+    projectFromRepositoryMapping: mappingFlag,
   })
   const activeDirectory = path.resolve(directory || ".")
   const canonicalIdentity = deriveIdentity({
     directoryBasename,
     branch: activeDirectory === routeDirectory ? branch : await detectBranch(routeDirectory),
     options: identityOptions,
-    projectFromRepositoryMapping: !options.project && Boolean(identityOptions.project),
+    projectFromRepositoryMapping: mappingFlag,
   })
   const workspace = options.workspaceRouting === false ? undefined : path.resolve(directory)
   // A global plugin is also initialized for OpenChamber's home/chat roots.
@@ -547,7 +562,20 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
   // detectRemotes is memoized and resolveEngramState already ran it for
   // this directory, so it costs nothing here.
   const routeBasename = repositoryDirectoryBasename(canonicalDirectory)
-  const routeRemotes = await detectRemotes(canonicalDirectory)
+  const remotesOutcome = await detectRemotesOutcome(canonicalDirectory)
+  if (!remotesOutcome.ok) {
+    // Anchor stability: a transient `git remote -v` failure must NOT
+    // silently switch the repo anchor (remotes hash -> basename fallback),
+    // which would split one repository across two lock files and two
+    // session-store prefixes — the evaluator would then scan a prefix that
+    // hides sibling live sessions. Fail closed: cleanup stays disabled this
+    // incarnation and retries on the next plugin setup.
+    console.error(
+      "[engram-plugin] worktree-cleanup disabled this instance: origin remotes could not be detected; " +
+        "the repository anchor must be stable before cleanup runs",
+    )
+  }
+  const routeRemotes = remotesOutcome.remotes
   const routeResolvedOptions = resolveRepositoryOptions(routeBasename, routeRemotes, options)
   const cleanupRouteTargets = new Set<string>([identity.project, canonicalIdentity.project])
   // The repository-mapped default project: candidate branches without a
@@ -559,9 +587,9 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
   for (const route of Object.values(routeResolvedOptions.branchRoutes || {})) {
     if (route) cleanupRouteTargets.add(route)
   }
-  const cleanupEnabled = [...cleanupRouteTargets].some((route) =>
-    shouldCleanupWorktrees(route, cleanupPolicy),
-  )
+  const cleanupEnabled =
+    remotesOutcome.ok &&
+    [...cleanupRouteTargets].some((route) => shouldCleanupWorktrees(route, cleanupPolicy))
   if (cleanupEnabled && directory.trim()) {
     // Every instance observes session events into the persisted liveness
     // index (session-event routing across sibling directories is not

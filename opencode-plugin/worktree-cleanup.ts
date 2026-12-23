@@ -1008,7 +1008,11 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       info = undefined
     }
     const existing = sessionIndex.get(sessionID)
-    const directory = info?.directory || existing?.directory
+    // An unresolvable session (terminal event for an already-deleted
+    // session) must not manufacture fresh liveness evidence: the existing
+    // entry is preserved unchanged, and a never-seen session is not created.
+    if (!info) return
+    const directory = info.directory || existing?.directory
     if (!directory) return
     // The busy/idle distinction is deliberately not persisted: liveness is
     // governed by recency alone (a running session refreshes its update

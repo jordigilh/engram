@@ -534,12 +534,13 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
     // Per-instance storage keys: each plugin instance writes only its own
     // key, so cross-instance observation merges without a lost-update race;
     // the evaluator reads every instance's key through the prefix scan. The
-    // key includes a hash of the canonical directory so two plugin setups
-    // loaded in one process (multi-location) never share a key.
+    // key hashes this SETUP's location directory (not the shared project
+    // canonical), so sibling worktree setups of one project loaded in one
+    // process never collide on a key.
     const sessionStorePrefix = "engram.worktreeCleanup.sessions."
     const sessionStoreKey =
       `${sessionStorePrefix}${process.pid}.` +
-      `${createHash("sha256").update(canonicalDirectory).digest("hex").slice(0, 8)}`
+      `${createHash("sha256").update(directory).digest("hex").slice(0, 8)}`
     // Cross-route protection: a candidate branch may map to a different
     // gateway route than this project (release routes, sibling mappings);
     // such a worktree is only cleaned when THAT route opted in. Resolution
@@ -597,7 +598,7 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
             // Key format: <prefix><pid>.<hash>; parse the PID defensively.
             const pid = Number(entry.key.slice(sessionStorePrefix.length).split(".")[0])
             let dead = false
-            if (Number.isInteger(pid) && pid !== process.pid) {
+            if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
               try {
                 process.kill(pid, 0)
               } catch (error) {

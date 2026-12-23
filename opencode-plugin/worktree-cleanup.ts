@@ -21,7 +21,7 @@
 //   documented by OpenCode, so correctness never depends on it.
 import { execFile } from "node:child_process"
 import { createHash } from "node:crypto"
-import { lstat, mkdir, readFile, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises"
+import { link, lstat, mkdir, readFile, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import * as path from "node:path"
 import type { CleanupMetricEvent } from "./metrics"
@@ -486,6 +486,8 @@ export function parseGitHubSlug(url: string): string | undefined {
  * the contender schedule (interleavings) deterministically. */
 export interface LockTakeoverOps {
   rename: (from: string, to: string) => Promise<void>
+  /** Atomic non-overwriting restore: fails when `to` already exists. */
+  link: (from: string, to: string) => Promise<void>
   readFile: (path: string) => Promise<string>
   stat: (path: string) => Promise<{ mtimeMs: number }>
   rm: (path: string) => Promise<void>
@@ -504,6 +506,8 @@ export interface LockTakeoverInput {
   /** The new lock content this holder writes on success. */
   newRecord: string
   ops: LockTakeoverOps
+  /** Observable cleanup: leftover sidecar debris must not fail silently. */
+  log?: (message: string) => void
 }
 
 /**
@@ -541,18 +545,24 @@ export async function takeOverStaleLock(input: LockTakeoverInput): Promise<boole
     // already won; staleness was verified before it.
   }
   if (restore) {
-    // If a contender already wrote a fresh lock in the window, restoring
-    // would clobber it — drop the renamed copy instead.
+    // Atomic non-overwriting restore. link() fails with EEXIST when a
+    // successor's exclusive lock already occupies lockPath, so a lock
+    // created between the capture and this restore is never clobbered —
+    // the check-then-rename window is closed by construction. The
+    // successor's lock stands; the captured copy is dropped.
     try {
-      await ops.stat(lockPath)
-      await ops.rm(stalePath)
+      await ops.link(stalePath, lockPath)
     } catch {
-      try {
-        await ops.rename(stalePath, lockPath)
-      } catch {
-        /* best effort restore */
-      }
+      /* lockPath occupied (or the copy vanished): the successor's lock stands */
     }
+    // Best effort, but observable: leftover sidecar debris is swept by the
+    // next acquireLock; a silent failure here must not hide EPERM/EACCES.
+    await ops.rm(stalePath).catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error)
+      ;(input.log || (() => {}))(
+        `[engram-plugin] worktree-cleanup could not remove captured lock copy ${stalePath}: ${message}`,
+      )
+    })
     return false
   }
   let written = false
@@ -990,10 +1000,28 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     }
     const record: LockRecord = { pid: process.pid, startedAt: await readProcessStart(process.pid, runPs).catch(() => undefined) || "" }
     const write = async () => writeFile(lockPath, `${JSON.stringify(record)}\n`, { flag: "wx" })
+    // Atomic non-overwriting restore for a captured lock file we must put
+    // back: link() fails with EEXIST when a successor's exclusive lock
+    // already occupies lockPath, so a lock created between the capture and
+    // the restore is never clobbered; the captured copy is dropped.
+    const restoreCapturedLock = async (capturedPath: string): Promise<void> => {
+      try {
+        await link(capturedPath, lockPath)
+      } catch {
+        /* lockPath occupied (or the copy vanished): the successor's lock stands */
+      }
+      // Best effort, but observable: leftover sidecar debris is swept by the
+      // next acquireLock; a silent failure here must not hide EPERM/EACCES.
+      await rm(capturedPath, { force: true }).catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error)
+        log(`[engram-plugin] worktree-cleanup could not remove captured lock copy ${capturedPath}: ${message}`)
+      })
+    }
     // Real-filesystem ops for the rename-based takeover; tests inject a
     // scripted schedule through the exported takeOverStaleLock instead.
     const takeoverOps: LockTakeoverOps = {
       rename: (from, to) => rename(from, to),
+      link: (from, to) => link(from, to),
       readFile: (target) => readFile(target, "utf8"),
       stat: (target) => stat(target),
       rm: (target) => rm(target, { force: true }),
@@ -1014,24 +1042,15 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         const raw = await readFile(releasePath, "utf8")
         const currentRecord = JSON.parse(raw) as Partial<LockRecord>
         if (currentRecord.pid !== process.pid || currentRecord.startedAt !== record.startedAt) {
-          // Not ours: restore unless a contender already took lockPath.
-          try {
-            await stat(lockPath)
-            await rm(releasePath, { force: true })
-          } catch {
-            await rename(releasePath, lockPath).catch(() => {})
-          }
+          // Not ours: restore without clobbering a successor's lock.
+          await restoreCapturedLock(releasePath)
           return
         }
         await rm(releasePath, { force: true })
       } catch {
-        // Unreadable renamed content: restore fail-safe.
-        try {
-          await stat(lockPath)
-          await rm(releasePath, { force: true })
-        } catch {
-          await rename(releasePath, lockPath).catch(() => {})
-        }
+        // Unreadable renamed content: restore fail-safe, still without
+        // clobbering a successor's lock.
+        await restoreCapturedLock(releasePath)
       }
     }
     const ownLock = { held: true, release: ownRelease }
@@ -1096,6 +1115,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
             staleMs: lockStaleMs,
             newRecord: `${JSON.stringify(record)}\n`,
             ops: takeoverOps,
+            log,
           })
           if (!won) return noLock
           log(
@@ -1130,6 +1150,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           staleMs: lockStaleMs,
           newRecord: `${JSON.stringify(record)}\n`,
           ops: takeoverOps,
+          log,
         })
         return won ? ownLock : noLock
       }

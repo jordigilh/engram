@@ -835,7 +835,12 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
    * avoiding a second read that could race a concurrent replacement). */
   const classifyForeign = async (
     target: string,
-  ): Promise<{ kind: "sweep" | "sweep-malformed" | "contender" | "skip"; raw: string | undefined }> => {
+  ): Promise<{
+    kind: "sweep" | "sweep-malformed" | "contender" | "skip"
+    raw: string | undefined
+    pid?: number
+    mtimeAgeMs?: number
+  }> => {
     let mtimeMs: number
     try {
       mtimeMs = (await ops.stat(target)).mtimeMs
@@ -860,13 +865,15 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
       // atomic capture protocol — a fresh-mtime malformed entry may be
       // mid-write or momentarily unreadable, so it counts as a contender
       // and we back off.
-      if (ops.now() - mtimeMs < staleMs) return { kind: "contender", raw }
+      if (ops.now() - mtimeMs < staleMs) {
+        return { kind: "contender", raw, mtimeAgeMs: ops.now() - mtimeMs }
+      }
       return { kind: "sweep-malformed", raw }
     }
     const pid = contentPid
     const holderState = probeHolder(pid)
     if (holderState === "dead") return { kind: "sweep", raw }
-    if (holderState === "unknown") return { kind: "contender", raw }
+    if (holderState === "unknown") return { kind: "contender", raw, pid, mtimeAgeMs: ops.now() - mtimeMs }
     // Live pid: PID reuse (recorded start differs from the live process's
     // start) proves the recorded holder is gone. Entry names embed the
     // start hash, so the reused process's own entry has a different name —
@@ -877,7 +884,7 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
     if (recordedStart && currentStart !== undefined && currentStart !== recordedStart) {
       return { kind: "sweep", raw }
     }
-    return { kind: "contender", raw }
+    return { kind: "contender", raw, pid, mtimeAgeMs: ops.now() - mtimeMs }
   }
 
   const sweepDir = async (dir: string, filter: (name: string) => boolean): Promise<boolean> => {
@@ -905,8 +912,9 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
       }
       if (name === entryName || name === path.basename(tempPath)) {
         // Own-named but not sweepable: a sibling evaluation in this very
-        // instance holds it. Fail closed.
+        // instance holds it. Fail closed — and observably.
         contender = true
+        log(`[engram-plugin] worktree-cleanup skipped evaluation: lock held by a concurrent evaluation in this process`)
         continue
       }
       // Crash-orphaned temp files: sweep only when the embedded pid is
@@ -930,10 +938,20 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
         continue
       }
       if (!/\.lock$/.test(name)) continue
-      const { kind, raw } = await classifyForeign(target)
+      const { kind, raw, pid, mtimeAgeMs } = await classifyForeign(target)
       if (kind === "skip") continue
       if (kind === "contender") {
         contender = true
+        // Observable, matching the legacy-tombstone branch: a live sibling
+        // evaluator must never make cleanup look silently dead.
+        if (pid !== undefined) {
+          if (mtimeAgeMs !== undefined && mtimeAgeMs >= staleMs) {
+            logMetric({ kind: "worktree_cleanup_lock_held", ts: new Date(ops.now()).toISOString(), lockPath: target, holderPid: pid, mtimeAgeMs })
+          }
+          log(`[engram-plugin] worktree-cleanup skipped evaluation: lock held by live pid ${pid}`)
+        } else {
+          log(`[engram-plugin] worktree-cleanup skipped evaluation: lock entry not sweepable (${target})`)
+        }
         continue
       }
       if (kind === "sweep") {
@@ -955,7 +973,10 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
         // (or a successor occupies the target) — exactly the fail-closed
         // verdict classifyForeign gives fresh malformed entries, so the
         // sweep must report it rather than swallow it.
-        if (outcome === "contender") contender = true
+        if (outcome === "contender") {
+          contender = true
+          log(`[engram-plugin] worktree-cleanup skipped evaluation: lock entry not sweepable (${target})`)
+        }
       }
     }
     return contender

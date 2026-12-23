@@ -442,6 +442,11 @@ describe("helpers", () => {
     expect(isPathInside("/a/b", "/a/b/c")).toBe(true)
     expect(isPathInside("/a/b", "/a/bc")).toBe(false)
     expect(isPathInside("/a/b", "/a/other")).toBe(false)
+    // A child whose name merely starts with ".." is not a parent escape.
+    expect(isPathInside("/a/b", "/a/b/..foo")).toBe(true)
+    expect(isPathInside("/a/b", "/a/b/..foo/bar")).toBe(true)
+    expect(isPathInside("/a/b", "/a")).toBe(false)
+    expect(isPathInside("/a/b", "/a/..")).toBe(false)
   })
   test("parseTrashEntryAgeMs", () => {
     expect(parseTrashEntryAgeMs("1700000000000-name")).toBe(1700000000000)

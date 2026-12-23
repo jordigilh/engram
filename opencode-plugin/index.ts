@@ -590,21 +590,24 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
           })
           for (const entry of scanned.entries) {
             const pid = Number(entry.key.slice(sessionStorePrefix.length))
+            let dead = false
             if (Number.isInteger(pid) && pid !== process.pid) {
               try {
                 process.kill(pid, 0)
               } catch (error) {
                 if ((error as NodeJS.ErrnoException).code === "ESRCH") {
-                  // Confirmed dead instance: drop its store after the scan.
-                  // EPERM means the process exists; keep its entries.
-                  deadKeys.push(entry.key)
-                  continue
+                  // Confirmed dead instance: its store is still returned
+                  // (a recently-dead instance's sessions must keep blocking
+                  // removal), and its key is queued for removal after the
+                  // scan. EPERM means the process exists; keep its entries.
+                  dead = true
                 }
               }
             }
             if (entry.value && typeof entry.value === "object") {
               stores.push(entry.value as Record<string, StoredSession>)
             }
+            if (dead) deadKeys.push(entry.key)
           }
           after = scanned.next
           if (!after) break

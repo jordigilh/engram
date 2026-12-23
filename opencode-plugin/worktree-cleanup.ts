@@ -418,10 +418,14 @@ export async function fetchGithubFacts(options: {
 // Path and trash helpers (pure)
 // ---------------------------------------------------------------------------
 
-/** True when `child` equals `parent` or lives underneath it. */
+/** True when `child` equals `parent` or lives underneath it. A child whose
+ * name merely starts with ".." (legal filename, e.g. `..foo`) is NOT a
+ * parent escape: only a real `..` segment or an absolute rel path is. */
 export function isPathInside(parent: string, child: string): boolean {
   const rel = path.relative(parent, child)
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))
+  if (rel === "") return true
+  if (rel === ".." || rel.startsWith(`..${path.sep}`)) return false
+  return !path.isAbsolute(rel)
 }
 
 /** Trash entry age in ms from the leading epoch-ms name segment, or undefined. */
@@ -748,6 +752,13 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         const currentRecord = JSON.parse(current) as Partial<LockRecord>
         if (currentRecord.pid !== process.pid || currentRecord.startedAt !== record.startedAt) return
       } catch {
+        return
+      }
+      // Re-verify immediately before the unlink (same narrowing pattern as
+      // the steal path): a contender that replaced the lock in the window
+      // between the read and the rm must not have its lock destroyed.
+      const recheck = await readLockRecord()
+      if (!recheck || recheck.pid !== process.pid || recheck.startedAt !== record.startedAt) {
         return
       }
       await rm(lockPath, { force: true })

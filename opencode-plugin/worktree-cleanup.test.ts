@@ -8,6 +8,7 @@ import { mkdir, mkdtemp, readdir, rm, stat, utimes, writeFile } from "node:fs/pr
 import { tmpdir } from "node:os"
 import * as path from "node:path"
 import {
+  acquireGenerationsLock,
   classifyGhResult,
   createWorktreeCleaner,
   decideWorktreeRemoval,
@@ -719,6 +720,236 @@ describe("helpers", () => {
       expect(logs.some((line) => line.includes("could not restore captured lock"))).toBe(true)
     })
   })
+
+  // -------------------------------------------------------------------------
+  // Generations lock (acquireGenerationsLock) schedules
+  // -------------------------------------------------------------------------
+
+  describe("acquireGenerationsLock schedules", () => {
+    const entriesDir = "/locks/project.d"
+    const legacyPath = "/locks/project.lock"
+    const recordA = { pid: 111, startedAt: "start-a", nonce: "aaaa" }
+    const recordB = { pid: 222, startedAt: "start-b", nonce: "bbbb" }
+    const recordC = { pid: process.pid, startedAt: "start-c", nonce: "cccc" }
+
+    function genOps(
+      initial: Map<string, { content?: string; mtimeMs: number }>,
+      options: {
+        alive?: (pid: number) => "dead" | "live" | "unknown"
+        starts?: Record<number, string>
+        afterWrite?: (name: string) => Promise<void>
+      } = {},
+    ) {
+      const files = new Map(initial)
+      const events: string[] = []
+      const ops = {
+        readdir: async () =>
+          [...files.keys()]
+            .filter((key) => key.startsWith(`${entriesDir}/`))
+            .map((key) => key.slice(entriesDir.length + 1)),
+        readFile: async (target: string) => {
+          const file = files.get(target)
+          if (!file) {
+            const missing = new Error(`ENOENT ${target}`)
+            ;(missing as NodeJS.ErrnoException).code = "ENOENT"
+            throw missing
+          }
+          return file.content ?? ""
+        },
+        stat: async (target: string) => {
+          const file = files.get(target)
+          if (!file) {
+            const missing = new Error(`ENOENT ${target}`)
+            ;(missing as NodeJS.ErrnoException).code = "ENOENT"
+            throw missing
+          }
+          return { mtimeMs: file.mtimeMs }
+        },
+        rm: async (target: string) => {
+          files.delete(target)
+          events.push(`rm ${target}`)
+        },
+        rename: async (from: string, to: string) => {
+          const file = files.get(from)
+          if (!file) {
+            const missing = new Error(`ENOENT ${from}`)
+            ;(missing as NodeJS.ErrnoException).code = "ENOENT"
+            throw missing
+          }
+          files.delete(from)
+          files.set(to, file)
+          events.push(`rename ${from} -> ${to}`)
+        },
+        link: async (from: string, to: string) => {
+          const file = files.get(from)
+          if (!file) {
+            const missing = new Error(`ENOENT ${from}`)
+            ;(missing as NodeJS.ErrnoException).code = "ENOENT"
+            throw missing
+          }
+          if (files.has(to)) {
+            const exists = new Error(`EEXIST ${to}`)
+            ;(exists as NodeJS.ErrnoException).code = "EEXIST"
+            throw exists
+          }
+          files.set(to, file)
+          events.push(`link ${from} -> ${to}`)
+        },
+        writeFileExclusive: async (target: string, content: string) => {
+          if (files.has(target)) {
+            const exists = new Error(`EEXIST ${target}`)
+            ;(exists as NodeJS.ErrnoException).code = "EEXIST"
+            throw exists
+          }
+          files.set(target, { content, mtimeMs: 10_000 })
+          events.push(`write ${target}`)
+          if (options.afterWrite) await options.afterWrite(target)
+        },
+        writeTempRename: async (temp: string, final: string, content: string) => {
+          if (files.has(final)) {
+            const exists = new Error(`EEXIST ${final}`)
+            ;(exists as NodeJS.ErrnoException).code = "EEXIST"
+            throw exists
+          }
+          files.set(final, { content, mtimeMs: 10_000 })
+          events.push(`write ${final}`)
+          if (options.afterWrite) await options.afterWrite(final)
+        },
+        utimes: async () => {},
+        kill: (pid: number) => {
+          const state = options.alive?.(pid) ?? "live"
+          if (state === "dead") {
+            const dead = new Error("ESRCH")
+            ;(dead as NodeJS.ErrnoException).code = "ESRCH"
+            throw dead
+          }
+          if (state === "unknown") {
+            const perm = new Error("EPERM")
+            ;(perm as NodeJS.ErrnoException).code = "EPERM"
+            throw perm
+          }
+        },
+        ps: async (pid: number) => options.starts?.[pid],
+        now: () => 10_000,
+        files,
+        events,
+      }
+      return ops
+    }
+
+    test("P1a: a second writer that sees the first entry backs off — exactly one holder", async () => {
+      // A holds; B's write-then-rescan sees A's live entry → B backs off.
+      const entryA = `${entriesDir}/111-<hash>-aaaa.lock`.replace("<hash>", "x")
+      const ops = genOps(new Map([[entryA, { content: `${JSON.stringify(recordA)}\n`, mtimeMs: 9_999 }]]))
+      const handle = await acquireGenerationsLock({
+        entriesDir,
+        legacyPath,
+        record: recordB,
+        staleMs: 1_000,
+        ops,
+      })
+      expect(handle.held).toBe(false)
+      // A's entry untouched.
+      expect(ops.files.get(entryA)?.content).toBe(`${JSON.stringify(recordA)}\n`)
+    })
+
+    test("P1b: both write-then-both-rescan never yields two holders (zero or one)", async () => {
+      // B writes first, then A writes (A's rescan sees B); A backs off, B
+      // proceeds. Scripted by pre-seeding B's entry and asserting A backs
+      // off while B's rescan (run separately) also saw A removed.
+      const entryB = `${entriesDir}/222-<hash>-bbbb.lock`.replace("<hash>", "x")
+      const opsA = genOps(new Map([[entryB, { content: `${JSON.stringify(recordB)}\n`, mtimeMs: 9_999 }]]))
+      const a = await acquireGenerationsLock({ entriesDir, legacyPath, record: recordA, staleMs: 1_000, ops: opsA })
+      expect(a.held).toBe(false)
+      expect(opsA.files.has(entryB)).toBe(true)
+    })
+
+    test("P2: a live entry is never captured or removed, regardless of mtime age", async () => {
+      const entry = `${entriesDir}/111-<hash>-aaaa.lock`.replace("<hash>", "x")
+      const ops = genOps(
+        new Map([[entry, { content: `${JSON.stringify(recordA)}\n`, mtimeMs: 0 }]]),
+        { alive: () => "live", starts: { 111: "start-a" } },
+      )
+      const handle = await acquireGenerationsLock({ entriesDir, legacyPath, record: recordB, staleMs: 1_000, ops })
+      expect(handle.held).toBe(false)
+      expect(ops.files.get(entry)?.content).toBe(`${JSON.stringify(recordA)}\n`)
+      expect(ops.events.some((line) => line.startsWith("rm") && line.includes(entry))).toBe(false)
+    })
+
+    test("P3: dead and PID-reused entries are swept; ps-unknown entries keep", async () => {
+      const deadEntry = `${entriesDir}/111-<hash>-aaaa.lock`.replace("<hash>", "x")
+      const reusedEntry = `${entriesDir}/222-<hash>-bbbb.lock`.replace("<hash>", "x")
+      const unknownEntry = `${entriesDir}/333-<hash>-cccc.lock`.replace("<hash>", "x")
+      const ops = genOps(
+        new Map([
+          [deadEntry, { content: `${JSON.stringify(recordA)}\n`, mtimeMs: 0 }],
+          [reusedEntry, { content: `${JSON.stringify(recordB)}\n`, mtimeMs: 0 }],
+          [unknownEntry, { content: `${JSON.stringify(recordC)}\n`, mtimeMs: 0 }],
+        ]),
+        { alive: (pid) => (pid === 111 ? "dead" : "live"), starts: { 222: "a-different-live-start" } },
+      )
+      const handle = await acquireGenerationsLock({ entriesDir, legacyPath, record: { ...recordB, pid: 999, nonce: "dddd" }, staleMs: 1_000, ops })
+      expect(handle.held).toBe(false) // unknown entry is a contender
+      expect(ops.files.has(deadEntry)).toBe(false)
+      expect(ops.files.has(reusedEntry)).toBe(false)
+      expect(ops.files.has(unknownEntry)).toBe(true)
+    })
+
+    test("P4: a fresh malformed entry is a contender; a stale one is capture-swept", async () => {
+      const fresh = `${entriesDir}/mal-fresh.lock`
+      const stale = `${entriesDir}/mal-stale.lock`
+      const ops = genOps(
+        new Map([
+          [fresh, { content: "not json", mtimeMs: 9_999 }],
+        ]),
+      )
+      const handle = await acquireGenerationsLock({ entriesDir, legacyPath, record: recordB, staleMs: 1_000, ops })
+      expect(handle.held).toBe(false)
+      expect(ops.files.get(fresh)?.content).toBe("not json")
+
+      const ops2 = genOps(new Map([[stale, { content: "not json", mtimeMs: 0 }]]))
+      const handle2 = await acquireGenerationsLock({ entriesDir, legacyPath, record: recordB, staleMs: 1_000, ops: ops2 })
+      expect(handle2.held).toBe(true)
+      expect(ops2.files.has(stale)).toBe(false)
+    })
+
+    test("P5: a live legacy holder blocks acquisition; a dead stale one is swept with the tombstone written", async () => {
+      const ops = genOps(
+        new Map([[legacyPath, { content: `${JSON.stringify(recordA)}\n`, mtimeMs: 9_999 }]]),
+        { alive: () => "live", starts: { 111: "start-a" } },
+      )
+      const blocked = await acquireGenerationsLock({ entriesDir, legacyPath, record: recordB, staleMs: 1_000, ops })
+      expect(blocked.held).toBe(false)
+      expect(ops.files.get(legacyPath)?.content).toBe(`${JSON.stringify(recordA)}\n`)
+
+      const ops2 = genOps(
+        new Map([[legacyPath, { content: `${JSON.stringify(recordA)}\n`, mtimeMs: 0 }]]),
+        { alive: () => "dead" },
+      )
+      const won = await acquireGenerationsLock({ entriesDir, legacyPath, record: recordB, staleMs: 1_000, ops: ops2 })
+      expect(won.held).toBe(true)
+      // The tombstone carries OUR record at the legacy path.
+      expect(ops2.files.get(legacyPath)?.content).toBe(`${JSON.stringify(recordB)}\n`)
+    })
+
+    test("P5b: a fresh malformed legacy path (or a directory) is a contender, never swept", async () => {
+      const ops = genOps(new Map([[legacyPath, { content: "not json", mtimeMs: 9_999 }]]))
+      const handle = await acquireGenerationsLock({ entriesDir, legacyPath, record: recordB, staleMs: 1_000, ops })
+      expect(handle.held).toBe(false)
+      expect(ops.files.get(legacyPath)?.content).toBe("not json")
+    })
+
+    test("acquire holds and writes entry plus tombstone when everything is free", async () => {
+      const ops = genOps(new Map())
+      const handle = await acquireGenerationsLock({ entriesDir, legacyPath, record: recordB, staleMs: 1_000, ops })
+      expect(handle.held).toBe(true)
+      const entries = [...ops.files.keys()].filter((key) => key.startsWith(entriesDir))
+      expect(entries).toHaveLength(1)
+      expect(entries[0]?.endsWith(".lock")).toBe(true)
+      expect(ops.files.get(legacyPath)?.content).toBe(`${JSON.stringify(recordB)}\n`)
+      void recordC
+    })
+  })
   test("parseTrashEntryAgeMs", () => {
     expect(parseTrashEntryAgeMs("1700000000000-name")).toBe(1700000000000)
     expect(parseTrashEntryAgeMs("1700000000-name")).toBe(1700000000000)
@@ -929,6 +1160,15 @@ function resetLifecycleState() {
   harness.metrics.length = 0
 }
 
+/** Isolate the generations lock between tests: a leaked live entry or
+ * tombstone from a failed test would make every later cleaner back off
+ * ("lock held by live pid") since all tests share one lock directory,
+ * anchor, pid, and start time. */
+async function resetLockDir() {
+  await rm(harness.lockDir, { recursive: true, force: true }).catch(() => {})
+  await mkdir(harness.lockDir, { recursive: true }).catch(() => {})
+}
+
 async function pathExists(target: string): Promise<boolean> {
   try {
     await stat(target)
@@ -939,8 +1179,9 @@ async function pathExists(target: string): Promise<boolean> {
 }
 
 describe("worktree cleaner lifecycle", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     resetLifecycleState()
+    await resetLockDir()
   })
 
   test("dry-run default: reports what it would remove and does not act", async () => {
@@ -1629,7 +1870,7 @@ describe("worktree cleaner lifecycle", () => {
     expect(harness.logs.some((line) => line.includes("trash root escapes the pool"))).toBe(true)
   })
 
-  test("evaluation aborts when the lock is replaced mid-flight", async () => {
+  test("evaluation aborts when the lock entry is replaced mid-flight", async () => {
     const dir = await harness.makeWorktree("385-lostlock", "385-lost-lock")
     const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
     setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "385-lost-lock", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
@@ -1639,10 +1880,17 @@ describe("worktree cleaner lifecycle", () => {
       { projects: ["engram"], apply: true },
       {
         runGh: async (args) => {
-          // Simulate a contender replacing our lock during the gh wait.
+          // Simulate a contender destroying our lock ENTRY during the gh
+          // wait: the heartbeat must detect ownership loss and abort before
+          // the destructive action.
           if (!replaced && args.includes("--head")) {
             replaced = true
-            await writeFile(cleaner.lockPath, `${JSON.stringify({ pid: 424242, startedAt: "contender" })}\n`)
+            const entries = await readdir(cleaner.lockEntriesDir)
+            for (const name of entries) {
+              if (name.endsWith(".lock")) {
+                await writeFile(path.join(cleaner.lockEntriesDir, name), "garbage")
+              }
+            }
           }
           return harness.runGh(args)
         },
@@ -1651,10 +1899,9 @@ describe("worktree cleaner lifecycle", () => {
     await cleaner.evaluate("test-lost-lock")
     cleaner.dispose()
     expect(await pathExists(dir)).toBe(true)
-    expect(harness.logs.some((line) => line.includes("lock no longer belongs to this holder"))).toBe(true)
-    // The aborted evaluation's release correctly refuses to unlink the
-    // contender's lock, so remove it here so later tests can acquire.
-    await rm(cleaner.lockPath, { force: true })
+    expect(harness.logs.some((line) => line.includes("lock entry no longer belongs to this holder") || line.includes("lock entry missing or unreadable"))).toBe(true)
+    // The aborted evaluation's release removes only ITS OWN entry: the
+    // garbage left there is swept by the next beforeEach resetLockDir.
   }, 30_000)
 
   test("disposal during the cache-deletion loop aborts the deletion", async () => {

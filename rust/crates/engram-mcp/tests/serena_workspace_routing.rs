@@ -234,6 +234,9 @@ struct MockLauncher {
     no_active: Vec<String>,
     no_active_twice: Vec<String>,
     session_loss: Vec<String>,
+    /// Issue #363 cell: workspaces whose launched process never binds its
+    /// listener, so readiness can never pass (a cycling upstream).
+    never_ready: Vec<String>,
 }
 
 impl MockLauncher {
@@ -248,6 +251,19 @@ impl MockLauncher {
                 .map(|value| value.to_string())
                 .collect(),
             session_loss: session_loss.iter().map(|value| value.to_string()).collect(),
+            never_ready: Vec::new(),
+        })
+    }
+
+    fn never_ready_for(never_ready: &[&str]) -> Arc<Self> {
+        Arc::new(Self {
+            next_pid: AtomicU64::new(500),
+            launches: Mutex::new(Vec::new()),
+            states: Mutex::new(HashMap::new()),
+            no_active: Vec::new(),
+            no_active_twice: Vec::new(),
+            session_loss: Vec::new(),
+            never_ready: never_ready.iter().map(|value| value.to_string()).collect(),
         })
     }
 
@@ -263,6 +279,23 @@ impl MockLauncher {
 #[async_trait]
 impl ProcessLauncher for MockLauncher {
     async fn launch(&self, spec: LaunchSpec) -> Result<Box<dyn ManagedProcess>, String> {
+        // A cycling upstream (issue #363): the process runs but its listener
+        // never binds, so the readiness probe can never pass.
+        if self
+            .never_ready
+            .iter()
+            .any(|value| value == &spec.workspace)
+        {
+            self.launches.lock().unwrap().push(spec.clone());
+            let abort = tokio::spawn(async {
+                std::future::pending::<()>().await;
+            });
+            return Ok(Box::new(MockProcess {
+                pid: self.next_pid.fetch_add(1, Ordering::SeqCst) as u32,
+                abort,
+                alive: true,
+            }));
+        }
         // A planned recycle can take a few milliseconds to release the mocked
         // listener under coverage instrumentation.
         let mut listener = None;
@@ -789,6 +822,130 @@ async fn the_seventeen_serena_tools_are_exposed_through_the_rust_gateway() {
     for expected in SERENA_TOOLS {
         assert!(names.contains(&expected), "missing {expected}: {names:?}");
     }
+}
+
+// Issue #363: the tools/list catalog lane is bounded and explicit. A
+// catalog workspace that never becomes ready must not stall tools/list
+// beyond the call-wait budget, must serve a degraded-explicit catalog
+// (200 + backend_errors naming serena with a retry hint), must stop
+// spawning once the restart loop arms (the probe lane is latched), and
+// must never block tools/call dispatch on the same connection.
+#[tokio::test]
+async fn a_cycling_catalog_workspace_serves_a_degraded_explicit_tools_list() {
+    let catalog = temp_dir("catalog-cycle");
+    let work = temp_dir("work-healthy");
+    let mut spec = specification(&[catalog.clone(), work.clone()], next_test_port());
+    spec.restart_loop_threshold = 2;
+    spec.ready_timeout_s = 0.5;
+    let launcher = MockLauncher::never_ready_for(&[catalog.to_str().unwrap()]);
+    let (app, _supervisor) = gateway(&spec, Arc::clone(&launcher)).await;
+    let session = initialize(&app, "family", &work).await;
+
+    // Boot's startup catalog probe is budgeted: it paid one spawn against
+    // the never-ready catalog workspace. A client tools/list pays one more
+    // (arming the threshold) and is served degraded-explicit — the
+    // backend error names the probe and carries a retry hint.
+    let launches_before = launcher.launch_count();
+    let started = std::time::Instant::now();
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/mcp/family")
+                .header("content-type", "application/json")
+                .header("mcp-session-id", &session)
+                .body(axum::body::Body::from(
+                    json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let text = String::from_utf8_lossy(&body);
+    let payload: Value = text
+        .lines()
+        .find_map(|line| line.strip_prefix("data:"))
+        .map(|data| serde_json::from_str(data.trim()).unwrap())
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the degraded refresh is bounded by the call-wait budget"
+    );
+    assert_eq!(
+        payload["result"]["tools"].as_array().map(Vec::len),
+        Some(0),
+        "the degraded catalog carries no serena tools"
+    );
+    let error = payload["result"]["_meta"]["engram_freshness"]["backend_errors"]["serena"]
+        .as_str()
+        .expect("backend_errors names the serena probe");
+    assert!(
+        error.contains("could not start Serena catalog probe"),
+        "{error}"
+    );
+    assert!(error.contains("retry in"), "{error}");
+
+    // The probe lane is latched: another tools/list is refused instantly
+    // with the restart-loop budget and spawns nothing.
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/mcp/family")
+                .header("content-type", "application/json")
+                .header("mcp-session-id", &session)
+                .body(axum::body::Body::from(
+                    json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let text = String::from_utf8_lossy(&body);
+    let payload: Value = text
+        .lines()
+        .find_map(|line| line.strip_prefix("data:"))
+        .map(|data| serde_json::from_str(data.trim()).unwrap())
+        .unwrap();
+    let error = payload["result"]["_meta"]["engram_freshness"]["backend_errors"]["serena"]
+        .as_str()
+        .expect("backend_errors names the serena probe");
+    assert!(error.contains("restart loop"), "{error}");
+    assert!(error.contains("retry in"), "{error}");
+    assert_eq!(
+        launcher.launch_count(),
+        launches_before + 1,
+        "the in-window probe spawns nothing"
+    );
+
+    // tools/call on the same connection completes promptly — an explicit
+    // routing error from the degraded catalog, never silence.
+    let call = tokio::time::timeout(
+        Duration::from_secs(2),
+        call_tool(
+            &app,
+            "family",
+            &session,
+            Some(&work),
+            4,
+            "find_symbol",
+            json!({"name_path_pattern": "Foo"}),
+        ),
+    )
+    .await
+    .expect("tools/call must not queue behind a degraded tools/list");
+    assert_eq!(call.0, StatusCode::OK);
+    assert!(call.2["error"].is_object() || call.2["result"]["isError"].as_bool() == Some(true));
 }
 
 #[tokio::test]

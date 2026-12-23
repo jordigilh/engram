@@ -755,19 +755,40 @@ struct SupervisorState {
     retirements: usize,
     stopped: bool,
     next_generation: u64,
-    /// Consecutive failed starts per workspace, counted only from explicit
-    /// `Spawn`/`NotReady` returns on the deadline-aware call path (issue
-    /// #353). Cancellation-induced rollbacks, `NoPortAvailable`, `Starting`,
-    /// `EvictionRefused`, and `Stopped` never count; prewarm and tools/list
-    /// keep `deadline=None` and never count. The counter counts failed
+    /// Consecutive failed starts per workspace, counted only on budgeted
+    /// call paths (issue #353): explicit `Spawn`/`NotReady` returns, plus
+    /// young deaths observed at the entry fast path or preserved by a
+    /// budgeted cap-pressure reclaim of another workspace's exited young
+    /// entry (issue #363). Cancellation-induced rollbacks,
+    /// `NoPortAvailable`, `Starting`, `EvictionRefused`, and `Stopped`
+    /// never count; unbudgeted callers (prewarm, evict_idle, watchdog)
+    /// never count. The counter counts failed
     /// *starts*, not failed calls: one call may increment it twice.
     failed_starts: HashMap<String, u32>,
     /// Restart-loop cooldown expiry (`clock.now()` timestamp) per workspace.
-    /// The refusal gate is the conjunction
+    /// The tool-call refusal gate is the conjunction
     /// `failed_starts >= threshold && now < restart_loop_until`, so a
     /// post-cooldown attempt is permitted without any transition write; a
-    /// new failure re-arms the window, a successful insert clears both maps.
+    /// new failure re-arms the window, a successful insert clears both maps
+    /// (unless a fresh young-death marker says the cycle is still live,
+    /// #363), and a live entry that survives past the restart window also
+    /// clears both maps at its next touch (a proven healthy run interrupts
+    /// the consecutive-failure accounting, CodeRabbit PR #364). The gate is
+    /// consulted only once the warm fast path cannot serve, and identically
+    /// by the tool-call and `tools/list` catalog lanes — the catalog lane
+    /// must stay a recovery path when the catalog has never been fetched
+    /// (CodeRabbit, PR #364).
     restart_loop_until: HashMap<String, f64>,
+    /// `clock.now()` timestamp of the last young death observed on a
+    /// budgeted path (issue #363) — at the entry fast path or via a
+    /// budgeted cap-pressure reclaim of another workspace's exited young
+    /// entry. A successful insert inside one restart-loop window of a
+    /// young death keeps the accounting (the replacement spawning cleanly
+    /// must not erase the cycle it is part of, including across calls and
+    /// other removal paths); an entry that survives past the window clears
+    /// the marker (together with the failure count) — its death would be
+    /// normal lifecycle, not a failed start.
+    young_death_at: HashMap<String, f64>,
 }
 
 type RecoveryTask = (u64, tokio::task::JoinHandle<()>);
@@ -1353,29 +1374,91 @@ impl SerenaSupervisor {
     }
 
     /// Count one failed start and arm the restart-loop cooldown when the
-    /// threshold is reached. Only explicit `Spawn`/`NotReady` returns on the
-    /// deadline-aware call path call this; all reads/writes of both maps
-    /// happen under the state mutex and per-key spawns are serialized by the
-    /// key lock, so the threshold crossing is atomic.
+    /// threshold is reached. Only budgeted call paths (tool calls and the
+    /// `tools/list` catalog lane) count here: explicit `Spawn`/`NotReady`
+    /// returns, plus young deaths observed at the entry fast path (issue
+    /// #363 — an entry younger than the restart window dying is a start
+    /// that readiness already blessed and lost). All reads/writes of both
+    /// maps happen under the state mutex and per-key spawns are serialized
+    /// by the key lock, so the threshold crossing is atomic.
     async fn record_failed_start(&self, key: &str) {
+        self.record_start_failure(key, false).await;
+    }
+
+    /// Count a young death and mark it (issue #363): the accounting clear
+    /// on a later successful insert is suppressed while the marker is
+    /// fresh (inside one restart-loop window), so start-then-die cycles
+    /// accumulate across calls and other removal paths instead of erasing
+    /// on the first clean respawn.
+    async fn record_young_death(&self, key: &str) {
+        self.record_start_failure(key, true).await;
+    }
+
+    /// Shared accounting for one failed start — threshold arming, plus the
+    /// young-death marker insert when requested — under a single state
+    /// lock, so the threshold crossing is atomic.
+    async fn record_start_failure(&self, key: &str, young_death: bool) {
+        let now = self.clock.now();
         let mut state = self.state.lock().await;
+        Self::record_start_failure_locked(
+            &mut state,
+            key,
+            now,
+            young_death,
+            self.restart_loop_threshold,
+            self.restart_cooldown.as_secs_f64(),
+        );
+    }
+
+    /// Lock-held core of the failed-start accounting. The cap-pressure
+    /// pre-pass calls this inline under the state lock so the observation
+    /// lands atomically with the entry's removal: a concurrent budgeted
+    /// call for the reclaimed key cannot insert-and-clear between the
+    /// removal and the recording (CodeRabbit, PR #364 round 3).
+    fn record_start_failure_locked(
+        state: &mut SupervisorState,
+        key: &str,
+        now: f64,
+        young_death: bool,
+        threshold: u32,
+        cooldown_secs: f64,
+    ) {
+        if young_death {
+            state.young_death_at.insert(key.to_string(), now);
+        }
         let count = state.failed_starts.entry(key.to_string()).or_insert(0);
         *count += 1;
-        if *count >= self.restart_loop_threshold {
-            state.restart_loop_until.insert(
-                key.to_string(),
-                self.clock.now() + self.restart_cooldown.as_secs_f64(),
-            );
+        if *count >= threshold {
+            state
+                .restart_loop_until
+                .insert(key.to_string(), now + cooldown_secs);
         }
     }
 
-    /// The restart-loop refusal gate (issue #353): the conjunction
-    /// `failed_starts >= threshold && now < restart_loop_until`. Once the
+    /// Fresh young-death marker for this key: an insert now is part of a
+    /// live start-then-die cycle and must not clear the accounting.
+    /// Callers must hold the state lock.
+    fn young_death_fresh(state: &SupervisorState, key: &str, now: f64, window: f64) -> bool {
+        state
+            .young_death_at
+            .get(key)
+            .copied()
+            .is_some_and(|observed| now - observed < window)
+    }
+
+    /// The restart-loop refusal gate (issues #353/#363): the conjunction
+    /// `failed_starts >= threshold && now < restart_loop_until` — once the
     /// cooldown expires the gate opens without any transition write, so
     /// exactly one spawn attempt is permitted; a new failure re-arms the
-    /// window via `record_failed_start`. The carried budget is the full
+    /// window via `record_failed_start` and the carried budget is the full
     /// cooldown (an upper bound, never shorter than actual recovery), not
-    /// the remaining window.
+    /// the remaining window. Both the tool-call lane and the `tools/list`
+    /// catalog lane use the same conjunction: a permanently-latched probe
+    /// would leave a never-fetched catalog unrecoverable until a gateway
+    /// restart, because unroutable serena tools cannot reach the tool-call
+    /// lane that clears it (CodeRabbit, PR #364). Probes stay bounded and
+    /// self-limiting: at most one spawn per cooldown window per requester
+    /// budget.
     async fn restart_loop_refusal(&self, key: &str) -> Option<u64> {
         let state = self.state.lock().await;
         let count = state.failed_starts.get(key).copied().unwrap_or(0);
@@ -1394,11 +1477,14 @@ impl SerenaSupervisor {
     }
 
     /// Ensure a workspace process, bounded by the caller's per-call wait
-    /// budget (issue #353). With `None` (prewarm, tools/list) the behavior
+    /// budget (issue #353). With `None` (prewarm, lifecycle) the behavior
     /// is exactly the historical unbounded form. The budget bounds only the
     /// key-lock acquisition wait and the cold-spawn pre-check; it never
     /// cancels a spawn the caller already started, so the
-    /// rollback-kill-restart-loop hazard cannot occur.
+    /// rollback-kill-restart-loop hazard cannot occur. Budgeted callers
+    /// (tool calls and the `tools/list` catalog lane, #363) also count
+    /// failed starts — explicit `Spawn`/`NotReady` and young deaths — and
+    /// consult the restart-loop gate once the entry fast path cannot serve.
     pub async fn ensure_with_budget(
         &self,
         workspace: &str,
@@ -1436,19 +1522,6 @@ impl SerenaSupervisor {
             {
                 return Err(SupervisorError::Starting);
             }
-            // Checked after the recovering marker: a hung-listener recovery
-            // is not a failed start, so the marker keeps precedence. Only
-            // budgeted (tool-call) callers consult the gate: prewarm and
-            // tools/list keep the historical always-attempt form and never
-            // count or check (issue #353 parity contract). A warm entry and
-            // an armed cooldown cannot coexist — a successful insert clears
-            // the accounting — so ordering before the entry fast path below
-            // is moot.
-            if budget.is_some() {
-                if let Some(retry_after_ms) = self.restart_loop_refusal(&key).await {
-                    return Err(SupervisorError::RestartLoop { retry_after_ms });
-                }
-            }
             let mut probe: Option<(Url, u64)> = None;
             let mut retire: Option<Entry> = None;
             {
@@ -1468,12 +1541,33 @@ impl SerenaSupervisor {
                         retire = Some(entry);
                     } else {
                         let now = self.clock.now();
-                        let cold = now - entry.started_at < self.ready_timeout_s.as_secs_f64();
-                        if !cold && now - entry.last_probe >= self.liveness_cache_s {
-                            probe = Some((entry.url.clone(), entry.generation));
+                        let started_at = entry.started_at;
+                        let cold = now - started_at < self.ready_timeout_s.as_secs_f64();
+                        let probe_due = !cold && now - entry.last_probe >= self.liveness_cache_s;
+                        let url = entry.url.clone();
+                        let generation = entry.generation;
+                        let mut warm_return = false;
+                        if probe_due {
+                            probe = Some((url.clone(), generation));
                         } else {
                             entry.last_used = now;
-                            return Ok(entry.url.clone());
+                            warm_return = true;
+                        }
+                        // A live entry that outlived the restart-loop window
+                        // has proven itself: clear the young-death marker
+                        // AND the carried failure count — a healthy run
+                        // this long interrupts the consecutive-failure
+                        // accounting, so a later single failure counts
+                        // fresh instead of tripping a stale near-threshold
+                        // count (#363, CodeRabbit PR #364 round 2). Its
+                        // eventual death is normal lifecycle.
+                        if now - started_at >= self.restart_cooldown.as_secs_f64() {
+                            state.young_death_at.remove(&key);
+                            state.failed_starts.remove(&key);
+                            state.restart_loop_until.remove(&key);
+                        }
+                        if warm_return {
+                            return Ok(url);
                         }
                     }
                 }
@@ -1527,8 +1621,35 @@ impl SerenaSupervisor {
             }
 
             if let Some(entry) = retire {
+                // Young death on a budgeted path (issue #363): an entry
+                // younger than the restart-loop window dying is a start
+                // that readiness already blessed and lost. Register the
+                // detached retirement cleanup BEFORE any accounting await,
+                // so request cancellation cannot strand the reserved port
+                // (CodeRabbit, PR #364); the count is best-effort after
+                // it. An established process dying is normal lifecycle —
+                // not counted, and its replacement's insert clears as
+                // before. Unbudgeted callers (prewarm, lifecycle) never
+                // count.
+                let died_young = budget.is_some()
+                    && self.clock.now() - entry.started_at < self.restart_cooldown.as_secs_f64();
                 let _ = spawn_retire(Arc::clone(&self.state), entry).await;
+                if died_young {
+                    self.record_young_death(&key).await;
+                }
                 continue;
+            }
+
+            // Restart-loop gate (issues #353/#363), consulted only once the
+            // fast path above cannot serve: a warm entry must never be
+            // refused by accounting (a young-death cycle can leave a live
+            // entry with an armed cooldown). Both lanes use the same
+            // cooldown-window conjunction, so the catalog probe remains a
+            // recovery path when the catalog has never been fetched.
+            if budget.is_some() {
+                if let Some(retry_after_ms) = self.restart_loop_refusal(&key).await {
+                    return Err(SupervisorError::RestartLoop { retry_after_ms });
+                }
             }
 
             // Pre-spawn affordability check (issue #353): placed after the
@@ -1567,6 +1688,7 @@ impl SerenaSupervisor {
                 {
                     let mut state = self.state.lock().await;
                     if state.processes.len() + state.starting + state.retiring.len() >= max {
+                        let now = self.clock.now();
                         let mut exited: Vec<String> = Vec::new();
                         for (key, entry) in state.processes.iter_mut() {
                             if entry.in_flight == 0 && entry.process.has_exited() {
@@ -1576,6 +1698,30 @@ impl SerenaSupervisor {
                         for key in exited {
                             if let Some(entry) = state.processes.remove(&key) {
                                 state.reserved_ports.insert(entry.port);
+                                // A budgeted caller reclaiming another
+                                // workspace's exited YOUNG entry preserves
+                                // the pending young-death observation for
+                                // that key, recorded ATOMICALLY WITH THE
+                                // REMOVAL under this lock (CodeRabbit, PR
+                                // #364 round 3): a concurrent budgeted
+                                // call for the reclaimed key cannot
+                                // insert-and-clear between the removal
+                                // and the recording. Unbudgeted sweeps
+                                // (evict_idle, watchdog) stay exempt from
+                                // counting; established entries dying are
+                                // normal lifecycle either way.
+                                if budget.is_some()
+                                    && now - entry.started_at < self.restart_cooldown.as_secs_f64()
+                                {
+                                    Self::record_start_failure_locked(
+                                        &mut state,
+                                        &key,
+                                        now,
+                                        true,
+                                        self.restart_loop_threshold,
+                                        self.restart_cooldown.as_secs_f64(),
+                                    );
+                                }
                                 reclaimed.push(entry);
                             }
                         }
@@ -1588,7 +1734,10 @@ impl SerenaSupervisor {
                     // this future can be cancelled between awaits. A
                     // cancellation here abandons the wait, never the
                     // cleanup. Awaiting the handles before the loop retry
-                    // keeps port reuse deterministic.
+                    // keeps port reuse deterministic. The accounting
+                    // already landed under the lock above; there is no
+                    // await between the removal, the recording, and this
+                    // cleanup registration.
                     let mut handles = Vec::with_capacity(reclaimed.len());
                     for entry in reclaimed {
                         handles.push(spawn_retire(Arc::clone(&self.state), entry));
@@ -1778,9 +1927,26 @@ impl SerenaSupervisor {
         }
         state.starting = state.starting.saturating_sub(1);
         state.reserved_ports.remove(&port);
-        // A working start ends any restart-loop accounting for this key.
-        state.failed_starts.remove(&key);
-        state.restart_loop_until.remove(&key);
+        // A working start ends any restart-loop accounting for this key —
+        // unless a fresh young-death marker says this insert is part of a
+        // live start-then-die cycle (#363, CodeRabbit PR #364): the marker
+        // survives other removal paths and call boundaries, so a
+        // replacement spawning cleanly cannot erase a cycle it did not
+        // observe. Prewarm and other unbudgeted inserts keep their
+        // always-clear form (the historical escape hatch); a stale marker
+        // (older than one restart window) is dropped with the clear.
+        let young_death_fresh_now = budget.is_some()
+            && Self::young_death_fresh(
+                &state,
+                &key,
+                self.clock.now(),
+                self.restart_cooldown.as_secs_f64(),
+            );
+        if !young_death_fresh_now {
+            state.young_death_at.remove(&key);
+            state.failed_starts.remove(&key);
+            state.restart_loop_until.remove(&key);
+        }
         state.next_generation += 1;
         let generation = state.next_generation;
         state.processes.insert(
@@ -1852,11 +2018,42 @@ impl SerenaSupervisor {
     /// recycle; `Err(Starting)` means a live lease still owns the endpoint and
     /// the caller must retry rather than reuse an unproven process.
     pub async fn recycle_checked(&self, workspace: &str) -> Result<bool, SupervisorError> {
+        self.recycle_checked_with_budget(workspace, None).await
+    }
+
+    /// Recycle with the freshness path's per-workspace key-lock wait bounded
+    /// by the caller's budget (issue #363): a peer's in-flight spawn can no
+    /// longer stall the recycle indefinitely. The lock wait is capped so a
+    /// full spawn still fits afterwards: the reserve is the entire
+    /// `spawn_cost`, covering both the post-teardown relaxed pre-check
+    /// (`spawn_cost - TERMINATE_GRACE`) and the termination grace the
+    /// awaited teardown itself consumes. A caller refused here never tears
+    /// anything down — the refusal happens before the recycle.
+    pub async fn recycle_checked_with_budget(
+        &self,
+        workspace: &str,
+        budget: Option<&CallWaitBudget>,
+    ) -> Result<bool, SupervisorError> {
         let key = normalize_path(Path::new(workspace))
             .to_string_lossy()
             .into_owned();
         let lock = self.key_lock(&key);
-        let _key_guard = lock.lock().await;
+        let _key_guard = match budget {
+            // Mirror the ensure gate's poll-once semantics: a free lock is
+            // acquired instantly even with nothing remaining to reserve.
+            Some(budget) => {
+                let wait = budget.remaining().saturating_sub(budget.spawn_cost);
+                match tokio::time::timeout(wait, Arc::clone(&lock).lock_owned()).await {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        return Err(SupervisorError::WaitBudgetExceeded {
+                            retry_after_ms: budget.retry_after_ms,
+                        })
+                    }
+                }
+            }
+            None => Arc::clone(&lock).lock_owned().await,
+        };
         let entry = {
             let mut state = self.state.lock().await;
             let in_flight = state
@@ -2261,6 +2458,34 @@ impl SerenaWorkspaceAdapter {
         }
     }
 
+    /// Map a catalog-lane supervisor failure to an explicit, retryable
+    /// backend error (issue #363). Budget-carrying refusals are typed
+    /// `workspace_flushing` with the gate's honest retry budget; every other
+    /// failure keeps the historical transient form with the activation
+    /// budget appended to the message, because the tools/list aggregation
+    /// carries only the message string into `backend_errors` — the typed
+    /// payload never reaches this lane's response.
+    fn catalog_probe_error(&self, error: SupervisorError) -> BackendError {
+        let message = format!("could not start Serena catalog probe: {}", error.message());
+        match &error {
+            SupervisorError::EvictionRefused { retry_after_ms }
+            | SupervisorError::WaitBudgetExceeded { retry_after_ms }
+            | SupervisorError::RestartLoop { retry_after_ms } => BackendError::transient(message)
+                .typed(
+                    TypedError::flushing()
+                        .in_workspace(self.catalog_workspace.clone())
+                        .with_retry_after_ms(*retry_after_ms),
+                ),
+            _ => {
+                let retry_after_ms = self.supervisor_retry_ms(&error);
+                BackendError::transient(format!(
+                    "{message}; retry in {}s",
+                    std::cmp::max(1, retry_after_ms.div_ceil(1000))
+                ))
+            }
+        }
+    }
+
     /// Convert a supervisor error into a prepare failure, carrying the
     /// refused-eviction budget through to the freshness wrap. The call-wait
     /// and restart-loop budgets (issue #353) are carried the same way: each
@@ -2608,7 +2833,7 @@ impl SerenaWorkspaceAdapter {
             }
             recycled = self
                 .supervisor
-                .recycle_checked(workspace)
+                .recycle_checked_with_budget(workspace, Some(budget))
                 .await
                 .map_err(Self::prepare_error)?;
             if recycled {
@@ -3438,16 +3663,21 @@ impl BackendAdapter for SerenaWorkspaceAdapter {
         if let Some(tools) = self.tools.lock().await.clone() {
             return Ok(tools);
         }
+        // The catalog lane is budgeted like a tool call (issue #363): one
+        // wait budget spans the lease's waits, so a cycling catalog
+        // workspace fails fast with a typed, retryable error instead of
+        // chaining unbounded key-lock waits and spawns behind the
+        // serialized refresh. The lane shares the tool-call restart-loop
+        // gate (cooldown-window conjunction, one attempt per window), so
+        // it stays a recovery path when the catalog has never been
+        // fetched — a latched probe would leave a cold catalog
+        // unrecoverable until a gateway restart (CodeRabbit, PR #364).
+        let budget = CallWaitBudget::new(self.call_wait, self.spawn_cost);
         let (url, lease) = self
             .supervisor
-            .lease(&self.catalog_workspace)
+            .lease_with_budget(&self.catalog_workspace, &budget)
             .await
-            .map_err(|error| {
-                BackendError::transient(format!(
-                    "could not start Serena catalog probe: {}",
-                    error.message()
-                ))
-            })?;
+            .map_err(|error| self.catalog_probe_error(error))?;
         let tools = self.fetch_tools(&url, lease).await?;
         *self.tools.lock().await = Some(tools.clone());
         Ok(tools)
@@ -3833,6 +4063,10 @@ mod tests {
         pid: u32,
         alive: Arc<AtomicBool>,
         terminated: Arc<StdMutex<Vec<u32>>>,
+        /// Issue #363 cells: the process reports itself exited from this
+        /// instant on, simulating a start-then-die cycle (readiness passed,
+        /// the process died young).
+        die_at: Option<std::time::Instant>,
     }
 
     #[async_trait]
@@ -3843,6 +4077,9 @@ mod tests {
 
         fn has_exited(&mut self) -> bool {
             !self.alive.load(Ordering::SeqCst)
+                || self
+                    .die_at
+                    .is_some_and(|die_at| std::time::Instant::now() >= die_at)
         }
 
         async fn terminate(&mut self) {
@@ -3858,6 +4095,9 @@ mod tests {
         alive: StdMutex<Vec<Arc<AtomicBool>>>,
         terminated: Arc<StdMutex<Vec<u32>>>,
         fail: AtomicBool,
+        /// Issue #363 cells: when nonzero, every launched process dies on
+        /// its own this many milliseconds after launch.
+        die_after_ms: AtomicU64,
     }
 
     impl FakeLauncher {
@@ -3871,6 +4111,21 @@ mod tests {
         fn launches(&self) -> Vec<LaunchSpec> {
             self.specs.lock().unwrap().clone()
         }
+
+        fn set_die_after_ms(&self, ms: u64) {
+            self.die_after_ms.store(ms, Ordering::SeqCst);
+        }
+
+        /// Mark the most recently launched process exited (an established
+        /// process dying, for the transient-death guard cell).
+        fn kill_latest(&self) {
+            self.alive
+                .lock()
+                .unwrap()
+                .last()
+                .expect("a live process to kill")
+                .store(false, Ordering::SeqCst);
+        }
     }
 
     #[async_trait]
@@ -3883,10 +4138,14 @@ mod tests {
             let pid = self.next_pid.fetch_add(1, Ordering::SeqCst);
             let alive = Arc::new(AtomicBool::new(true));
             self.alive.lock().unwrap().push(Arc::clone(&alive));
+            let die_after_ms = self.die_after_ms.load(Ordering::SeqCst);
             Ok(Box::new(FakeProcess {
                 pid,
                 alive,
                 terminated: Arc::clone(&self.terminated),
+                die_at: (die_after_ms > 0).then(|| {
+                    std::time::Instant::now() + std::time::Duration::from_millis(die_after_ms)
+                }),
             }))
         }
     }
@@ -5386,6 +5645,7 @@ mod tests {
                 pid: 7,
                 alive: Arc::new(AtomicBool::new(true)),
                 terminated: Arc::clone(&self.terminated),
+                die_at: None,
             }))
         }
     }
@@ -5587,6 +5847,655 @@ mod tests {
             .expect("success must clear the restart-loop accounting");
     }
 
+    // Issue #363 cell (a): the tools/list catalog lane is bounded — a
+    // catalog workspace whose key lock is held (a peer's in-flight spawn)
+    // must not stall tools/list beyond the call-wait budget, and the
+    // refusal is a typed, retryable flushing error carrying the resolved
+    // budget verbatim.
+    #[tokio::test(start_paused = true)]
+    async fn catalog_lane_waits_are_bounded_by_the_call_wait_budget() {
+        let launcher = FakeLauncher::new();
+        let settings = spec(&["serena", "--port", "{port}"]);
+        let supervisor = Arc::new(supervised(
+            &settings,
+            Arc::clone(&launcher),
+            alive_probe(),
+            FakeClock::new(),
+        ));
+        let adapter =
+            SerenaWorkspaceAdapter::with_supervisor(&settings, Arc::clone(&supervisor), 2.0)
+                .unwrap();
+        // spec(): ready_timeout 1.0 → spawn cost 6s, call-wait budget 11s.
+        assert_eq!(adapter.call_wait, Duration::from_secs(11));
+
+        // A peer holds the catalog workspace's key lock forever (an
+        // in-flight spawn that never completes), and signals acquisition.
+        let key = normalize_path(Path::new(&adapter.catalog_workspace))
+            .to_string_lossy()
+            .into_owned();
+        let lock = supervisor.key_lock(&key);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_holder = Arc::clone(&entered);
+        tokio::spawn(async move {
+            let _guard = lock.lock_owned().await;
+            entered_holder.notify_one();
+            std::future::pending::<()>().await
+        });
+        entered.notified().await;
+
+        let error = adapter.list_tools().await.expect_err("bounded refusal");
+        assert!(
+            error
+                .message
+                .contains("could not start Serena catalog probe"),
+            "{error:?}"
+        );
+        assert!(error.message.contains("retry in"), "{error:?}");
+        let typed = error.typed.expect("typed flushing envelope");
+        assert_eq!(typed.kind, crate::error::ErrorKind::WorkspaceFlushing);
+        assert_eq!(typed.retry_after_ms, Some(11_000));
+        // The refusal never spawned: the peer keeps the slot.
+        assert!(launcher.launches().is_empty());
+    }
+
+    // Issue #363 cell (b): a cycling catalog workspace fails the tools/list
+    // probe fast with a typed, retryable restart-loop budget, and the probe
+    // lane shares the tool-call conjunction — after the cooldown expires
+    // the probe itself is permitted exactly one spawn attempt, so a
+    // never-fetched catalog stays a recovery path instead of needing a
+    // gateway restart (CodeRabbit, PR #364).
+    #[tokio::test]
+    async fn catalog_lane_restart_loop_is_bounded_and_recovery_is_reachable() {
+        let launcher = FakeLauncher::new();
+        let probe = never_ready_probe();
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.restart_loop_threshold = 1;
+        settings.ready_timeout_s = 0.05;
+        let supervisor = Arc::new(supervised(
+            &settings,
+            Arc::clone(&launcher),
+            Arc::clone(&probe),
+            Arc::clone(&clock),
+        ));
+        let adapter =
+            SerenaWorkspaceAdapter::with_supervisor(&settings, Arc::clone(&supervisor), 2.0)
+                .unwrap();
+
+        // The first list_tools pays one spawn; NotReady reaches the
+        // threshold (1) and propagates out of the lease — bounded, with the
+        // activation budget appended to the message (budgetless variants
+        // keep the historical transient form, #363).
+        let error = adapter.list_tools().await.expect_err("cycling catalog");
+        assert!(
+            error
+                .message
+                .contains("could not start Serena catalog probe"),
+            "{error:?}"
+        );
+        assert!(
+            error.message.contains("did not answer MCP initialize"),
+            "{error:?}"
+        );
+        assert!(error.message.contains("retry in"), "{error:?}");
+        assert!(error.typed.is_none(), "budgetless refusals stay untyped");
+        let launches_after_first = launcher.launches().len();
+        assert_eq!(launches_after_first, 1);
+
+        // Inside the cooldown window the probe is refused without spawning:
+        // typed flushing with the honest cooldown budget.
+        let error = adapter.list_tools().await.expect_err("window refusal");
+        assert!(error.message.contains("restart loop"), "{error:?}");
+        let typed = error.typed.expect("typed flushing envelope");
+        assert_eq!(typed.kind, crate::error::ErrorKind::WorkspaceFlushing);
+        // cooldown = ready(0.05) + TERMINATE_GRACE(5) + 5 = 10.05s
+        assert_eq!(typed.retry_after_ms, Some(10_050));
+        assert_eq!(launcher.launches().len(), launches_after_first);
+
+        // After the cooldown the probe lane gets its one permitted attempt
+        // — the recovery path the cold catalog needs — and its failure
+        // re-arms the window for both lanes.
+        clock.advance(11.0);
+        let error = adapter
+            .list_tools()
+            .await
+            .expect_err("post-cooldown attempt");
+        assert!(
+            error.message.contains("did not answer MCP initialize"),
+            "{error:?}"
+        );
+        assert_eq!(
+            launcher.launches().len(),
+            launches_after_first + 1,
+            "the probe must reach the post-cooldown spawn attempt"
+        );
+        let error = adapter.list_tools().await.expect_err("re-armed window");
+        assert!(error.message.contains("restart loop"), "{error:?}");
+        assert_eq!(launcher.launches().len(), launches_after_first + 1);
+
+        // The tool-call lane keeps the #353 conjunction: it is also
+        // permitted exactly one attempt after the next cooldown expiry.
+        clock.advance(11.0);
+        let budget = CallWaitBudget::new(Duration::from_secs(60), Duration::from_millis(50));
+        match supervisor
+            .ensure_with_budget("/workspace", Some(&budget))
+            .await
+        {
+            Err(SupervisorError::NotReady) => {}
+            other => panic!("expected the post-cooldown attempt, got {other:?}"),
+        }
+        assert_eq!(launcher.launches().len(), launches_after_first + 2);
+    }
+
+    // Issue #363 + CodeRabbit PR #364: a young death observed in one call
+    // must keep the accounting when a LATER call's replacement spawns
+    // cleanly — the young-death marker survives removal paths and call
+    // boundaries, so an armed cycle cannot be erased by a clean respawn
+    // that never observed the death.
+    #[tokio::test]
+    async fn a_clean_replacement_across_calls_keeps_the_cycle_counted() {
+        let launcher = FakeLauncher::new();
+        launcher.set_die_after_ms(50);
+        let probe = alive_probe();
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.restart_loop_threshold = 5;
+        let supervisor = Arc::new(supervised(
+            &settings,
+            Arc::clone(&launcher),
+            Arc::clone(&probe),
+            Arc::clone(&clock),
+        ));
+        let budget = CallWaitBudget::new(Duration::from_secs(60), Duration::from_millis(50));
+
+        supervisor
+            .ensure_with_budget("/workspace", Some(&budget))
+            .await
+            .expect("first start");
+        tokio::time::sleep(Duration::from_millis(80)).await; // dies young
+
+        // The observing call counts the young death and its replacement
+        // start fails readiness — no insert, so nothing can clear.
+        probe.alive.store(false, Ordering::SeqCst);
+        match supervisor
+            .ensure_with_budget("/workspace", Some(&budget))
+            .await
+        {
+            Err(SupervisorError::NotReady) => {}
+            other => panic!("expected NotReady, got {other:?}"),
+        }
+
+        // The NEXT call spawns cleanly. Without the marker, this insert
+        // would erase the accumulated cycle; with it, the accounting
+        // persists across the call boundary.
+        probe.alive.store(true, Ordering::SeqCst);
+        supervisor
+            .ensure_with_budget("/workspace", Some(&budget))
+            .await
+            .expect("clean replacement");
+        let key = normalize_path(Path::new("/workspace"))
+            .to_string_lossy()
+            .into_owned();
+        let state = supervisor.state.lock().await;
+        assert_eq!(
+            state.failed_starts.get(&key).copied(),
+            Some(2),
+            "the young death and the failed replacement both persist"
+        );
+        drop(state);
+    }
+
+    // Issue #363 + CodeRabbit PR #364: an entry that survives past the
+    // restart-loop window has proven itself — its eventual death is normal
+    // lifecycle and clears the accounting, not a failed start.
+    #[tokio::test]
+    async fn a_proven_entry_clears_the_young_death_marker() {
+        let launcher = FakeLauncher::new();
+        let probe = alive_probe();
+        let clock = FakeClock::new();
+        let settings = spec(&["serena", "--port", "{port}"]);
+        let supervisor = Arc::new(supervised(
+            &settings,
+            Arc::clone(&launcher),
+            probe,
+            Arc::clone(&clock),
+        ));
+        let budget = CallWaitBudget::new(Duration::from_secs(60), Duration::from_millis(50));
+        let key = normalize_path(Path::new("/workspace"))
+            .to_string_lossy()
+            .into_owned();
+
+        supervisor
+            .ensure_with_budget("/workspace", Some(&budget))
+            .await
+            .expect("first start");
+        launcher.kill_latest(); // young death
+        supervisor
+            .ensure_with_budget("/workspace", Some(&budget))
+            .await
+            .expect("replacement");
+        {
+            let state = supervisor.state.lock().await;
+            assert_eq!(
+                state.failed_starts.get(&key).copied(),
+                Some(1),
+                "the young death is counted and the insert suppressed"
+            );
+        }
+
+        // The replacement survives past the window: the next budgeted call
+        // clears the marker AND the carried count (a proven healthy run
+        // interrupts the consecutive-failure accounting, CodeRabbit PR
+        // #364 round 2) — and a later death of this now-aged entry is
+        // normal lifecycle whose replacement clears everything.
+        clock.advance(12.0);
+        supervisor
+            .ensure_with_budget("/workspace", Some(&budget))
+            .await
+            .expect("warm serve clears the marker");
+        {
+            let state = supervisor.state.lock().await;
+            assert!(
+                !state.failed_starts.contains_key(&key),
+                "a proven healthy run clears the carried failure count"
+            );
+        }
+        launcher.kill_latest(); // established death
+        supervisor
+            .ensure_with_budget("/workspace", Some(&budget))
+            .await
+            .expect("replacement after an established death");
+        let state = supervisor.state.lock().await;
+        assert!(!state.failed_starts.contains_key(&key));
+        assert!(!state.restart_loop_until.contains_key(&key));
+        assert!(!state.young_death_at.contains_key(&key));
+    }
+
+    // CodeRabbit PR #364: a budgeted cap-pressure reclaim of another
+    // workspace's exited YOUNG entry preserves the pending young-death
+    // observation — the reclaimed workspace's later clean replacement does
+    // not erase a cycle it never observed.
+    #[tokio::test]
+    async fn cap_pressure_reclaim_preserves_another_workspaces_young_death() {
+        let launcher = FakeLauncher::new();
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.allowed_roots = vec!["/alpha".into(), "/beta".into()];
+        settings.max_processes = Some(1);
+        let supervisor = Arc::new(supervised(
+            &settings,
+            Arc::clone(&launcher),
+            alive_probe(),
+            Arc::clone(&clock),
+        ));
+        let budget = CallWaitBudget::new(Duration::from_secs(60), Duration::from_millis(50));
+        let beta_key = normalize_path(Path::new("/beta"))
+            .to_string_lossy()
+            .into_owned();
+
+        // beta holds the single slot, then dies young.
+        supervisor.ensure("/beta").await.expect("beta start");
+        launcher.kill_latest();
+
+        // alpha's budgeted call hits cap pressure and reclaims beta's
+        // exited young entry: the pre-pass must record beta's young death.
+        supervisor
+            .ensure_with_budget("/alpha", Some(&budget))
+            .await
+            .expect("alpha start after reclaim");
+        {
+            let state = supervisor.state.lock().await;
+            assert_eq!(
+                state.failed_starts.get(&beta_key).copied(),
+                Some(1),
+                "the reclaim preserves beta's pending young death"
+            );
+            assert!(
+                state.young_death_at.contains_key(&beta_key),
+                "the young-death marker survives the removal path"
+            );
+        }
+
+        // beta's later clean replacement insert is suppressed by the
+        // preserved marker: the cycle count is not erased.
+        supervisor
+            .ensure_with_budget("/beta", Some(&budget))
+            .await
+            .expect("beta replacement");
+        {
+            let state = supervisor.state.lock().await;
+            assert_eq!(
+                state.failed_starts.get(&beta_key).copied(),
+                Some(1),
+                "the clean replacement does not erase the preserved cycle"
+            );
+        }
+    }
+
+    // Boundary: reclaiming an ESTABLISHED (aged past the restart window)
+    // exited entry records nothing — normal lifecycle.
+    #[tokio::test]
+    async fn cap_pressure_reclaim_of_an_established_entry_counts_nothing() {
+        let launcher = FakeLauncher::new();
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.allowed_roots = vec!["/alpha".into(), "/beta".into()];
+        settings.max_processes = Some(1);
+        let supervisor = Arc::new(supervised(
+            &settings,
+            Arc::clone(&launcher),
+            alive_probe(),
+            Arc::clone(&clock),
+        ));
+        let budget = CallWaitBudget::new(Duration::from_secs(60), Duration::from_millis(50));
+        let beta_key = normalize_path(Path::new("/beta"))
+            .to_string_lossy()
+            .into_owned();
+
+        supervisor.ensure("/beta").await.expect("beta start");
+        clock.advance(20.0); // past the restart window (11s)
+        launcher.kill_latest();
+        supervisor
+            .ensure_with_budget("/alpha", Some(&budget))
+            .await
+            .expect("alpha start after reclaim");
+        let state = supervisor.state.lock().await;
+        assert!(
+            !state.failed_starts.contains_key(&beta_key),
+            "an established death is normal lifecycle"
+        );
+        assert!(!state.young_death_at.contains_key(&beta_key));
+    }
+
+    // Exemption: an UNBUDGETED caller's pre-pass reclaim records nothing
+    // (sweeps stay exempt from counting).
+    #[tokio::test]
+    async fn an_unbudgeted_reclaim_records_no_young_death() {
+        let launcher = FakeLauncher::new();
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.allowed_roots = vec!["/alpha".into(), "/beta".into()];
+        settings.max_processes = Some(1);
+        let supervisor = Arc::new(supervised(
+            &settings,
+            Arc::clone(&launcher),
+            alive_probe(),
+            Arc::clone(&clock),
+        ));
+        let beta_key = normalize_path(Path::new("/beta"))
+            .to_string_lossy()
+            .into_owned();
+
+        supervisor.ensure("/beta").await.expect("beta start");
+        launcher.kill_latest();
+        // Unbudgeted (prewarm-shaped): the reclaim must not count.
+        supervisor.ensure("/alpha").await.expect("alpha start");
+        let state = supervisor.state.lock().await;
+        assert!(
+            !state.failed_starts.contains_key(&beta_key),
+            "unbudgeted callers never count"
+        );
+        assert!(!state.young_death_at.contains_key(&beta_key));
+    }
+
+    // CodeRabbit PR #364 round 3: the young-death observation must land
+    // atomically with the pre-pass removal, so a concurrent budgeted
+    // replacement for the reclaimed key — spawning while the retirement is
+    // still blocked — cannot insert-and-clear a cycle it never observed.
+    struct GatedRetireProcess {
+        inner: FakeProcess,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl ManagedProcess for GatedRetireProcess {
+        fn pid(&self) -> u32 {
+            self.inner.pid()
+        }
+
+        fn has_exited(&mut self) -> bool {
+            self.inner.has_exited()
+        }
+
+        async fn terminate(&mut self) {
+            self.release.notified().await;
+            self.inner.terminate().await;
+        }
+    }
+
+    struct GatedRetireLauncher {
+        next_pid: AtomicU32,
+        release: Arc<tokio::sync::Notify>,
+        alive: StdMutex<Vec<Arc<AtomicBool>>>,
+        terminated: Arc<StdMutex<Vec<u32>>>,
+    }
+
+    #[async_trait]
+    impl ProcessLauncher for GatedRetireLauncher {
+        async fn launch(&self, _spec: LaunchSpec) -> Result<Box<dyn ManagedProcess>, String> {
+            let pid = self.next_pid.fetch_add(1, Ordering::SeqCst);
+            let alive = Arc::new(AtomicBool::new(true));
+            self.alive.lock().unwrap().push(Arc::clone(&alive));
+            Ok(Box::new(GatedRetireProcess {
+                inner: FakeProcess {
+                    pid,
+                    alive,
+                    terminated: Arc::clone(&self.terminated),
+                    die_at: None,
+                },
+                release: Arc::clone(&self.release),
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_replacement_during_a_blocked_reclaim_keeps_the_count() {
+        let launcher = Arc::new(GatedRetireLauncher {
+            next_pid: AtomicU32::new(300),
+            release: Arc::new(tokio::sync::Notify::new()),
+            alive: StdMutex::new(Vec::new()),
+            terminated: Arc::new(StdMutex::new(Vec::new())),
+        });
+        let probe = alive_probe();
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.allowed_roots = vec!["/alpha".into(), "/beta".into()];
+        settings.max_processes = Some(1);
+        // Refuse live-victim eviction so alpha's post-reclaim pass cannot
+        // evict beta's replacement; the refusal is the expected outcome.
+        settings.lru_min_age_s = 1000.0;
+        settings.restart_loop_threshold = 3;
+        let supervisor = Arc::new(supervised(
+            &settings,
+            Arc::clone(&launcher),
+            probe,
+            Arc::clone(&clock),
+        ));
+        let budget = CallWaitBudget::new(Duration::from_secs(60), Duration::from_millis(50));
+        let beta_key = normalize_path(Path::new("/beta"))
+            .to_string_lossy()
+            .into_owned();
+
+        // beta holds the single slot, then dies young.
+        supervisor.ensure("/beta").await.expect("beta start");
+        launcher
+            .alive
+            .lock()
+            .unwrap()
+            .last()
+            .expect("beta process")
+            .store(false, Ordering::SeqCst);
+
+        // alpha's budgeted call reclaims beta's dead entry; the retirement
+        // parks inside terminate() on the gate.
+        let alpha_task = {
+            let supervisor = Arc::clone(&supervisor);
+            let budget = budget.clone();
+            tokio::spawn(
+                async move { supervisor.ensure_with_budget("/alpha", Some(&budget)).await },
+            )
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // A concurrent budgeted beta call spawns a clean replacement while
+        // the reclaim is still mid-retirement. The young death recorded at
+        // removal must survive this insert.
+        supervisor
+            .ensure_with_budget("/beta", Some(&budget))
+            .await
+            .expect("beta replacement during the blocked reclaim");
+        {
+            let state = supervisor.state.lock().await;
+            assert_eq!(
+                state.failed_starts.get(&beta_key).copied(),
+                Some(1),
+                "the young death recorded at removal survives the concurrent insert"
+            );
+            assert!(state.young_death_at.contains_key(&beta_key));
+        }
+
+        // Release the blocked retirement; alpha completes (its own spawn is
+        // refused by the LRU guard now that beta's replacement holds the
+        // slot — proving the reclaim actually parked on the gate).
+        launcher.release.notify_one();
+        match alpha_task.await.expect("alpha task") {
+            Err(SupervisorError::EvictionRefused { .. }) => {}
+            other => panic!("expected EvictionRefused after the reclaim, got {other:?}"),
+        }
+    }
+
+    // Issue #363 cell (c): a start-then-die cycle arms the restart loop —
+    // a process that passed readiness and died young is a failed start, and
+    // the replacement's clean spawn must not erase the cycle.
+    #[tokio::test]
+    async fn young_death_after_ready_arms_the_restart_loop() {
+        let launcher = FakeLauncher::new();
+        launcher.set_die_after_ms(50);
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.restart_loop_threshold = 3;
+        let supervisor = Arc::new(supervised(
+            &settings,
+            Arc::clone(&launcher),
+            alive_probe(),
+            clock,
+        ));
+        let budget = CallWaitBudget::new(Duration::from_secs(60), Duration::from_millis(50));
+
+        supervisor
+            .ensure_with_budget("/workspace", Some(&budget))
+            .await
+            .expect("first start");
+
+        for attempt in 0..8 {
+            // die_after elapses: the readiness-blessed process is now dead.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            match supervisor
+                .ensure_with_budget("/workspace", Some(&budget))
+                .await
+            {
+                Err(SupervisorError::RestartLoop { retry_after_ms }) => {
+                    assert_eq!(retry_after_ms, 11_000, "cooldown = ready + grace + margin");
+                    return;
+                }
+                Ok(_) => continue,
+                other => panic!("unexpected outcome at attempt {attempt}: {other:?}"),
+            }
+        }
+        panic!("a start-then-die cycle never armed the restart loop");
+    }
+
+    // Issue #363 guard: an established process dying is normal lifecycle —
+    // not counted, the replacement clears the accounting, no cooldown.
+    #[tokio::test]
+    async fn an_established_process_death_does_not_arm_the_restart_loop() {
+        let launcher = FakeLauncher::new();
+        let clock = FakeClock::new();
+        let settings = spec(&["serena", "--port", "{port}"]);
+        let supervisor = Arc::new(supervised(
+            &settings,
+            Arc::clone(&launcher),
+            alive_probe(),
+            Arc::clone(&clock),
+        ));
+        let budget = CallWaitBudget::new(Duration::from_secs(60), Duration::from_millis(50));
+
+        supervisor
+            .ensure_with_budget("/workspace", Some(&budget))
+            .await
+            .expect("first start");
+        // The process is now older than the restart-loop window (11s).
+        clock.advance(20.0);
+        launcher.kill_latest();
+
+        supervisor
+            .ensure_with_budget("/workspace", Some(&budget))
+            .await
+            .expect("respawn after an established death");
+        let key = normalize_path(Path::new("/workspace"))
+            .to_string_lossy()
+            .into_owned();
+        let state = supervisor.state.lock().await;
+        assert!(!state.failed_starts.contains_key(&key));
+        assert!(!state.restart_loop_until.contains_key(&key));
+        drop(state);
+        supervisor
+            .ensure_with_budget("/workspace", Some(&budget))
+            .await
+            .expect("no cooldown after a transient death");
+    }
+
+    // Issue #363 cell (d): the freshness path's recycle wait is bounded — a
+    // peer holding the workspace key lock can no longer stall the recycle
+    // indefinitely, and the refusal tears nothing down.
+    #[tokio::test]
+    async fn recycle_wait_is_bounded_by_the_call_wait_budget() {
+        let launcher = FakeLauncher::new();
+        let settings = spec(&["serena", "--port", "{port}"]);
+        let supervisor = Arc::new(supervised(
+            &settings,
+            Arc::clone(&launcher),
+            alive_probe(),
+            FakeClock::new(),
+        ));
+        supervisor.ensure("/workspace").await.expect("warm start");
+
+        let key = normalize_path(Path::new("/workspace"))
+            .to_string_lossy()
+            .into_owned();
+        let lock = supervisor.key_lock(&key);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_holder = Arc::clone(&entered);
+        tokio::spawn(async move {
+            let _guard = lock.lock_owned().await;
+            entered_holder.notify_one();
+            std::future::pending::<()>().await
+        });
+        entered.notified().await;
+
+        let budget = CallWaitBudget::new(Duration::from_millis(150), Duration::from_millis(100));
+        let started = std::time::Instant::now();
+        match supervisor
+            .recycle_checked_with_budget("/workspace", Some(&budget))
+            .await
+        {
+            Err(SupervisorError::WaitBudgetExceeded { retry_after_ms }) => {
+                assert_eq!(
+                    retry_after_ms, 150,
+                    "the carried budget is the resolved call-wait budget"
+                );
+            }
+            other => panic!("expected WaitBudgetExceeded, got {other:?}"),
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the refusal is fast, not a hang"
+        );
+        // The live entry is untouched: the refusal happened before any
+        // teardown.
+        assert!(supervisor.endpoint("/workspace").await.is_some());
+    }
+
     // Cell (d), issue #353: budget resolution and predicate equality — the
     // advertised retry budget is exactly the gate's own budget.
     #[test]
@@ -5754,6 +6663,7 @@ mod tests {
                     pid: 11,
                     alive: Arc::new(AtomicBool::new(true)),
                     terminated: Arc::new(StdMutex::new(Vec::new())),
+                    die_at: None,
                 },
                 terminate_delay: self.delay,
             }))
@@ -7110,6 +8020,7 @@ mod tests {
                 pid: self.next_pid.fetch_add(1, Ordering::SeqCst),
                 alive: Arc::new(AtomicBool::new(true)),
                 terminated: Arc::new(StdMutex::new(Vec::new())),
+                die_at: None,
             }))
         }
     }

@@ -678,9 +678,9 @@ export interface GenerationsLockHandle {
  * Capture-sweep one stale path atomically: rename it out (the rename is the
  * winner election), re-verify staleness on the captured copy (mtime survives
  * rename), then either discard it (stale) or restore it via link() — which
- * refuses to clobber a successor — and back off (fresh). Shared by the
- * legacy-file sweep and the malformed-entry sweep; a live or fresh path is
- * never destroyed.
+ * refuses to clobber a successor — and back off (fresh). Used by the
+ * malformed-ENTRY sweep in acquireGenerationsLock; the legacy-file sweep
+ * uses takeOverStaleLock instead. A live or fresh path is never destroyed.
  *
  * Returns "swept" (stale confirmed, copy discarded), "contender" (the copy
  * was fresh or replaced mid-window, a successor occupies the target, or the
@@ -855,7 +855,7 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
     // let a stale garbage-content entry be plain-rm'ed without the capture
     // protocol's identity check.)
     const contentPid = typeof parsed?.pid === "number" ? parsed.pid : NaN
-    if (!(Number.isInteger(contentPid) && contentPid > 0) || parsed === undefined) {
+    if (!(Number.isInteger(contentPid) && contentPid > 0)) {
       // Malformed: only a STALE one is sweepable, and only through the
       // atomic capture protocol — a fresh-mtime malformed entry may be
       // mid-write or momentarily unreadable, so it counts as a contender
@@ -981,8 +981,12 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
     }
     const stats = await ops.stat(legacyPath)
     const parsed = parseLockRecord(raw)
-    if (ownMatch(parsed)) {
-      // our own tombstone from a previous acquire: refreshed below
+    if (ownMatch(parsed) && sweepOwnDebris) {
+      // Our own leftover tombstone from a previous acquire (no evaluation
+      // in this instance is holding): adopted and refreshed below. When a
+      // sibling evaluation IS holding (sweepOwnDebris false), the tombstone
+      // belongs to it — fall through to the well-formed branch, which sees
+      // our own live pid and backs off WITHOUT touching the tombstone.
       tombstoneOurs = true
     } else {
       const pid = typeof parsed?.pid === "number" ? parsed.pid : NaN
@@ -1011,9 +1015,8 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
         } else {
           // Fresh but unparseable/unusable: may be a live pre-generations
           // holder — observable, like the well-formed live-pid branch.
-          if (ops.now() - stats.mtimeMs >= staleMs) {
-            logMetric({ kind: "worktree_cleanup_lock_held", ts: new Date(ops.now()).toISOString(), lockPath: legacyPath, mtimeAgeMs: ops.now() - stats.mtimeMs })
-          }
+          // (No held metric: the holder pid is unknown and the age is by
+          // definition below staleMs here.)
           log(`[engram-plugin] worktree-cleanup skipped evaluation: legacy lock fresh but unusable`)
           return { held: false }
         }
@@ -1662,10 +1665,36 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
             parsed.startedAt === record.startedAt &&
             parsed.nonce === record.nonce
           ) {
-            await rm(lockPath, { force: true }).catch((error: unknown) => {
-              const message = error instanceof Error ? error.message : String(error)
-              log(`[engram-plugin] worktree-cleanup could not remove own legacy tombstone ${lockPath}: ${message}`)
-            })
+            // Rename-based removal (the rename is the winner election): a
+            // foreign holder may have replaced the tombstone between the
+            // read above and a bare rm — which would destroy its lock. The
+            // sidecar content is re-verified before deletion; a foreign
+            // sidecar is restored via link(), which refuses to clobber a
+            // successor.
+            const releasePath = `${lockPath}.release-${record.pid}`
+            try {
+              await rename(lockPath, releasePath)
+            } catch {
+              return // vanished or unrenamable: nothing to release
+            }
+            const sidecar = parseLockRecord(await readFile(releasePath, "utf8").catch(() => undefined))
+            if (
+              sidecar?.pid === record.pid &&
+              sidecar.startedAt === record.startedAt &&
+              sidecar.nonce === record.nonce
+            ) {
+              await rm(releasePath, { force: true }).catch((error: unknown) => {
+                const message = error instanceof Error ? error.message : String(error)
+                log(`[engram-plugin] worktree-cleanup could not remove own legacy tombstone ${releasePath}: ${message}`)
+              })
+            } else {
+              try {
+                await link(releasePath, lockPath)
+              } catch {
+                /* lockPath occupied: the successor's lock stands */
+              }
+              await rm(releasePath, { force: true }).catch(() => {})
+            }
           }
         } finally {
           // Clear the hold ONLY after the entry unlink completed: a new

@@ -1112,6 +1112,28 @@ describe("helpers", () => {
       expect(ops.files.get(ownEntry)?.content).toBe(`${JSON.stringify(recordB)}\n`)
     })
 
+    test("sweepOwnDebris: false leaves the active holder's identical tombstone in place", async () => {
+      // Sibling evaluation A holds (entry + tombstone, all records
+      // identical because same pid+start+nonce). B's back-off must NOT
+      // release A's tombstone: without the gate, B's legacy sweep would
+      // adopt it (ownMatch) and backoff() would delete it, leaving A
+      // tombstone-less mid-evaluation.
+      const realhash = createHash("sha256").update(recordB.startedAt).digest("hex").slice(0, 8)
+      const ownEntry = `${entriesDir}/222-${realhash}-bbbb.lock`
+      const ops = genOps(
+        new Map([
+          [ownEntry, { content: `${JSON.stringify(recordB)}\n`, mtimeMs: 9_999 }],
+          [legacyPath, { content: `${JSON.stringify(recordB)}\n`, mtimeMs: 9_999 }],
+        ]),
+        { alive: () => "live", starts: { 222: "start-b" } },
+      )
+      const handle = await acquireGenerationsLock({
+        entriesDir, legacyPath, record: recordB, staleMs: 1_000, ops, sweepOwnDebris: false,
+      })
+      expect(handle.held).toBe(false)
+      expect(ops.files.get(legacyPath)?.content).toBe(`${JSON.stringify(recordB)}\n`)
+    })
+
     test("a stale capture that turns out fresh is reported as a contender by the sweep", async () => {
       // Stale-looking malformed entry whose captured copy re-checks fresh
       // (mtime 9_999 at capture time): restored, and the sweep must report

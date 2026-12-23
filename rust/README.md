@@ -155,9 +155,13 @@ Implemented:
   toward the threshold — explicit `Spawn`/`NotReady` returns, plus
   young deaths observed at the entry fast path (#363: an entry younger
   than the restart window dying is a start that readiness already
-  blessed and lost; its immediate replacement's insert does not clear
-  the cycle). Cancellation rollbacks, `NoPortAvailable`, `Starting`,
-  `EvictionRefused`, and `Stopped` never do. The threshold counts
+  blessed and lost). A young death leaves a per-workspace marker that
+  survives removal paths and call boundaries: a replacement spawning
+  cleanly inside one restart window does not clear the cycle's
+  accounting, while an entry that survives past the window clears the
+  marker — its eventual death is normal lifecycle. Cancellation
+  rollbacks, `NoPortAvailable`, `Starting`, `EvictionRefused`, and
+  `Stopped` never count. The threshold counts
   failed *start attempts*, not client calls: one call against a broken
   upstream spans several internal start attempts and can trip the
   cooldown on its own. The gate is consulted only once the warm fast
@@ -184,16 +188,14 @@ Implemented:
   and the `tools/list` response serves the remaining catalog explicitly
   degraded — the freshness envelope's `backend_errors` names the probe
   with the retry hint rather than blocking the serialized refresh chain
-  or answering with silence. The catalog lane counts failed starts like
-  a tool call, but its restart gate is latched: once the threshold is
-  reached, `tools/list` probes are refused without spawning until a
-  successful tool-call or prewarm start clears the accounting, so
-  client-driven reconnect probes can never consume the single
-  post-cooldown spawn attempt a tool call is permitted. The latched
-  refusal advertises the cooldown budget as the retry hint and says so in
-  the message (`catalog probe latched`); the probe lane's actual recovery
-  is a successful start from another lane or a gateway restart, not the
-  cooldown elapsing. Residuals, accepted and
+  or answering with silence. The catalog lane counts failed starts and
+  consults the restart-loop gate exactly like a tool call (the same
+  cooldown-window conjunction, at most one spawn attempt per window per
+  requester budget): a permanently-latched probe would leave a
+  never-fetched catalog unrecoverable until a gateway restart, because
+  unroutable Serena tools cannot reach the tool-call lane that clears it
+  (CodeRabbit, PR #364). Post-heal recovery latency is bounded by one
+  cooldown window. Residuals, accepted and
   documented: the `refresh_lock` wait itself stays unbudgeted (a
   `tools/list` queued behind another backend's hung `list_tools` waits;
   every other backend's fetch is HTTP-timeout bounded), and each

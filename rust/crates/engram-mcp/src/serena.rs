@@ -690,14 +690,6 @@ struct RetiredLease {
 #[derive(Clone)]
 pub struct CallWaitBudget {
     deadline: tokio::time::Instant,
-    /// Catalog-lane marker (issue #363): the `tools/list` probe counts
-    /// failed starts like a tool call, but never consumes the single
-    /// post-cooldown spawn attempt the tool-call lane is permitted — once
-    /// the restart-loop threshold is reached, the probe lane is latched out
-    /// until a successful start (tool call or prewarm) clears the
-    /// accounting. Without the latch, client-driven `tools/list` reconnect
-    /// probes could starve tool calls on the catalog workspace forever.
-    catalog_probe: bool,
     /// The spawn's actual consumption for the pre-spawn check (issue #353):
     /// `ready_timeout_s + TERMINATE_GRACE + settle_s` — eviction grace,
     /// readiness wait, and the post-lease settle sleep. The additional +5s
@@ -718,19 +710,9 @@ impl CallWaitBudget {
         debug_assert!(call_wait >= spawn_cost);
         Self {
             deadline: tokio::time::Instant::now() + call_wait,
-            catalog_probe: false,
             spawn_cost,
             retry_after_ms: call_wait.as_millis() as u64,
         }
-    }
-
-    /// The `tools/list` catalog-lane flavor (issue #363): same wait bounds
-    /// and accounting as a tool call, plus the probe-lane restart gate
-    /// latch documented on the `catalog_probe` field.
-    pub fn new_catalog_probe(call_wait: Duration, spawn_cost: Duration) -> Self {
-        let mut budget = Self::new(call_wait, spawn_cost);
-        budget.catalog_probe = true;
-        budget
     }
 
     fn remaining(&self) -> Duration {
@@ -756,7 +738,6 @@ impl CallWaitBudget {
     fn relaxed_after_teardown(&self) -> Self {
         Self {
             deadline: self.deadline,
-            catalog_probe: self.catalog_probe,
             spawn_cost: self.spawn_cost.saturating_sub(TERMINATE_GRACE),
             retry_after_ms: self.retry_after_ms,
         }
@@ -787,10 +768,20 @@ struct SupervisorState {
     /// `failed_starts >= threshold && now < restart_loop_until`, so a
     /// post-cooldown attempt is permitted without any transition write; a
     /// new failure re-arms the window, a successful insert clears both maps
-    /// (unless the same call counted a young death, #363). The catalog
-    /// lane is latched at `failed_starts >= threshold` regardless of this
-    /// window.
+    /// (unless a fresh young-death marker says the cycle is still live,
+    /// #363). The gate is consulted only once the warm fast path cannot
+    /// serve, and identically by the tool-call and `tools/list` catalog
+    /// lanes — the catalog lane must stay a recovery path when the catalog
+    /// has never been fetched (CodeRabbit, PR #364).
     restart_loop_until: HashMap<String, f64>,
+    /// `clock.now()` timestamp of the last young death observed on a
+    /// budgeted path (issue #363). A successful insert inside one
+    /// restart-loop window of a young death keeps the accounting (the
+    /// replacement spawning cleanly must not erase the cycle it is part
+    /// of, including across calls and other removal paths); an entry that
+    /// survives past the window clears the marker — its death would be
+    /// normal lifecycle, not a failed start.
+    young_death_at: HashMap<String, f64>,
 }
 
 type RecoveryTask = (u64, tokio::task::JoinHandle<()>);
@@ -1395,24 +1386,55 @@ impl SerenaSupervisor {
         }
     }
 
-    /// The restart-loop refusal gate (issues #353/#363): for the tool-call
-    /// lane the conjunction `failed_starts >= threshold && now <
-    /// restart_loop_until` — once the cooldown expires the gate opens
-    /// without any transition write, so exactly one spawn attempt is
-    /// permitted; a new failure re-arms the window via `record_failed_start`
-    /// and the carried budget is the full cooldown (an upper bound, never
-    /// shorter than actual recovery), not the remaining window. The catalog
-    /// lane (`catalog_probe`, #363) is latched: once the threshold is
-    /// reached it is refused for good, preserving the single open-gate
-    /// attempt for tool calls and prewarm.
-    async fn restart_loop_refusal(&self, key: &str, catalog_probe: bool) -> Option<u64> {
+    /// Count a young death and mark it (issue #363): the accounting clear
+    /// on a later successful insert is suppressed while the marker is
+    /// fresh (inside one restart-loop window), so start-then-die cycles
+    /// accumulate across calls and other removal paths instead of erasing
+    /// on the first clean respawn.
+    async fn record_young_death(&self, key: &str) {
+        let mut state = self.state.lock().await;
+        state
+            .young_death_at
+            .insert(key.to_string(), self.clock.now());
+        let count = state.failed_starts.entry(key.to_string()).or_insert(0);
+        *count += 1;
+        if *count >= self.restart_loop_threshold {
+            state.restart_loop_until.insert(
+                key.to_string(),
+                self.clock.now() + self.restart_cooldown.as_secs_f64(),
+            );
+        }
+    }
+
+    /// Fresh young-death marker for this key: an insert now is part of a
+    /// live start-then-die cycle and must not clear the accounting.
+    /// Callers must hold the state lock.
+    fn young_death_fresh(state: &mut SupervisorState, key: &str, now: f64, window: f64) -> bool {
+        state
+            .young_death_at
+            .get(key)
+            .copied()
+            .is_some_and(|observed| now - observed < window)
+    }
+
+    /// The restart-loop refusal gate (issues #353/#363): the conjunction
+    /// `failed_starts >= threshold && now < restart_loop_until` — once the
+    /// cooldown expires the gate opens without any transition write, so
+    /// exactly one spawn attempt is permitted; a new failure re-arms the
+    /// window via `record_failed_start` and the carried budget is the full
+    /// cooldown (an upper bound, never shorter than actual recovery), not
+    /// the remaining window. Both the tool-call lane and the `tools/list`
+    /// catalog lane use the same conjunction: a permanently-latched probe
+    /// would leave a never-fetched catalog unrecoverable until a gateway
+    /// restart, because unroutable serena tools cannot reach the tool-call
+    /// lane that clears it (CodeRabbit, PR #364). Probes stay bounded and
+    /// self-limiting: at most one spawn per cooldown window per requester
+    /// budget.
+    async fn restart_loop_refusal(&self, key: &str) -> Option<u64> {
         let state = self.state.lock().await;
         let count = state.failed_starts.get(key).copied().unwrap_or(0);
         if count < self.restart_loop_threshold {
             return None;
-        }
-        if catalog_probe {
-            return Some(self.restart_cooldown.as_millis() as u64);
         }
         let now = self.clock.now();
         match state.restart_loop_until.get(key).copied() {
@@ -1461,12 +1483,6 @@ impl SerenaSupervisor {
             }
             None => Arc::clone(&lock).lock_owned().await,
         };
-        // Issue #363: set when this call counted a young death at the entry
-        // fast path. Declared outside the loop so the retire and
-        // probe-mismatch `continue`s preserve it; the successful insert at
-        // the end of this call then keeps the accounting (the replacement
-        // spawning cleanly must not erase the cycle it is part of).
-        let mut young_death = false;
 
         loop {
             if self
@@ -1496,12 +1512,26 @@ impl SerenaSupervisor {
                         retire = Some(entry);
                     } else {
                         let now = self.clock.now();
-                        let cold = now - entry.started_at < self.ready_timeout_s.as_secs_f64();
-                        if !cold && now - entry.last_probe >= self.liveness_cache_s {
-                            probe = Some((entry.url.clone(), entry.generation));
+                        let started_at = entry.started_at;
+                        let cold = now - started_at < self.ready_timeout_s.as_secs_f64();
+                        let probe_due = !cold && now - entry.last_probe >= self.liveness_cache_s;
+                        let url = entry.url.clone();
+                        let generation = entry.generation;
+                        let mut warm_return = false;
+                        if probe_due {
+                            probe = Some((url.clone(), generation));
                         } else {
                             entry.last_used = now;
-                            return Ok(entry.url.clone());
+                            warm_return = true;
+                        }
+                        // A live entry that outlived the restart-loop window
+                        // has proven itself: clear any young-death marker
+                        // so its eventual death is normal lifecycle (#363).
+                        if now - started_at >= self.restart_cooldown.as_secs_f64() {
+                            state.young_death_at.remove(&key);
+                        }
+                        if warm_return {
+                            return Ok(url);
                         }
                     }
                 }
@@ -1557,32 +1587,31 @@ impl SerenaSupervisor {
             if let Some(entry) = retire {
                 // Young death on a budgeted path (issue #363): an entry
                 // younger than the restart-loop window dying is a start
-                // that readiness already blessed and lost. Count it and
-                // suppress this call's successful-insert clear so
-                // start-then-die cycles accumulate instead of resetting. An
-                // established process dying is normal lifecycle — not
-                // counted, and its replacement's insert clears as before.
-                // Unbudgeted callers (prewarm, lifecycle) never count.
-                if budget.is_some()
-                    && self.clock.now() - entry.started_at < self.restart_cooldown.as_secs_f64()
-                {
-                    self.record_failed_start(&key).await;
-                    young_death = true;
-                }
+                // that readiness already blessed and lost. Register the
+                // detached retirement cleanup BEFORE any accounting await,
+                // so request cancellation cannot strand the reserved port
+                // (CodeRabbit, PR #364); the count is best-effort after
+                // it. An established process dying is normal lifecycle —
+                // not counted, and its replacement's insert clears as
+                // before. Unbudgeted callers (prewarm, lifecycle) never
+                // count.
+                let died_young = budget.is_some()
+                    && self.clock.now() - entry.started_at < self.restart_cooldown.as_secs_f64();
                 let _ = spawn_retire(Arc::clone(&self.state), entry).await;
+                if died_young {
+                    self.record_young_death(&key).await;
+                }
                 continue;
             }
 
             // Restart-loop gate (issues #353/#363), consulted only once the
             // fast path above cannot serve: a warm entry must never be
             // refused by accounting (a young-death cycle can leave a live
-            // entry with an armed cooldown). The tool-call lane uses the
-            // cooldown-window conjunction; the catalog lane is latched and
-            // never consumes the post-cooldown open-gate attempt.
-            if let Some(budget) = budget {
-                if let Some(retry_after_ms) =
-                    self.restart_loop_refusal(&key, budget.catalog_probe).await
-                {
+            // entry with an armed cooldown). Both lanes use the same
+            // cooldown-window conjunction, so the catalog probe remains a
+            // recovery path when the catalog has never been fetched.
+            if budget.is_some() {
+                if let Some(retry_after_ms) = self.restart_loop_refusal(&key).await {
                     return Err(SupervisorError::RestartLoop { retry_after_ms });
                 }
             }
@@ -1835,11 +1864,22 @@ impl SerenaSupervisor {
         state.starting = state.starting.saturating_sub(1);
         state.reserved_ports.remove(&port);
         // A working start ends any restart-loop accounting for this key —
-        // unless this call just counted a young death (#363): the
-        // replacement spawning cleanly must not erase the cycle it is part
-        // of. The next young-death observation (or a clean start with no
-        // counted death) resumes normal accounting.
-        if !young_death {
+        // unless a fresh young-death marker says this insert is part of a
+        // live start-then-die cycle (#363, CodeRabbit PR #364): the marker
+        // survives other removal paths and call boundaries, so a
+        // replacement spawning cleanly cannot erase a cycle it did not
+        // observe. Prewarm and other unbudgeted inserts keep their
+        // always-clear form (the historical escape hatch); a stale marker
+        // (older than one restart window) is dropped with the clear.
+        let young_death_fresh_now = budget.is_some()
+            && Self::young_death_fresh(
+                &mut state,
+                &key,
+                self.clock.now(),
+                self.restart_cooldown.as_secs_f64(),
+            );
+        if !young_death_fresh_now {
+            state.young_death_at.remove(&key);
             state.failed_starts.remove(&key);
             state.restart_loop_until.remove(&key);
         }
@@ -2362,38 +2402,20 @@ impl SerenaWorkspaceAdapter {
     /// carries only the message string into `backend_errors` — the typed
     /// payload never reaches this lane's response.
     fn catalog_probe_error(&self, error: SupervisorError) -> BackendError {
-        let prefix = format!("could not start Serena catalog probe: {}", error.message());
+        let message = format!("could not start Serena catalog probe: {}", error.message());
         match &error {
             SupervisorError::EvictionRefused { retry_after_ms }
-            | SupervisorError::WaitBudgetExceeded { retry_after_ms } => {
-                BackendError::transient(prefix).typed(
-                    TypedError::flushing()
-                        .in_workspace(self.catalog_workspace.clone())
-                        .with_retry_after_ms(*retry_after_ms),
-                )
-            }
-            SupervisorError::RestartLoop { retry_after_ms } => {
-                // The latched probe lane reopens only via a successful
-                // tool-call/prewarm start or a gateway restart, so the
-                // cooldown budget alone would overpromise retryability —
-                // say so explicitly in the message (the aggregation drops
-                // the typed payload; issue #363's degraded catalog must be
-                // explicit, not just retry-hinted).
-                BackendError::transient(format!(
-                    "{prefix} (catalog probe latched: recovery requires a \
-                     successful tool call or a gateway restart, not the \
-                     retry window)"
-                ))
+            | SupervisorError::WaitBudgetExceeded { retry_after_ms }
+            | SupervisorError::RestartLoop { retry_after_ms } => BackendError::transient(message)
                 .typed(
                     TypedError::flushing()
                         .in_workspace(self.catalog_workspace.clone())
                         .with_retry_after_ms(*retry_after_ms),
-                )
-            }
+                ),
             _ => {
                 let retry_after_ms = self.supervisor_retry_ms(&error);
                 BackendError::transient(format!(
-                    "{prefix}; retry in {}s",
+                    "{message}; retry in {}s",
                     std::cmp::max(1, retry_after_ms.div_ceil(1000))
                 ))
             }
@@ -3581,11 +3603,12 @@ impl BackendAdapter for SerenaWorkspaceAdapter {
         // wait budget spans the lease's waits, so a cycling catalog
         // workspace fails fast with a typed, retryable error instead of
         // chaining unbounded key-lock waits and spawns behind the
-        // serialized refresh. The catalog flavor is latched out of the
-        // post-cooldown open-gate attempt, so a client-driven tools/list
-        // can never consume the one spawn a tool call is permitted after a
-        // restart loop.
-        let budget = CallWaitBudget::new_catalog_probe(self.call_wait, self.spawn_cost);
+        // serialized refresh. The lane shares the tool-call restart-loop
+        // gate (cooldown-window conjunction, one attempt per window), so
+        // it stays a recovery path when the catalog has never been
+        // fetched — a latched probe would leave a cold catalog
+        // unrecoverable until a gateway restart (CodeRabbit, PR #364).
+        let budget = CallWaitBudget::new(self.call_wait, self.spawn_cost);
         let (url, lease) = self
             .supervisor
             .lease_with_budget(&self.catalog_workspace, &budget)
@@ -5812,11 +5835,13 @@ mod tests {
     }
 
     // Issue #363 cell (b): a cycling catalog workspace fails the tools/list
-    // probe fast with a typed, retryable restart-loop budget — and the
-    // probe lane is latched: it never consumes the single post-cooldown
-    // spawn attempt the tool-call lane is permitted.
+    // probe fast with a typed, retryable restart-loop budget, and the probe
+    // lane shares the tool-call conjunction — after the cooldown expires
+    // the probe itself is permitted exactly one spawn attempt, so a
+    // never-fetched catalog stays a recovery path instead of needing a
+    // gateway restart (CodeRabbit, PR #364).
     #[tokio::test]
-    async fn catalog_lane_restart_loop_is_latched_and_typed() {
+    async fn catalog_lane_restart_loop_is_bounded_and_recovery_is_reachable() {
         let launcher = FakeLauncher::new();
         let probe = never_ready_probe();
         let clock = FakeClock::new();
@@ -5853,21 +5878,39 @@ mod tests {
         let launches_after_first = launcher.launches().len();
         assert_eq!(launches_after_first, 1);
 
-        // The second probe hits the latched gate: typed flushing with the
-        // honest cooldown budget, an explicit latch note in the message,
-        // and no spawn.
-        let error = adapter.list_tools().await.expect_err("latched refusal");
+        // Inside the cooldown window the probe is refused without spawning:
+        // typed flushing with the honest cooldown budget.
+        let error = adapter.list_tools().await.expect_err("window refusal");
         assert!(error.message.contains("restart loop"), "{error:?}");
-        assert!(error.message.contains("catalog probe latched"), "{error:?}");
         let typed = error.typed.expect("typed flushing envelope");
         assert_eq!(typed.kind, crate::error::ErrorKind::WorkspaceFlushing);
         // cooldown = ready(0.05) + TERMINATE_GRACE(5) + 5 = 10.05s
         assert_eq!(typed.retry_after_ms, Some(10_050));
         assert_eq!(launcher.launches().len(), launches_after_first);
 
-        // The tool-call lane keeps the #353 conjunction: after the cooldown
-        // expires it is permitted exactly one attempt, even while the
-        // catalog lane stays latched out of it.
+        // After the cooldown the probe lane gets its one permitted attempt
+        // — the recovery path the cold catalog needs — and its failure
+        // re-arms the window for both lanes.
+        clock.advance(11.0);
+        let error = adapter
+            .list_tools()
+            .await
+            .expect_err("post-cooldown attempt");
+        assert!(
+            error.message.contains("did not answer MCP initialize"),
+            "{error:?}"
+        );
+        assert_eq!(
+            launcher.launches().len(),
+            launches_after_first + 1,
+            "the probe must reach the post-cooldown spawn attempt"
+        );
+        let error = adapter.list_tools().await.expect_err("re-armed window");
+        assert!(error.message.contains("restart loop"), "{error:?}");
+        assert_eq!(launcher.launches().len(), launches_after_first + 1);
+
+        // The tool-call lane keeps the #353 conjunction: it is also
+        // permitted exactly one attempt after the next cooldown expiry.
         clock.advance(11.0);
         let budget = CallWaitBudget::new(Duration::from_secs(60), Duration::from_millis(50));
         match supervisor
@@ -5877,11 +5920,122 @@ mod tests {
             Err(SupervisorError::NotReady) => {}
             other => panic!("expected the post-cooldown attempt, got {other:?}"),
         }
-        assert_eq!(launcher.launches().len(), launches_after_first + 1);
-        // ...and the probe lane never consumed that attempt.
-        let error = adapter.list_tools().await.expect_err("still latched");
-        assert!(error.message.contains("restart loop"), "{error:?}");
-        assert_eq!(launcher.launches().len(), launches_after_first + 1);
+        assert_eq!(launcher.launches().len(), launches_after_first + 2);
+    }
+
+    // Issue #363 + CodeRabbit PR #364: a young death observed in one call
+    // must keep the accounting when a LATER call's replacement spawns
+    // cleanly — the young-death marker survives removal paths and call
+    // boundaries, so an armed cycle cannot be erased by a clean respawn
+    // that never observed the death.
+    #[tokio::test]
+    async fn a_clean_replacement_across_calls_keeps_the_cycle_counted() {
+        let launcher = FakeLauncher::new();
+        launcher.set_die_after_ms(50);
+        let probe = alive_probe();
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.restart_loop_threshold = 5;
+        let supervisor = Arc::new(supervised(
+            &settings,
+            Arc::clone(&launcher),
+            Arc::clone(&probe),
+            Arc::clone(&clock),
+        ));
+        let budget = CallWaitBudget::new(Duration::from_secs(60), Duration::from_millis(50));
+
+        supervisor
+            .ensure_with_budget("/workspace", Some(&budget))
+            .await
+            .expect("first start");
+        tokio::time::sleep(Duration::from_millis(80)).await; // dies young
+
+        // The observing call counts the young death and its replacement
+        // start fails readiness — no insert, so nothing can clear.
+        probe.alive.store(false, Ordering::SeqCst);
+        match supervisor
+            .ensure_with_budget("/workspace", Some(&budget))
+            .await
+        {
+            Err(SupervisorError::NotReady) => {}
+            other => panic!("expected NotReady, got {other:?}"),
+        }
+
+        // The NEXT call spawns cleanly. Without the marker, this insert
+        // would erase the accumulated cycle; with it, the accounting
+        // persists across the call boundary.
+        probe.alive.store(true, Ordering::SeqCst);
+        supervisor
+            .ensure_with_budget("/workspace", Some(&budget))
+            .await
+            .expect("clean replacement");
+        let key = normalize_path(Path::new("/workspace"))
+            .to_string_lossy()
+            .into_owned();
+        let state = supervisor.state.lock().await;
+        assert_eq!(
+            state.failed_starts.get(&key).copied(),
+            Some(2),
+            "the young death and the failed replacement both persist"
+        );
+        drop(state);
+    }
+
+    // Issue #363 + CodeRabbit PR #364: an entry that survives past the
+    // restart-loop window has proven itself — its eventual death is normal
+    // lifecycle and clears the accounting, not a failed start.
+    #[tokio::test]
+    async fn a_proven_entry_clears_the_young_death_marker() {
+        let launcher = FakeLauncher::new();
+        let probe = alive_probe();
+        let clock = FakeClock::new();
+        let settings = spec(&["serena", "--port", "{port}"]);
+        let supervisor = Arc::new(supervised(
+            &settings,
+            Arc::clone(&launcher),
+            probe,
+            Arc::clone(&clock),
+        ));
+        let budget = CallWaitBudget::new(Duration::from_secs(60), Duration::from_millis(50));
+        let key = normalize_path(Path::new("/workspace"))
+            .to_string_lossy()
+            .into_owned();
+
+        supervisor
+            .ensure_with_budget("/workspace", Some(&budget))
+            .await
+            .expect("first start");
+        launcher.kill_latest(); // young death
+        supervisor
+            .ensure_with_budget("/workspace", Some(&budget))
+            .await
+            .expect("replacement");
+        {
+            let state = supervisor.state.lock().await;
+            assert_eq!(
+                state.failed_starts.get(&key).copied(),
+                Some(1),
+                "the young death is counted and the insert suppressed"
+            );
+        }
+
+        // The replacement survives past the window: the next budgeted call
+        // clears the marker (proven), and a later death of this now-aged
+        // entry is normal lifecycle whose replacement clears everything.
+        clock.advance(12.0);
+        supervisor
+            .ensure_with_budget("/workspace", Some(&budget))
+            .await
+            .expect("warm serve clears the marker");
+        launcher.kill_latest(); // established death
+        supervisor
+            .ensure_with_budget("/workspace", Some(&budget))
+            .await
+            .expect("replacement after an established death");
+        let state = supervisor.state.lock().await;
+        assert!(!state.failed_starts.contains_key(&key));
+        assert!(!state.restart_loop_until.contains_key(&key));
+        assert!(!state.young_death_at.contains_key(&key));
     }
 
     // Issue #363 cell (c): a start-then-die cycle arms the restart loop —

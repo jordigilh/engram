@@ -488,8 +488,16 @@ describe("helpers", () => {
       },
       link: async (from: string, to: string) => {
         const file = files.get(from)
-        if (!file) throw new Error(`ENOENT ${from}`)
-        if (files.has(to)) throw new Error("EEXIST")
+        if (!file) {
+          const missing = new Error(`ENOENT ${from}`)
+          ;(missing as NodeJS.ErrnoException).code = "ENOENT"
+          throw missing
+        }
+        if (files.has(to)) {
+          const exists = new Error(`EEXIST ${to}`)
+          ;(exists as NodeJS.ErrnoException).code = "EEXIST"
+          throw exists
+        }
         files.set(to, file)
         events.push(`link ${from} -> ${to}`)
       },
@@ -679,6 +687,32 @@ describe("helpers", () => {
       expect(won).toBe(false)
       expect(ops.files.get(lockPath)?.content).toBe(replacement)
       expect(ops.files.has(`${lockPath}.stale-${process.pid}`)).toBe(false)
+    })
+
+    test("an unexpected link failure retains the captured lock and fails the recovery", async () => {
+      const clock = { now: 10_000 }
+      const ops = scriptedOps(new Map([[lockPath, { content: staleRecord, mtimeMs: 9_999 }]]), clock)
+      // link() fails with a NON-EEXIST error (hardlink-incapable
+      // filesystem) while lockPath is empty: the captured holder's record
+      // must be RETAINED — destroying it would leave the holder with no
+      // lock and no successor either — and the takeover must fail.
+      const logs: string[] = []
+      ops.link = async () => {
+        const eperm = new Error("EPERM link")
+        ;(eperm as NodeJS.ErrnoException).code = "EPERM"
+        throw eperm
+      }
+      const won = await takeOverStaleLock({
+        lockPath,
+        expectedRaw: staleRecord,
+        staleMs: 1_000,
+        newRecord,
+        ops,
+        log: (message) => logs.push(message),
+      })
+      expect(won).toBe(false)
+      expect(ops.files.has(`${lockPath}.stale-${process.pid}`)).toBe(true)
+      expect(logs.some((line) => line.includes("could not restore captured lock"))).toBe(true)
     })
   })
   test("parseTrashEntryAgeMs", () => {

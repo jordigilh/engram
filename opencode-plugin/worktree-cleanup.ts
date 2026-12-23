@@ -545,15 +545,20 @@ export async function takeOverStaleLock(input: LockTakeoverInput): Promise<boole
     // already won; staleness was verified before it.
   }
   if (restore) {
-    // Atomic non-overwriting restore. link() fails with EEXIST when a
-    // successor's exclusive lock already occupies lockPath, so a lock
-    // created between the capture and this restore is never clobbered —
-    // the check-then-rename window is closed by construction. The
-    // successor's lock stands; the captured copy is dropped.
     try {
       await ops.link(stalePath, lockPath)
-    } catch {
-      /* lockPath occupied (or the copy vanished): the successor's lock stands */
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+        // Unexpected failure (hardlink-incapable filesystem, vanished copy):
+        // retain the captured file — the displaced holder's record must not
+        // be destroyed while lockPath is empty — and report failed recovery.
+        const message = error instanceof Error ? error.message : String(error)
+        ;(input.log || (() => {}))(
+          `[engram-plugin] worktree-cleanup could not restore captured lock ${stalePath}: ${message}`,
+        )
+        return false
+      }
+      /* lockPath occupied by a successor: the successor's lock stands */
     }
     // Best effort, but observable: leftover sidecar debris is swept by the
     // next acquireLock; a silent failure here must not hide EPERM/EACCES.
@@ -1000,18 +1005,26 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     }
     const record: LockRecord = { pid: process.pid, startedAt: await readProcessStart(process.pid, runPs).catch(() => undefined) || "" }
     const write = async () => writeFile(lockPath, `${JSON.stringify(record)}\n`, { flag: "wx" })
-    // Atomic non-overwriting restore for a captured lock file we must put
-    // back: link() fails with EEXIST when a successor's exclusive lock
-    // already occupies lockPath, so a lock created between the capture and
-    // the restore is never clobbered; the captured copy is dropped.
+    // Non-overwriting restore for a captured lock file we must put back:
+    // link() fails with EEXIST when a successor's exclusive lock already
+    // occupies lockPath (never clobbering it). Only a confirmed EEXIST
+    // discards the captured copy; any other failure RETAINS it — the
+    // displaced holder's record must not be destroyed while lockPath is
+    // empty — and is logged. Leftover sidecar debris is swept by the next
+    // acquireLock.
     const restoreCapturedLock = async (capturedPath: string): Promise<void> => {
       try {
         await link(capturedPath, lockPath)
-      } catch {
-        /* lockPath occupied (or the copy vanished): the successor's lock stands */
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+          const message = error instanceof Error ? error.message : String(error)
+          log(`[engram-plugin] worktree-cleanup could not restore captured lock ${capturedPath}: ${message}`)
+          return
+        }
+        /* lockPath occupied by a successor: the successor's lock stands */
       }
-      // Best effort, but observable: leftover sidecar debris is swept by the
-      // next acquireLock; a silent failure here must not hide EPERM/EACCES.
+      // Best effort, but observable: a silent failure here must not hide
+      // EPERM/EACCES.
       await rm(capturedPath, { force: true }).catch((error: unknown) => {
         const message = error instanceof Error ? error.message : String(error)
         log(`[engram-plugin] worktree-cleanup could not remove captured lock copy ${capturedPath}: ${message}`)

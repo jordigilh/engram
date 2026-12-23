@@ -105,11 +105,10 @@ async function detectBranch(directory: string): Promise<string | undefined> {
 
 // Remotes cannot change within one plugin process; memoized so the
 // canonical remotes are detected once even though both the MCP identity
-// resolution and the cleanup wiring need them. Growth is bounded by the
-// number of distinct checkout directories the process sets up in (one small
-// entry per worktree setup); a long-lived server churning through ephemeral
-// worktrees accumulates proportionally to its setup count, which stays
-// small relative to the process's session count.
+// resolution and the cleanup wiring need them. Only SUCCESSFUL detections
+// are cached: a transient git failure returns [] without caching, so the
+// next caller retries. Growth is bounded by the number of distinct checkout
+// directories the process sets up in.
 const remotesCache = new Map<string, Promise<string[]>>()
 function detectRemotes(directory: string): Promise<string[]> {
   let cached = remotesCache.get(directory)
@@ -123,6 +122,8 @@ function detectRemotes(directory: string): Promise<string[]> {
           .map((line: string) => line.trim().split(/\s+/)[1])
           .filter(Boolean)
       } catch {
+        // Transient failure: do not cache; the next caller retries.
+        remotesCache.delete(directory)
         return []
       }
     })()
@@ -531,19 +532,17 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
   // instance evaluates, so sibling sessions never race a second evaluator.
   // Report-only unless the deployment policy sets apply: true.
   const cleanupPolicy = options.worktreeCleanup || {}
-  // Cheap pre-check: without any opt-in surface, skip the remote-detection
-  // subprocess entirely — cleanupEnabled can never become true.
-  const cleanupPossible =
-    cleanupPolicy.enabled !== false &&
-    (cleanupPolicy.enabled === true || (cleanupPolicy.projects?.length ?? 0) > 0)
   // The evaluator is created when ANY route this repository's branches can
   // resolve to opted in — not just this project's own route. This includes
-  // branch routes defined at the top level AND inside repository mappings
-  // (resolveRepositoryOptions merges a mapping's own branchRoutes): an
-  // opted-in route target must never silently lack an evaluator, and the
-  // per-candidate route gate keeps every non-opted branch's worktrees.
+  // branch routes defined at the top level and the repository-mapped
+  // default project. Note: top-level branchRoutes SHADOW a repository
+  // mapping's own branchRoutes (resolveRepositoryOptions replaces the
+  // mapped routes when top-level routes exist), so collecting from both is
+  // exactly consistent with what resolveBranchRouteProject can resolve.
+  // detectRemotes is memoized and resolveEngramState already ran it for
+  // this directory, so it costs nothing here.
   const routeBasename = repositoryDirectoryBasename(canonicalDirectory)
-  const routeRemotes = cleanupPossible ? await detectRemotes(canonicalDirectory) : []
+  const routeRemotes = await detectRemotes(canonicalDirectory)
   const routeResolvedOptions = resolveRepositoryOptions(routeBasename, routeRemotes, options)
   const cleanupRouteTargets = new Set<string>([identity.project, canonicalIdentity.project])
   // The repository-mapped default project: candidate branches without a

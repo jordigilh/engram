@@ -15,12 +15,14 @@ import {
   createWorktreeCleaner,
   decideWorktreeRemoval,
   isPathInside,
+  legacyLockFilename,
   parseGitHubSlug,
   parseIssueOrPrNumber,
   parseLockRecord,
   parsePorcelainZ,
   parseTrashEntryAgeMs,
   parseWorktreeList,
+  removeOwnRecordAt,
   scanSessionStores,
   shouldCleanupWorktrees,
   shouldStealLock,
@@ -1216,6 +1218,144 @@ describe("helpers", () => {
       expect(handle.held).toBe(false)
       // The foreign replacement was restored at the legacy path.
       expect(ops.files.get(legacyPath)?.content).toBe(`${JSON.stringify({ pid: 777, startedAt: "replacement" })}\n`)
+    })
+
+    test("a non-EEXIST restore failure RETAINS the captured copy", async () => {
+      // removeOwnRecordAt: our record at the target is captured by the
+      // rename, a successor's record replaces the claim content mid-window,
+      // and link() fails EPERM (e.g. a no-hardlink filesystem). Only EEXIST
+      // may discard the claim; any other failure retains the captured copy
+      // so the record is never destroyed without a successor either.
+      const ownRecord = `${JSON.stringify({ pid: 111, startedAt: "start-a", nonce: "aaaa" })}\n`
+      const foreignRecord = `${JSON.stringify({ pid: 999, startedAt: "foreign" })}\n`
+      const files = new Map<string, { content?: string; mtimeMs: number }>([
+        ["/locks/target.lock", { content: ownRecord, mtimeMs: 9_999 }],
+      ])
+      const events: string[] = []
+      await removeOwnRecordAt({
+        target: "/locks/target.lock",
+        claimPath: "/locks/claim.lock",
+        pid: 111,
+        startedAt: "start-a",
+        nonce: "aaaa",
+        ops: {
+          // The rename captures our record; a successor's fresh record
+          // replaces the claim content before the sidecar re-read.
+          rename: async (from: string, to: string) => {
+            files.delete(from)
+            files.set(to, { content: foreignRecord, mtimeMs: 9_999 })
+          },
+          readFile: async (target: string) => {
+            const file = files.get(target)
+            if (!file) {
+              const missing = new Error("ENOENT")
+              ;(missing as NodeJS.ErrnoException).code = "ENOENT"
+              throw missing
+            }
+            return file.content ?? ""
+          },
+          rm: async (target: string) => {
+            files.delete(target)
+            events.push(`rm ${target}`)
+          },
+          link: async () => {
+            const perm = new Error("EPERM")
+            ;(perm as NodeJS.ErrnoException).code = "EPERM"
+            throw perm
+          },
+        },
+      })
+      // The captured foreign copy is RETAINED (not deleted), and the
+      // failure is observable.
+      expect(files.has("/locks/claim.lock")).toBe(true)
+      expect(events).toEqual([])
+    })
+
+    test("an EEXIST restore discards the claim (a successor's lock stands)", async () => {
+      const ownRecord = `${JSON.stringify({ pid: 111, startedAt: "start-a", nonce: "aaaa" })}\n`
+      const foreignRecord = `${JSON.stringify({ pid: 999, startedAt: "foreign" })}\n`
+      const files = new Map<string, { content?: string; mtimeMs: number }>([
+        ["/locks/target.lock", { content: ownRecord, mtimeMs: 9_999 }],
+      ])
+      const events: string[] = []
+      await removeOwnRecordAt({
+        target: "/locks/target.lock",
+        claimPath: "/locks/claim.lock",
+        pid: 111,
+        startedAt: "start-a",
+        nonce: "aaaa",
+        ops: {
+          rename: async (from: string, to: string) => {
+            files.delete(from)
+            files.set(to, { content: foreignRecord, mtimeMs: 9_999 })
+          },
+          readFile: async (target: string) => {
+            const file = files.get(target)
+            if (!file) {
+              const missing = new Error("ENOENT")
+              ;(missing as NodeJS.ErrnoException).code = "ENOENT"
+              throw missing
+            }
+            return file.content ?? ""
+          },
+          rm: async (target: string) => {
+            files.delete(target)
+            events.push(`rm ${target}`)
+          },
+          link: async () => {
+            const exists = new Error("EEXIST")
+            ;(exists as NodeJS.ErrnoException).code = "EEXIST"
+            throw exists
+          },
+        },
+      })
+      // EEXIST: the successor at the target stands; the claim is dropped.
+      expect(files.has("/locks/claim.lock")).toBe(false)
+      expect(events).toEqual(["rm /locks/claim.lock"])
+    })
+
+    test("a transient stat failure classifies a lock entry as a contender (backs off)", async () => {
+      // EIO on stat must NOT be treated as a vanished entry: the acquire
+      // backs off instead of touching what may be a live holder.
+      const foreignEntry = `${entriesDir}/333-y-eeee.lock`
+      const ops = genOps(new Map([[foreignEntry, { content: `${JSON.stringify({ pid: 333, startedAt: "start-d" })}\n`, mtimeMs: 9_999 }]]))
+      const realStat = ops.stat
+      ops.stat = async (target: string) => {
+        if (target === foreignEntry) {
+          const io = new Error("EIO")
+          ;(io as NodeJS.ErrnoException).code = "EIO"
+          throw io
+        }
+        return realStat(target)
+      }
+      const handle = await acquireGenerationsLock({ entriesDir, legacyPath, record: recordB, staleMs: 1_000, ops })
+      expect(handle.held).toBe(false)
+      // The entry was never touched.
+      expect(ops.files.has(foreignEntry)).toBe(true)
+    })
+
+    test("a transient readFile failure classifies a lock entry as a contender (backs off)", async () => {
+      // EIO on readFile must NOT route to the malformed capture path: the
+      // entry is STALE (pre-fix would sweep-malformed it and DESTROY it);
+      // post-fix it stays a contender and the acquire backs off instead of
+      // touching a record we simply could not read.
+      const foreignEntry = `${entriesDir}/333-y-eeee.lock`
+      const ops = genOps(
+        new Map([[foreignEntry, { content: `${JSON.stringify({ pid: 333, startedAt: "start-d" })}\n`, mtimeMs: 0 }]]),
+        { alive: (pid) => (pid === 333 ? "live" : "dead"), starts: { 333: "start-d" } },
+      )
+      const realRead = ops.readFile
+      ops.readFile = async (target: string) => {
+        if (target === foreignEntry) {
+          const io = new Error("EIO")
+          ;(io as NodeJS.ErrnoException).code = "EIO"
+          throw io
+        }
+        return realRead(target)
+      }
+      const handle = await acquireGenerationsLock({ entriesDir, legacyPath, record: recordB, staleMs: 1_000, ops })
+      expect(handle.held).toBe(false)
+      expect(ops.files.has(foreignEntry)).toBe(true)
     })
 
     test("a stale legacy record with an unusable pid is swept, not held forever", async () => {
@@ -2670,13 +2810,16 @@ describe("worktree cleaner lifecycle", () => {
     expect(files.has(`${prefix}${process.ppid}.eeee`)).toBe(true)
   })
 
-  test("a previous same-PID incarnation's key is pruned once its entries age out", async () => {
+  test("a sibling generation's fresh write survives the scan (same-PID keys never pruned)", async () => {
     const prefix = "store."
     const now = Date.now()
     const windowMs = 1000
-    // Our PID, but a PREVIOUS generation with aged entries: the current
-    // incarnation writes only its own generation key, so the old key is
-    // prunable debris. The current generation's key is never pruned.
+    // Our PID, a PREVIOUS generation with an aged SCAN SNAPSHOT. The
+    // same-PID prune branch fails CLOSED without an isGenerationLive
+    // callback: the key is never queued no matter how aged the re-read
+    // looks; a sibling setup's fresh write landing after the re-read
+    // therefore survives (pre-fix code queued and removed exactly this
+    // key on the generation mismatch alone).
     const agedOldGen = { ses: { directory: "/wt", updatedAtMs: now - 3 * windowMs, observedAtMs: now - 3 * windowMs } }
     const freshOwnGen = { ses: { directory: "/wt2", updatedAtMs: now - 10, observedAtMs: now - 10 } }
     const files = new Map<string, unknown>([
@@ -2694,6 +2837,9 @@ describe("worktree cleaner lifecycle", () => {
         removed.push(key)
         files.delete(key)
       },
+      // The re-read sees the same AGED snapshot the scan did (the
+      // coordinated-deletion re-read cannot distinguish this from a key
+      // whose writer vanished microseconds ago).
       get: async (key: string) => files.get(key),
     }
     const stores = await scanSessionStores({
@@ -2704,16 +2850,17 @@ describe("worktree cleaner lifecycle", () => {
       recencyWindowMs: windowMs,
       graceMultiplier: 2,
       storage,
-      // No live setup owns gen-old: it is a dead prior incarnation.
-      isGenerationLive: (generation) => generation === "gen-now",
+      // NO isGenerationLive callback: without positive proof the generation
+      // is dead, the branch fails closed — a mismatched generation alone
+      // must never prune (the sibling's fresh write can race the remove).
     })
     expect(stores).toHaveLength(2)
-    expect(removed).toEqual([`${prefix}${process.pid}.gen-old.hash1`])
+    expect(removed).toEqual([])
+    expect(files.has(`${prefix}${process.pid}.gen-old.hash1`)).toBe(true)
     expect(files.has(`${prefix}${process.pid}.gen-now.hash2`)).toBe(true)
   })
 
-  test("a same-PID sibling setup's key is never pruned, even fully aged", async () => {
-    // Sibling setups in ONE process share the pid and the prefix but not
+  test("a same-PID sibling setup's key is never pruned, even fully aged", async () => {    // Sibling setups in ONE process share the pid and the prefix but not
     // the generation: a different generation is NOT enough to prove death.
     const prefix = "store."
     const now = Date.now()
@@ -2755,6 +2902,47 @@ describe("worktree cleaner lifecycle", () => {
     })
     expect(stores2).toHaveLength(1)
     expect(removed).toEqual([])
+  })
+
+  test("a truncated same-PID key without a generation segment is never pruned", async () => {
+    // Corrupted/truncated keys under the prefix (no <gen>.<hash> tail, or
+    // an empty generation segment) carry no generation evidence: treating
+    // absence as "different generation" would prune a key whose writer may
+    // still be live — the well-formedness guard keeps them.
+    const prefix = "store."
+    const now = Date.now()
+    const windowMs = 1000
+    const aged = { ses: { directory: "/wt", updatedAtMs: now - 3 * windowMs, observedAtMs: now - 3 * windowMs } }
+    const files = new Map<string, unknown>([
+      [`${prefix}${process.pid}`, { ...aged }],
+      [`${prefix}${process.pid}.`, { ...aged }],
+    ])
+    const removed: string[] = []
+    const storage = {
+      scan: async (options: { prefix: string; after?: string; limit: number }) => ({
+        entries: [...files.entries()]
+          .filter(([key]) => key.startsWith(options.prefix))
+          .map(([key, value]) => ({ key, value })),
+      }),
+      remove: async (key: string) => {
+        removed.push(key)
+        files.delete(key)
+      },
+      get: async (key: string) => files.get(key),
+    }
+    await scanSessionStores({
+      prefix,
+      ownPid: process.pid,
+      ownGeneration: "gen-now",
+      now: () => now,
+      recencyWindowMs: windowMs,
+      storage,
+      // Even WITH a callback reporting no live generation, a malformed key
+      // has no generation to probe: it is retained.
+      isGenerationLive: () => false,
+    })
+    expect(removed).toEqual([])
+    expect(files.size).toBe(2)
   })
 
   test("scanSessionStores fails the refresh when the page cap truncates the scan", async () => {
@@ -2888,6 +3076,223 @@ describe("worktree cleaner lifecycle", () => {
     expect(harness.logs.some((line) => line.includes("live session appeared during confirmation"))).toBe(true)
   })
 
+  test("a session observed during the removal-cleanliness check blocks the removal", async () => {
+    // The cleanliness operation (git status + cache deletion) is another
+    // await window AFTER the final liveness boundary; a session landing
+    // there must block the removal (the post-cleanliness recheck).
+    const dir = await harness.makeWorktree("399-midclean", "399-mid-cleanliness-session")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    // Non-ignored plugin-owned cache dirt forces the cleanliness operation
+    // to run its cache-deletion path (the longest await window).
+    await mkdir(path.join(dir, ".zvec-grep"), { recursive: true })
+    await writeFile(path.join(dir, ".zvec-grep", "manifest.json"), "{}\n")
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "399-mid-cleanliness-session", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "399", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 399 }))
+    let cleanerRef: ReturnType<typeof createWorktreeCleaner> | undefined
+    let cleanStatusCalls = 0
+    harness.sessionInfos.set("ses_midclean", { directory: dir, updatedAtMs: Date.now() })
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true },
+      {
+        runGit: async (args, cwd) => {
+          // The 6-arg status form is isRemovalClean's; gitIsDirty's carries
+          // environment exclusions. Call #1 is the report-only
+          // (cleanCaches=false) check inside confirmation; #2/#3 are the
+          // final (cleanCaches=true) operation — observe the live session
+          // there, AFTER the final liveness boundary.
+          if (args[0] === "status" && args.length === 6 && cwd === dir) {
+            cleanStatusCalls += 1
+            if (cleanStatusCalls >= 2) {
+              await cleanerRef?.observeSession("ses_midclean", { immediate: true })
+            }
+          }
+          return execGit(args, cwd ?? harness.canonical)
+        },
+      },
+    )
+    cleanerRef = cleaner
+    await cleaner.evaluate("test-mid-cleanliness")
+    cleaner.dispose()
+    expect(await pathExists(dir)).toBe(true)
+    expect(
+      harness.logs.some((line) =>
+        line.includes("a live session appeared during the removal-cleanliness check"),
+      ),
+    ).toBe(true)
+  }, 30_000)
+
+  test("a session-store refresh failure after the cleanliness check keeps the worktree", async () => {
+    // The post-cleanliness recheck must fail CLOSED: a sibling's persisted
+    // observation landing during the cleanliness window is invisible when
+    // the recheck merge fails, so nothing is destroyed on stale evidence —
+    // exactly like the removal-boundary merge.
+    const dir = await harness.makeWorktree("400-mergefail", "400-recheck-merge-failure")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "400-recheck-merge-failure", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "400", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 400 }))
+    let inFinalCleanliness = false
+    let cleanStatusCalls = 0
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true },
+      {
+        // The recheck merge (inside the final cleanliness operation, the
+        // second 6-arg status call) throws; every earlier merge succeeds.
+        loadSessionStores: async () => {
+          if (inFinalCleanliness) throw new Error("storage unavailable")
+          return []
+        },
+        runGit: async (args, cwd) => {
+          if (args[0] === "status" && args.length === 6 && cwd === dir) {
+            cleanStatusCalls += 1
+            if (cleanStatusCalls >= 2) inFinalCleanliness = true
+          }
+          return execGit(args, cwd ?? harness.canonical)
+        },
+      },
+    )
+    await cleaner.evaluate("test-recheck-merge-failure")
+    cleaner.dispose()
+    expect(await pathExists(dir)).toBe(true)
+    expect(
+      harness.logs.some((line) =>
+        line.includes("session-store refresh failed after the removal-cleanliness check"),
+      ),
+    ).toBe(true)
+  }, 30_000)
+
+  test("disposal during the removal-cleanliness window aborts the removal", async () => {
+    const dir = await harness.makeWorktree("401-dispose-tail", "401-dispose-tail-window")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "401-dispose-tail-window", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "401", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 401 }))
+    let cleanerRef: ReturnType<typeof createWorktreeCleaner> | undefined
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true },
+      {
+        runGit: async (args, cwd) => {
+          // Dispose lands INSIDE the final cleanliness operation (the
+          // longest await window), after the last pre-existing disposed
+          // check — only the post-recheck re-check can abort the removal.
+          if (args[0] === "status" && args.length === 6 && cwd === dir) {
+            cleanerRef?.dispose()
+          }
+          return execGit(args, cwd ?? harness.canonical)
+        },
+      },
+    )
+    cleanerRef = cleaner
+    await cleaner.evaluate("test-dispose-tail")
+    expect(await pathExists(dir)).toBe(true)
+    expect(harness.logs.some((line) => line.includes(`removed worktree ${dir}`))).toBe(false)
+  }, 30_000)
+
+  test("dispose awaits an in-flight evaluation before resolving", async () => {
+    const dir = await harness.makeWorktree("402-dispose-wait", "402-dispose-waits-for-evaluate")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "402-dispose-waits-for-evaluate", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "402", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 402 }))
+    let hooked = false
+    let releaseEvaluation: () => void = () => {}
+    const gate = new Promise<void>((resolve) => {
+      releaseEvaluation = resolve
+    })
+    let signalEntered: () => void = () => {}
+    const entered = new Promise<void>((resolve) => {
+      signalEntered = resolve
+    })
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: false },
+      {
+        runGh: async (args) => {
+          if (!hooked && args.includes("402-dispose-waits-for-evaluate")) {
+            hooked = true
+            signalEntered()
+            // Hold the evaluation mid-decision while dispose is called from
+            // OUTSIDE (teardown semantics, not the self-dispose path).
+            await gate
+          }
+          return harness.runGh(args)
+        },
+      },
+    )
+    const order: string[] = []
+    const evaluation = cleaner.evaluate("test-dispose-wait")
+    void evaluation.then(() => order.push("evaluation-done"))
+    await entered
+    const disposePromise = cleaner.dispose()
+    void disposePromise.then(() => order.push("dispose-done"))
+    releaseEvaluation()
+    await Promise.all([evaluation, disposePromise])
+    // dispose resolves only after the evaluation it owns has unwound; the
+    // pre-fix dispose resolved immediately while the evaluation was still
+    // mid-flight.
+    expect(order.indexOf("evaluation-done")).toBeLessThan(order.indexOf("dispose-done"))
+    expect(await pathExists(dir)).toBe(true)
+  }, 30_000)
+
+  test("a queued trigger does not run a second evaluation inside the minimum interval", async () => {
+    const dir = await harness.makeWorktree("403-interval", "403-interval-recheck")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "403-interval-recheck", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "403", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 403 }))
+    let cleanerRef: ReturnType<typeof createWorktreeCleaner> | undefined
+    let listCalls = 0
+    let second: Promise<void> | undefined
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: false },
+      {
+        minEvaluationIntervalMs: 10_000,
+        runGit: async (args, cwd) => {
+          if (args[0] === "worktree" && args[1] === "list" && cwd === harness.canonical) {
+            listCalls += 1
+            if (listCalls === 1) {
+              // Fire the second trigger mid-viability, BEFORE the first
+              // evaluation stamps the interval marker: its pre-check passes
+              // against the stale marker and it queues on the instance
+              // mutex. The post-lock interval re-check must skip it
+              // instead of running a full duplicate evaluation
+              // (observable as a second worktree-list enumeration).
+              second = cleanerRef?.evaluate("second-trigger")
+            }
+          }
+          return execGit(args, cwd ?? harness.canonical)
+        },
+      },
+    )
+    cleanerRef = cleaner
+    await cleaner.evaluate("first-trigger")
+    await second
+    cleaner.dispose()
+    expect(listCalls).toBe(1)
+  }, 30_000)
+
+  test("session.moved bypasses the per-session throttle and updates the directory", async () => {
+    const clock = Date.now()
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true },
+      { now: () => clock },
+    )
+    const stored = () => harness.storedSessions as Record<string, { directory: string }>
+    // First observation at the OLD directory (persisted immediately: the
+    // debounce window is empty on a fresh cleaner).
+    harness.sessionInfos.set("ses_move", { directory: "/wt/old-location", updatedAtMs: clock })
+    await cleaner.observeSession("ses_move")
+    expect(stored()["ses_move"]?.directory).toBe("/wt/old-location")
+    // Control: a plain high-frequency event INSIDE the throttle window is
+    // swallowed — the index keeps the old directory.
+    harness.sessionInfos.set("ses_move", { directory: "/wt/other", updatedAtMs: clock })
+    await cleaner.observeSession("ses_move")
+    expect(stored()["ses_move"]?.directory).toBe("/wt/old-location")
+    // The session moves: the wiring passes immediate for session.moved, so
+    // a swallowed event can never leave the index at the OLD directory and
+    // strip the destination's liveness protection.
+    harness.sessionInfos.set("ses_move", { directory: "/wt/new-location", updatedAtMs: clock })
+    await cleaner.observeSession("ses_move", { immediate: true })
+    cleaner.dispose()
+    // The stored map (what the evaluator would merge) shows the DESTINATION.
+    expect(stored()["ses_move"]?.directory).toBe("/wt/new-location")
+  }, 30_000)
+
   test("a sibling instance's mid-confirmation observation keeps the worktree", async () => {
     const dir = await harness.makeWorktree("389-sibling", "389-sibling-observation")
     const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
@@ -2996,6 +3401,64 @@ describe("worktree cleaner lifecycle", () => {
     expect(harness.logs.some((line) => line.includes("stole stale lock"))).toBe(false)
     expect(harness.logs.some((line) => line.includes("lock held by live pid"))).toBe(true)
   })
+
+  test("legacy-form lock: the reconstructed filename is pinned to revision 49df4b9's construction", async () => {
+    // A literal expected filename: if the helper's sanitize regex, anchor
+    // cap, or hash cap ever drifts, this build silently stops finding a
+    // live old-form holder's lock — coordination fails OPEN in the
+    // dangerous direction, so the contract is pinned byte-for-byte.
+    expect(legacyLockFilename("engram")).toBe("engram-450dcf23e621ff10.lock")
+    // Long/odd anchors sanitize to the bounded prefix with the same hash:
+    expect(legacyLockFilename("https://github.com/jordigilh/engram.git")).toBe(
+      "https---github-com-jordigilh-engram-git-dc38b4060447ff58.lock",
+    )
+  })
+
+  test("legacy-form lock: a live old-form holder blocks the evaluation", async () => {
+    // The pre-generations filename form (<sanitized-anchor>-<hash>.lock)
+    // cannot see the new tombstone; the NEW build defers to its holder.
+    const dir = await harness.makeWorktree("397-oldform", "397-old-form-holder")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "397-old-form-holder", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "397", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 397 }))
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    const oldFormPath = path.join(
+      harness.lockDir,
+      legacyLockFilename("engram"),
+    )
+    const { execFileSync: ps } = await import("node:child_process")
+    const startedAt = ps("ps", ["-o", "lstart=", "-p", String(process.pid)], { encoding: "utf8" }).trim()
+    await writeFile(oldFormPath, `${JSON.stringify({ pid: process.pid, startedAt })}\n`)
+    await cleaner.evaluate("test-old-form-live")
+    cleaner.dispose()
+    expect(await pathExists(dir)).toBe(true)
+    expect(
+      harness.logs.some((line) => line.includes("legacy-form lock held by live pid")),
+    ).toBe(true)
+    // The old-form holder's lock was never touched.
+    expect(await pathExists(oldFormPath)).toBe(true)
+    await rm(oldFormPath, { force: true })
+  }, 30_000)
+
+  test("legacy-form lock: a stale dead holder is capture-swept and the evaluation proceeds", async () => {
+    const dir = await harness.makeWorktree("398-oldform", "398-old-form-stale")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "398-old-form-stale", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "398", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 398 }))
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    const oldFormPath = path.join(
+      harness.lockDir,
+      legacyLockFilename("engram"),
+    )
+    await writeFile(oldFormPath, `${JSON.stringify({ pid: 999999, startedAt: "dead holder" })}\n`)
+    const old = new Date(Date.now() - 3600_000)
+    await utimes(oldFormPath, old, old)
+    await cleaner.evaluate("test-old-form-stale")
+    cleaner.dispose()
+    // The stale old-form lock was swept and the removal proceeded.
+    expect(await pathExists(oldFormPath)).toBe(false)
+    expect(await pathExists(dir)).toBe(false)
+  }, 30_000)
 
   test("lock: steals from a dead PID and proceeds", async () => {
     const dir = await harness.makeWorktree("373-lock", "373-lock-dead")

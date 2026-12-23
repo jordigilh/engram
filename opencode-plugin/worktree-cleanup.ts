@@ -705,8 +705,15 @@ export async function captureSweepStale(input: {
   const log = input.log || (() => {})
   try {
     await ops.rename(target, claimPath)
-  } catch {
-    return "vanished" // vanished or unrenamable: nothing to sweep
+  } catch (error) {
+    // ENOENT: nothing stands at the target — safe to proceed. Any other
+    // failure (EPERM/EACCES/EXDEV...) means the target STILL STANDS but
+    // could not be captured: fail closed so the caller backs off instead
+    // of treating an unsweepable live path as gone.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "vanished"
+    const message = error instanceof Error ? error.message : String(error)
+    log(`[engram-plugin] worktree-cleanup could not capture lock ${target}: ${message}`)
+    return "contender"
   }
   let stale = true
   try {
@@ -1117,12 +1124,7 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
           return { held: false }
         }
       } else {
-        let pidDead = false
-        try {
-          ops.kill(pid, 0)
-        } catch (error) {
-          pidDead = (error as NodeJS.ErrnoException).code === "ESRCH"
-        }
+        const pidDead = probeHolder(pid) === "dead"
         const recordedStart = typeof parsed.startedAt === "string" ? parsed.startedAt : ""
         const currentStart = await ops.ps(pid).catch(() => undefined)
         const startMismatch =
@@ -2775,7 +2777,16 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       tombstone.startedAt === ownRecord.startedAt &&
       tombstone.nonce === ownRecord.nonce
     ) {
-      await utimes(lockPath, stamp, stamp).catch(() => {})
+      // Refresh the tombstone's mtime. A persistent failure (EACCES, or the
+      // file renamed away by a concurrent pre-generations sweeper between
+      // the read and the utimes) would let the tombstone go stale and a
+      // pre-generations build steal it mid-evaluation — fail closed.
+      try {
+        await utimes(lockPath, stamp, stamp)
+      } catch {
+        log("[engram-plugin] worktree-cleanup aborted evaluation: could not refresh legacy lock tombstone")
+        return false
+      }
     } else if (tombstone === undefined) {
       // Rewrite the vanished tombstone. A failure (EEXIST means a foreign
       // holder appeared between the read and this write; anything else

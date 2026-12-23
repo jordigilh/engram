@@ -496,10 +496,13 @@ With `apply` false (the default) the evaluator only logs what it would
 remove; `apply: true` is the explicit flag that enables removal. Listing the
 route in `projects` opts the route in; `enabled: true` is a deployment-wide
 escape hatch matching the `worktreeIndex` precedent. Only the
-canonical checkout's plugin instance evaluates, guarded by a lockfile at
-`~/.engram/locks/worktree-cleanup-<project>.lock` that records the holder PID
-and process start time; a lock is stolen only when its mtime is stale and the
-holder is provably dead or PID-reused. Evaluations trigger on startup, on
+canonical checkout's plugin instance evaluates, guarded by a lock directory
+beside `~/.engram/locks/worktree-cleanup-<project>.lock` (the legacy single
+file is kept as a tombstone while held, so mixed-version deployments still
+back off): each holder owns an entry named for its PID, process start hash,
+and an instance nonce under `worktree-cleanup-<project>.d/`, and a contender
+sweeps an entry only when its holder is provably dead or PID-reused — a
+live or paused holder's entry is never touched. Evaluations trigger on startup, on
 `session.idle`/`worktree.updated` events (debounced), and on a periodic
 reconcile, so correctness never depends on cross-directory event routing.
 

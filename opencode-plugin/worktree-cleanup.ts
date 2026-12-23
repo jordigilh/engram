@@ -690,6 +690,13 @@ export interface StoredSession {
   observedAtMs: number | undefined
 }
 
+/** The greater of two optional timestamps; undefined only when both are. */
+export function maxTimestamp(a: number | undefined, b: number | undefined): number | undefined {
+  if (a === undefined) return b
+  if (b === undefined) return a
+  return Math.max(a, b)
+}
+
 export interface WorktreeCleanerOptions {
   project: string
   canonicalDirectory: string
@@ -1199,8 +1206,22 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           // total tie keeps the local view (fail-closed toward whichever
           // the evaluator already holds; trash recovery bounds the error).
           if (existing.directory === candidate.directory) {
-            if (sessionRecencyMs(candidate)! > sessionRecencyMs(existing)!) {
-              sessionIndex.set(id, candidate)
+            // Same directory: merge the timestamps per field (max of each),
+            // unconditionally — timestamps only ever grow, so the max is
+            // monotonic and cannot regress liveness, while a wholesale
+            // replacement could LOWER updatedAtMs (a stale getSession
+            // result stamped late) — the field a later directory-conflict
+            // resolution treats as authoritative.
+            const merged: StoredSession = {
+              directory: candidate.directory,
+              updatedAtMs: maxTimestamp(existing.updatedAtMs, candidate.updatedAtMs),
+              observedAtMs: maxTimestamp(existing.observedAtMs, candidate.observedAtMs),
+            }
+            if (
+              merged.updatedAtMs !== existing.updatedAtMs ||
+              merged.observedAtMs !== existing.observedAtMs
+            ) {
+              sessionIndex.set(id, merged)
               adopted = true
             }
           } else {

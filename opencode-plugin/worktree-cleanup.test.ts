@@ -1764,6 +1764,33 @@ describe("worktree cleaner lifecycle", () => {
     expect(harness.logs.some((line) => line.includes("a live session references the directory"))).toBe(true)
   }, 30_000)
 
+  test("a same-directory merge never lowers the authoritative server stamp", async () => {
+    const dir = await harness.makeWorktree("396-stamp", "396-server-stamp")
+    const base = Date.now()
+    let clock = base - 90 * 24 * 3600 * 1000
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true },
+      { now: () => clock },
+    )
+    harness.sessionInfos.set("ses_stamp", { directory: dir, updatedAtMs: base - 1000 })
+    await cleaner.observeSession("ses_stamp")
+    // A sibling's stale getSession result stamped late: fresher combined
+    // recency, but an OLDER server timestamp. The per-field merge must keep
+    // the local entry's newer updatedAtMs while adopting the fresher
+    // observation stamp.
+    harness.storedSessions = {
+      ses_stamp: { directory: dir, updatedAtMs: base - 5000, observedAtMs: base + 1000 },
+    }
+    clock = base + 2000
+    await cleaner.evaluate("test-server-stamp")
+    cleaner.dispose()
+    const stored = harness.storedSessions as Record<string, { updatedAtMs?: number; observedAtMs?: number }> | undefined
+    expect(stored?.["ses_stamp"]?.updatedAtMs).toBe(base - 1000)
+    expect(stored?.["ses_stamp"]?.observedAtMs).toBe(base + 1000)
+    run("git", ["worktree", "remove", "--force", dir], harness.canonical)
+    run("git", ["worktree", "prune"], harness.canonical)
+  }, 30_000)
+
   test("a failed session-store refresh fails the evaluation closed", async () => {
     const dir = await harness.makeWorktree("392-storefail", "392-store-refresh-failure")
     const sha = run("git", ["rev-parse", "HEAD"], dir).trim()

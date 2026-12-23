@@ -83,27 +83,21 @@ export class EngramZvecReadinessError extends Error {
   }
 }
 
-function runGit(args: string[], directory: string, timeoutMs = 5000): Promise<string> {
-  return new Promise((resolve) => {
-    execFile("git", args, { cwd: directory, timeout: timeoutMs }, (error, stdout) => {
-      if (error) resolve("")
-      else resolve(String(stdout || ""))
-    })
-  })
-}
-
-/**
- * runGit with the exit status surfaced: runGit intentionally resolves ""
- * on failure (never rejects), but some callers must distinguish a failed
- * or timed-out lookup from a successful empty result. One spawn
- * implementation, two projections.
- */
+/** One spawn implementation, two projections: runGit keeps the historical
+ * always-resolves semantics ("" on failure, never rejects); runGitStatus
+ * surfaces the exit status for callers that must distinguish a failed or
+ * timed-out lookup from a successful empty result. */
 function runGitStatus(args: string[], directory: string, timeoutMs = 5000): Promise<{ ok: boolean; stdout: string }> {
   return new Promise((resolve) => {
     execFile("git", args, { cwd: directory, timeout: timeoutMs }, (error, stdout) => {
       resolve({ ok: !error, stdout: String(stdout || "") })
     })
   })
+}
+
+async function runGit(args: string[], directory: string, timeoutMs = 5000): Promise<string> {
+  const { ok, stdout } = await runGitStatus(args, directory, timeoutMs)
+  return ok ? stdout : ""
 }
 
 async function detectBranch(directory: string): Promise<string | undefined> {

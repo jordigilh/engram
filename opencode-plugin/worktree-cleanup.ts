@@ -608,6 +608,10 @@ export interface SessionStoreScanApi {
 export interface SessionStoreScanInput {
   prefix: string
   ownPid: number
+  /** This instance's generation token: same-PID keys from PREVIOUS
+   * incarnations (different generation) are prunable once their entries
+   * age out, since only the current generation's writer exists. */
+  ownGeneration?: string
   now: () => number
   recencyWindowMs: number
   /** Grace multiplier: a DEAD PID's key whose every entry is older than
@@ -654,8 +658,9 @@ export async function scanSessionStores(input: SessionStoreScanInput): Promise<R
       limit: 100,
     })
     for (const entry of scanned.entries) {
-      // Key format: <prefix><pid>.<gen>.<hash>; parse the PID defensively.
-      const pid = Number(entry.key.slice(prefix.length).split(".")[0])
+      // Key format: <prefix><pid>.<gen>.<hash>; parse defensively.
+      const segments = entry.key.slice(prefix.length).split(".")
+      const pid = Number(segments[0])
       let dead = false
       if (Number.isInteger(pid) && pid > 0 && pid !== ownPid) {
         try {
@@ -665,6 +670,17 @@ export async function scanSessionStores(input: SessionStoreScanInput): Promise<R
             dead = true
           }
         }
+      } else if (
+        Number.isInteger(pid) &&
+        pid === ownPid &&
+        input.ownGeneration !== undefined &&
+        segments[1] !== input.ownGeneration
+      ) {
+        // Same PID, PREVIOUS incarnation: that generation's writer no
+        // longer exists (the current incarnation writes only its own
+        // generation key), so the key is dead for pruning purposes once
+        // its entries age out.
+        dead = true
       }
       if (entry.value && typeof entry.value === "object") {
         stores.push(entry.value as Record<string, StoredSession>)

@@ -1884,6 +1884,46 @@ describe("worktree cleaner lifecycle", () => {
     expect(files.has(`${prefix}${process.ppid}.eeee`)).toBe(true)
   })
 
+  test("a previous same-PID incarnation's key is pruned once its entries age out", async () => {
+    const prefix = "store."
+    const now = Date.now()
+    const windowMs = 1000
+    // Our PID, but a PREVIOUS generation with aged entries: the current
+    // incarnation writes only its own generation key, so the old key is
+    // prunable debris. The current generation's key is never pruned.
+    const agedOldGen = { ses: { directory: "/wt", updatedAtMs: now - 3 * windowMs, observedAtMs: now - 3 * windowMs } }
+    const freshOwnGen = { ses: { directory: "/wt2", updatedAtMs: now - 10, observedAtMs: now - 10 } }
+    const files = new Map<string, unknown>([
+      [`${prefix}${process.pid}.gen-old.hash1`, agedOldGen],
+      [`${prefix}${process.pid}.gen-now.hash2`, freshOwnGen],
+    ])
+    const removed: string[] = []
+    const storage = {
+      scan: async (options: { prefix: string; after?: string; limit: number }) => ({
+        entries: [...files.entries()]
+          .filter(([key]) => key.startsWith(options.prefix))
+          .map(([key, value]) => ({ key, value })),
+      }),
+      remove: async (key: string) => {
+        removed.push(key)
+        files.delete(key)
+      },
+      get: async (key: string) => files.get(key),
+    }
+    const stores = await scanSessionStores({
+      prefix,
+      ownPid: process.pid,
+      ownGeneration: "gen-now",
+      now: () => now,
+      recencyWindowMs: windowMs,
+      graceMultiplier: 2,
+      storage,
+    })
+    expect(stores).toHaveLength(2)
+    expect(removed).toEqual([`${prefix}${process.pid}.gen-old.hash1`])
+    expect(files.has(`${prefix}${process.pid}.gen-now.hash2`)).toBe(true)
+  })
+
   test("scanSessionStores reports the page cap instead of silently truncating", async () => {
     const prefix = "store."
     const logs: string[] = []

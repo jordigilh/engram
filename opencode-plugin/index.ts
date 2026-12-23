@@ -349,7 +349,7 @@ const SCHEDULE_CLEANUP_EVENTS = new Set([
 ])
 
 /** Initialize Engram hooks and workspace-aware zvec readiness for this checkout. */
-async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | void> {
+async function setupEngramPlugin(ctx: PluginContext): Promise<(() => Promise<void> | void) | void> {
   const directory = ctx.location.directory || ""
   logBuildLine()
   const options = await resolveEngramOptions(ctx.options)
@@ -559,17 +559,21 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
   // mapping's own branchRoutes (resolveRepositoryOptions replaces the
   // mapped routes when top-level routes exist), so collecting from both is
   // exactly consistent with what resolveBranchRouteProject can resolve.
-  // detectRemotes is memoized and resolveEngramState already ran it for
-  // this directory, so it costs nothing here.
+  // detectRemotes is memoized per directory; resolveEngramState usually
+  // primed the canonical directory's entry already, though a worktree
+  // location's routeDirectory can differ from canonicalDirectory, in which
+  // case this is one fresh subprocess per setup.
   const routeBasename = repositoryDirectoryBasename(canonicalDirectory)
+  const cleanupConfigured = options.worktreeCleanup !== undefined
   const remotesOutcome = await detectRemotesOutcome(canonicalDirectory)
-  if (!remotesOutcome.ok) {
+  if (!remotesOutcome.ok && cleanupConfigured) {
     // Anchor stability: a transient `git remote -v` failure must NOT
     // silently switch the repo anchor (remotes hash -> basename fallback),
     // which would split one repository across two lock files and two
     // session-store prefixes — the evaluator would then scan a prefix that
     // hides sibling live sessions. Fail closed: cleanup stays disabled this
-    // incarnation and retries on the next plugin setup.
+    // incarnation and retries on the next plugin setup. Logged only when
+    // cleanup is configured, so unconfigured deployments see no noise.
     console.error(
       "[engram-plugin] worktree-cleanup disabled this instance: origin remotes could not be detected; " +
         "the repository anchor must be stable before cleanup runs",
@@ -690,6 +694,7 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
         return scanSessionStores({
           prefix: sessionStorePrefix,
           ownPid: process.pid,
+          ownGeneration: sessionGeneration,
           now: () => Date.now(),
           recencyWindowMs,
           storage: {

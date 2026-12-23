@@ -500,7 +500,12 @@ export function probeLockHolder(
 export function parseLockRecord(raw: string | undefined): Partial<LockRecord> | undefined {
   if (raw === undefined) return undefined
   try {
-    return JSON.parse(raw) as Partial<LockRecord>
+    const parsed: unknown = JSON.parse(raw)
+    // `null` parses successfully but is not a record; so do primitives
+    // ("5", "\"x\""). Returning undefined keeps every caller's fail-closed
+    // guard working instead of throwing on a null deref.
+    if (parsed === null || typeof parsed !== "object") return undefined
+    return parsed as Partial<LockRecord>
   } catch {
     return undefined
   }
@@ -1005,21 +1010,25 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
         continue
       }
       // Crash-orphaned temp files: sweep only when the embedded pid is
-      // provably dead; a live pid may still be mid-write.
+      // provably dead; a live pid may still be mid-write — except our OWN
+      // pid: acquires are serialized by the caller's mutex, so an
+      // own-named temp can only be debris from a previous failed run.
       const tempMatch = /\.tmp-(\d+)(?:-|$)/.exec(name)
       if (tempMatch) {
         const pid = Number(tempMatch[1])
-        if (Number.isInteger(pid) && pid > 0 && probeHolder(pid) === "dead") {
+        if (Number.isInteger(pid) && pid > 0 && (pid === record.pid || probeHolder(pid) === "dead")) {
           await ops.rm(target).catch(() => {})
         }
         continue
       }
-      // Crash-orphaned capture claims (`.stale-<pid>`): sweep when the
-      // embedded pid is dead; a live pid's owner may still be mid-capture.
+      // Crash-orphaned capture claims (`.stale-<pid>`): same rule — dead
+      // pids are swept, and our OWN claims are always removable debris
+      // (a retained claim from a failed restore would otherwise sit in the
+      // directory for this process's whole lifetime).
       const claimMatch = /\.stale-(\d+)$/.exec(name)
       if (claimMatch) {
         const pid = Number(claimMatch[1])
-        if (Number.isInteger(pid) && pid > 0 && probeHolder(pid) === "dead") {
+        if (Number.isInteger(pid) && pid > 0 && (pid === record.pid || probeHolder(pid) === "dead")) {
           await ops.rm(target).catch(() => {})
         }
         continue
@@ -1710,7 +1719,10 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           if (!match) continue
           const pid = Number(match[1])
           if (!Number.isInteger(pid) || pid <= 0) continue
-          if (probeLockHolder((target, signal) => process.kill(target, signal), pid) === "dead") {
+          // Own-pid sidecars are always removable: acquires (this sweep
+          // included) run under the instance mutex, so an own-named
+          // sidecar can only be debris from a previous failed run.
+          if (pid === process.pid || probeLockHolder((target, signal) => process.kill(target, signal), pid) === "dead") {
             await rm(path.join(lockDirectory, name), { force: true })
           }
         }

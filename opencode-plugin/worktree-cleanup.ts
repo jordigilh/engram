@@ -1180,11 +1180,30 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
             adopted = true
             continue
           }
-          // Freshest evidence wins: a sibling's newer observation replaces
-          // the older local entry.
-          if (sessionRecencyMs(candidate)! > sessionRecencyMs(existing)!) {
-            sessionIndex.set(id, candidate)
-            adopted = true
+          // Freshest evidence wins — with a directory-conflict tiebreak: a
+          // `session.get` response can race a session move, resolving with
+          // the OLD directory but a FRESH handler stamp (observedAtMs).
+          // The server-side `updatedAtMs` tracks the session's real state,
+          // so when the directories differ the entry whose updatedAtMs is
+          // newer is authoritative; observedAtMs (handler time) only
+          // decides when the server timestamps are absent or equal, and a
+          // total tie keeps the local view (fail-closed toward whichever
+          // the evaluator already holds; trash recovery bounds the error).
+          if (existing.directory === candidate.directory) {
+            if (sessionRecencyMs(candidate)! > sessionRecencyMs(existing)!) {
+              sessionIndex.set(id, candidate)
+              adopted = true
+            }
+          } else {
+            const existingServer = existing.updatedAtMs ?? 0
+            const candidateServer = candidate.updatedAtMs ?? 0
+            if (candidateServer > existingServer) {
+              sessionIndex.set(id, candidate)
+              adopted = true
+            } else if (candidateServer === existingServer && sessionRecencyMs(candidate)! > sessionRecencyMs(existing)!) {
+              sessionIndex.set(id, candidate)
+              adopted = true
+            }
           }
         }
       }

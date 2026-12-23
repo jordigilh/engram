@@ -1144,6 +1144,36 @@ describe("worktree cleaner lifecycle", () => {
     run("git", ["remote", "remove", "fork"], harness.canonical)
   }, 30_000)
 
+  test("a directory-conflicting merge resolves by the server-side timestamp", async () => {
+    const dir = await harness.makeWorktree("396-move", "396-session-move-race")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "396-session-move-race", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "396", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 396 }))
+    // The session MOVED into this worktree: the local entry holds the new
+    // directory with a fresh server-side updatedAtMs, while a racing
+    // sibling's stale pre-move response carries the OLD directory with an
+    // even fresher handler stamp. The server-side timestamp must win, or
+    // the moved-into worktree loses its live-session block.
+    harness.sessionInfos.set("ses_move", { directory: dir, updatedAtMs: Date.now() })
+    let clock = Date.now()
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true },
+      { now: () => clock },
+    )
+    await cleaner.observeSession("ses_move", { immediate: true })
+    harness.storedSessions = {
+      ses_move: {
+        directory: "/tmp/old-location",
+        updatedAtMs: Date.now() - 5_000,
+        observedAtMs: Date.now() + 5_000, // fresher HANDLER stamp, stale server data
+      },
+    }
+    await cleaner.evaluate("test-move-race")
+    cleaner.dispose()
+    expect(await pathExists(dir)).toBe(true)
+    expect(harness.logs.some((line) => line.includes("a live session references the directory"))).toBe(true)
+  }, 30_000)
+
   test("immediate persistence: terminal events write without the debounce; churn measured", async () => {
     const writes: number[] = []
     let clock = Date.now()

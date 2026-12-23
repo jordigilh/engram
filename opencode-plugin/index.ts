@@ -686,12 +686,6 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => Promise<voi
       .update(`${process.pid}-${Date.now()}-${Math.random()}`)
       .digest("hex")
       .slice(0, 8)
-    sessionGeneration = generation
-    // Registered for the scan's same-PID liveness check: sibling setups in
-    // ONE process share the pid and the store prefix but not the
-    // generation, so a different generation is only provably a dead prior
-    // incarnation when no live setup owns it.
-    liveSetupGenerations.add(generation)
     const sessionStoreKey =
       `${sessionStorePrefix}${process.pid}.` +
       `${generation}.` +
@@ -742,7 +736,8 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => Promise<voi
         return scanSessionStores({
           prefix: sessionStorePrefix,
           ownPid: process.pid,
-          ownGeneration: sessionGeneration,          now: () => Date.now(),
+          ownGeneration: sessionGeneration,
+          now: () => Date.now(),
           recencyWindowMs,
           isGenerationLive: (generation) => liveSetupGenerations.has(generation ?? ""),
           storage: {
@@ -787,6 +782,14 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => Promise<voi
       },
     })
     worktreeCleaner.start()
+    // Registered only once this setup's cleaner is fully up: a throw
+    // earlier in the setup never registers, so a failed setup cannot leak
+    // a token. Sibling setups in ONE process share the pid and the store
+    // prefix but not the generation, so the scan's same-PID pruning treats
+    // a different-generation key as dead only when no live setup owns that
+    // generation. The teardown unregisters it.
+    sessionGeneration = generation
+    liveSetupGenerations.add(generation)
   }
 
   // Post-compaction observer: low-risk, never blocks.

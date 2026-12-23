@@ -951,10 +951,13 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
     } catch (error) {
       // Only confirmed absence (ENOENT — vanished between readdir and
       // stat) is conclusive: skip. Transient errors (EIO, EMFILE...) could
-      // hide a live holder: fail closed as a contender.
+      // hide a live holder: fail closed as a contender — observably, since
+      // a persistent error would otherwise block acquisition silently.
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
         return { kind: "skip", raw: undefined }
       }
+      const message = error instanceof Error ? error.message : String(error)
+      log(`[engram-plugin] worktree-cleanup skipped evaluation: lock entry unstatable (${target}: ${message})`)
       return { kind: "contender", raw: undefined }
     }
     let raw: string | undefined
@@ -965,11 +968,13 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
       // Only a confirmed read failure on a PRESENT file makes the record
       // unreadable (the malformed path, below). ENOENT means it vanished:
       // skip. Any other error (EIO, EMFILE...) could hide a live holder's
-      // record: fail closed as a contender.
+      // record: fail closed as a contender — observably.
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
         return { kind: "skip", raw: undefined }
       }
       readFailed = true
+      const message = error instanceof Error ? error.message : String(error)
+      log(`[engram-plugin] worktree-cleanup skipped evaluation: lock entry unreadable (${target}: ${message})`)
     }
     if (readFailed) return { kind: "contender", raw: undefined }
     const parsed = parseLockRecord(raw)
@@ -3115,7 +3120,12 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           // Post-cleanliness liveness boundary: the cache deletion above is
           // asynchronous (git status + recursive rm), and a session event
           // observed during it must still protect the worktree — Git does
-          // not enforce session liveness, only this check does.
+          // not enforce session liveness, only this check does. Order
+          // matches the confirmation boundary above: heartbeat first, then
+          // the tail-window re-read (a session event can resolve during
+          // the heartbeat's own awaits).
+          if (disposed) return
+          if (!(await keepLockOrAbort())) return
           if (!(await mergeStoredSessions())) {
             log(`[engram-plugin] worktree-cleanup kept ${candidate.directory}: session-store refresh failed after the cache cleanup`)
             continue
@@ -3125,8 +3135,6 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
             log(`[engram-plugin] worktree-cleanup kept ${candidate.directory}: a live session appeared during the cache cleanup`)
             continue
           }
-          if (disposed) return
-          if (!(await keepLockOrAbort())) return
           const removed = await runRemovalGit(["worktree", "remove", candidate.directory], canonicalDirectory)
           if (removed.ok) {
             removals += 1

@@ -1117,7 +1117,9 @@ describe("worktree cleaner lifecycle", () => {
   test("apply: removes a superseded attempt whose commits are remote-reachable", async () => {
     const dir = await harness.makeWorktree("374-pushed", "374-pushed-attempt")
     const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
-    // No PR for this head; the branch lives on a remote-tracking ref.
+    // Audit-shaped case: no PR for this head; the branch lives on the
+    // repository's OWN origin remote-tracking ref — exactly how the
+    // 2026-12-22 audit's superseded attempts were landed.
     run("git", ["update-ref", `refs/remotes/origin/374-pushed-attempt`, sha], harness.canonical)
     setGhState(["issue", "view", "374", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 374 }))
     const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
@@ -1125,6 +1127,54 @@ describe("worktree cleaner lifecycle", () => {
     cleaner.dispose()
     expect(await pathExists(dir)).toBe(false)
   })
+
+  test("apply: keeps a branch pushed only to an unrelated fork remote", async () => {
+    const dir = await harness.makeWorktree("395-fork", "395-fork-only-branch")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    // The commits live ONLY on an unrelated fork remote's tracking ref: the
+    // rejected-PR edge — a branch merely pushed to a different remote no
+    // longer authorizes removal.
+    run("git", ["remote", "add", "fork", "https://github.com/someone/engram.git"], harness.canonical)
+    run("git", ["update-ref", `refs/remotes/fork/395-fork-only-branch`, sha], harness.canonical)
+    setGhState(["issue", "view", "395", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 395 }))
+    const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+    await cleaner.evaluate("test-fork-only")
+    cleaner.dispose()
+    expect(await pathExists(dir)).toBe(true)
+    run("git", ["remote", "remove", "fork"], harness.canonical)
+  }, 30_000)
+
+  test("immediate persistence: terminal events write without the debounce; churn measured", async () => {
+    const writes: number[] = []
+    let clock = Date.now()
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true },
+      {
+        now: () => clock,
+        saveSessions: async (state) => {
+          writes.push(Object.keys(state).length)
+        },
+      },
+    )
+    harness.sessionInfos.set("ses_imm", { directory: "/tmp/wt-imm", updatedAtMs: Date.now() })
+    // Ten immediate (terminal) observations: ten synchronous writes — the
+    // churn cost of crash-safe persistence, one write per turn completion.
+    for (let round = 0; round < 10; round += 1) {
+      await cleaner.observeSession("ses_imm", { immediate: true })
+    }
+    expect(writes.length).toBeGreaterThanOrEqual(10)
+    // Ten debounced (high-frequency) observations inside one window: at
+    // most one trailing write after the window, bounding created/moved
+    // churn to one write per second.
+    const before = writes.length
+    for (let round = 0; round < 10; round += 1) {
+      await cleaner.observeSession("ses_imm")
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1100))
+    const debouncedWrites = writes.length - before
+    expect(debouncedWrites).toBeLessThanOrEqual(2)
+    cleaner.dispose()
+  }, 30_000)
 
   test("apply: keeps a worktree locked with a reason", async () => {
     const dir = await harness.makeWorktree("375-locked", "375-locked-tree")

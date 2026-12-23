@@ -1201,8 +1201,23 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
   let lastPersistAt = 0
   let persistTimer: ReturnType<typeof setTimeout> | undefined
 
-  function persistSessionIndex(): void {
+  function persistSessionIndex(options?: { immediate?: boolean }): void {
     if (!saveSessions) return
+    if (options?.immediate) {
+      // Terminal/idle-state events persist synchronously (debounce
+      // cancelled): a crash drops at most the single in-flight observation,
+      // never a whole window of them. Churn cost is one storage write per
+      // session turn completion — measured in the immediate-persistence
+      // cell — while created/moved (high-frequency) events keep the
+      // one-write-per-second debounce.
+      lastPersistAt = now()
+      if (persistTimer) {
+        clearTimeout(persistTimer)
+        persistTimer = undefined
+      }
+      void writeSessionIndex()
+      return
+    }
     const since = now() - lastPersistAt
     if (since >= PERSIST_DEBOUNCE_MS) {
       lastPersistAt = now()
@@ -1258,9 +1273,11 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
    * OpenCode's plugin session domain exposes no enumeration API: sessions
    * that never emit an event after cleanup is enabled are untracked and do
    * not block removal (documented residual; the dirty/landing gates and
-   * trash recovery carry the safety margin).
+   * trash recovery carry the safety margin). `immediate` (terminal
+   * idle/status events) persists synchronously; high-frequency events keep
+   * the debounced trailing write.
    */
-  async function observeSession(sessionID: string): Promise<void> {
+  async function observeSession(sessionID: string, options?: { immediate?: boolean }): Promise<void> {
     if (disposed || !sessionID || !getSession) return
     await ensureSessionIndex()
     let info: { directory: string; updatedAtMs: number | undefined } | undefined
@@ -1286,7 +1303,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       observedAtMs: now(),
     })
     pruneSessionIndex()
-    persistSessionIndex()
+    persistSessionIndex(options)
   }
 
   /**
@@ -1344,8 +1361,22 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     }
   }
 
+  /**
+   * Landed = commits reachable from refs on the repository's OWN origin
+   * remote (the same remote the slug resolution reads). The 2026-12-22
+   * audit's 13 stale removals all had branches on their own repos' origins,
+   * so they still land; a branch merely pushed to an unrelated fork/remote
+   * no longer authorizes removal. When the origin cannot be resolved to a
+   * GitHub slug the caller fails closed (github "unknown" → keep), and a
+   * missing origin remote here also fails closed.
+   */
   async function commitsRemoteReachable(branch: string, directory: string): Promise<boolean | undefined> {
-    const result = await runGit(["rev-list", "--count", `${branch}`, "--not", "--remotes", "--"], directory)
+    const originUrl = await runGit(["remote", "get-url", "origin"], canonicalDirectory)
+    if (!originUrl.ok || !parseGitHubSlug(originUrl.stdout.trim())) return undefined
+    const result = await runGit(
+      ["rev-list", "--count", `${branch}`, "--not", "--remotes=origin", "--"],
+      directory,
+    )
     if (!result.ok) return undefined
     const count = Number(result.stdout.trim())
     return Number.isFinite(count) ? count === 0 : undefined

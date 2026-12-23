@@ -20,6 +20,7 @@ import {
   scanSessionStores,
   shouldCleanupWorktrees,
   shouldStealLock,
+  stripRemoteCredentials,
   takeOverStaleLock,
   toEpochMs,
   type GithubFacts,
@@ -1706,6 +1707,129 @@ describe("worktree cleaner lifecycle", () => {
       ),
     ).toBe(true)
   }, 30_000)
+
+  test("stripRemoteCredentials removes userinfo from scheme URLs", () => {
+    expect(stripRemoteCredentials("https://user:secret-token@github.com/o/r.git")).toBe("https://github.com/o/r.git")
+    expect(stripRemoteCredentials("ssh://git:pw@github.com/o/r")).toBe("ssh://github.com/o/r")
+    expect(stripRemoteCredentials("https://github.com/o/r.git")).toBe("https://github.com/o/r.git")
+    // scp-style carries no password: unchanged.
+    expect(stripRemoteCredentials("git@github.com:o/r.git")).toBe("git@github.com:o/r.git")
+  })
+
+  test("lock paths never render credential text and are stable across restarts", async () => {
+    const credentialAnchor = JSON.stringify(["https://user:secret-token@github.com/o/r.git"])
+    const a = createWorktreeCleaner({
+      project: "engram",
+      lockAnchor: credentialAnchor,
+      canonicalDirectory: "/tmp/engram",
+      policy: {},
+      lockDirectory: harness.lockDir,
+    })
+    const b = createWorktreeCleaner({
+      project: "engram",
+      lockAnchor: credentialAnchor,
+      canonicalDirectory: "/tmp/engram",
+      policy: {},
+      lockDirectory: harness.lockDir,
+    })
+    // Fixed prefix + hash only: no readable anchor (or credential) text.
+    const basename = path.basename(a.lockPath)
+    expect(basename).toMatch(/^worktree-cleanup-[0-9a-f]{16}\.lock$/)
+    expect(basename).not.toContain("secret")
+    expect(basename).not.toContain("user")
+    // Same anchor -> same hash -> same lock file, so takeover still works.
+    expect(a.lockPath).toBe(b.lockPath)
+    a.dispose()
+    b.dispose()
+  })
+
+  describe("scanSessionStores coordinated deletion", () => {
+    const prefix = "store."
+    const windowMs = 1000
+
+    function fakeStorage(files: Map<string, unknown>, opts?: { getOverride?: (key: string) => Promise<unknown> }) {
+      const removed: string[] = []
+      return {
+        removed,
+        api: {
+          scan: async (options: { prefix: string; after?: string; limit: number }) => ({
+            entries: [...files.entries()]
+              .filter(([key]) => key.startsWith(options.prefix))
+              .map(([key, value]) => ({ key, value })),
+          }),
+          remove: async (key: string) => {
+            removed.push(key)
+            files.delete(key)
+          },
+          get: opts?.getOverride ?? (async (key: string) => files.get(key)),
+        },
+      }
+    }
+
+    test("a reused PID's current-generation key is not pruned; the dead generation's is", async () => {
+      const now = Date.now()
+      // PID 424242 was held by a dead instance (old generation, aged
+      // entries) and is now reused by a live owner (new generation, fresh
+      // entries). The old-generation key ages out and is pruned; the live
+      // owner's key is retained.
+      const deadGen = { ses_old: { directory: "/wt-old", updatedAtMs: now - 3 * windowMs, observedAtMs: now - 3 * windowMs } }
+      const liveGen = { ses_new: { directory: "/wt-new", updatedAtMs: now - 10, observedAtMs: now - 10 } }
+      const files = new Map<string, unknown>([
+        [`${prefix}424242.gen-old.aaaa`, deadGen],
+        [`${prefix}424242.gen-new.bbbb`, liveGen],
+      ])
+      const { removed, api } = fakeStorage(files)
+      const stores = await scanSessionStores({
+        prefix,
+        ownPid: process.pid,
+        now: () => now,
+        recencyWindowMs: windowMs,
+        graceMultiplier: 2,
+        storage: api,
+      })
+      expect(stores).toHaveLength(2)
+      expect(removed).toEqual([`${prefix}424242.gen-old.aaaa`])
+      expect(files.has(`${prefix}424242.gen-new.bbbb`)).toBe(true)
+    })
+
+    test("a key whose fresh evidence landed after the scan snapshot is not deleted", async () => {
+      const now = Date.now()
+      const aged = { ses: { directory: "/wt", updatedAtMs: now - 3 * windowMs, observedAtMs: now - 3 * windowMs } }
+      const fresh = { ses: { directory: "/wt", updatedAtMs: now - 5, observedAtMs: now - 5 } }
+      const files = new Map<string, unknown>([[`${prefix}999005.gen.hash`, aged]])
+      // The scan sees the AGED snapshot; between scan and deferred removal
+      // the live owner persisted FRESH evidence — the re-read must skip the
+      // deletion.
+      const { removed, api } = fakeStorage(files, {
+        getOverride: async () => fresh,
+      })
+      await scanSessionStores({
+        prefix,
+        ownPid: process.pid,
+        now: () => now,
+        recencyWindowMs: windowMs,
+        graceMultiplier: 2,
+        storage: api,
+      })
+      expect(removed).toEqual([])
+    })
+
+    test("a genuinely dead instance's key IS pruned after its entries age out", async () => {
+      const now = Date.now()
+      const aged = { ses: { directory: "/wt", updatedAtMs: now - 3 * windowMs, observedAtMs: now - 3 * windowMs } }
+      const files = new Map<string, unknown>([[`${prefix}999006.gen.hash`, aged]])
+      const { removed, api } = fakeStorage(files)
+      await scanSessionStores({
+        prefix,
+        ownPid: process.pid,
+        now: () => now,
+        recencyWindowMs: windowMs,
+        graceMultiplier: 2,
+        storage: api,
+      })
+      expect(removed).toEqual([`${prefix}999006.gen.hash`])
+    })
+  })
 
   test("scanSessionStores retains fresh dead keys, prunes aged and graced keys", async () => {
     const prefix = "store."

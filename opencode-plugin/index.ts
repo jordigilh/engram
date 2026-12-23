@@ -47,6 +47,7 @@ import {
   DEFAULT_RECENT_SESSION_WINDOW_HOURS,
   scanSessionStores,
   shouldCleanupWorktrees,
+  stripRemoteCredentials,
   toEpochMs,
 } from "./worktree-cleanup"
 import {
@@ -121,6 +122,10 @@ function detectRemotes(directory: string): Promise<string[]> {
           .filter((line: string) => /\(fetch\)$/.test(line.trim()))
           .map((line: string) => line.trim().split(/\s+/)[1])
           .filter(Boolean)
+          // Strip userinfo credentials at parse time so no downstream
+          // consumer (repo anchors, hashes, log lines, metrics) ever sees
+          // credential text.
+          .map((remote: string) => stripRemoteCredentials(remote))
       } catch {
         // Transient failure: do not cache; the next caller retries.
         remotesCache.delete(directory)
@@ -601,8 +606,18 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
         .update(repoAnchor)
         .digest("hex")
         .slice(0, 12)}.`
+    // Generation token: unique per plugin-setup incarnation. A restarting
+    // (or PID-reusing) owner writes a NEW key, so its predecessor's key can
+    // be pruned by age without ever touching a live owner's key — the
+    // coordinated-deletion re-read in scanSessionStores closes the remaining
+    // scan-to-removal window for the CURRENT generation's key.
+    const sessionGeneration = createHash("sha256")
+      .update(`${process.pid}-${Date.now()}-${Math.random()}`)
+      .digest("hex")
+      .slice(0, 8)
     const sessionStoreKey =
       `${sessionStorePrefix}${process.pid}.` +
+      `${sessionGeneration}.` +
       `${createHash("sha256").update(directory).digest("hex").slice(0, 8)}`
     const recencyWindowMs =
       (cleanupPolicy.recentSessionWindowHours ?? DEFAULT_RECENT_SESSION_WINDOW_HOURS) * 3600_000
@@ -652,6 +667,7 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
           storage: {
             scan: (options) => ctx.storage.scan(options),
             remove: (key) => ctx.storage.remove(key),
+            get: (key) => ctx.storage.get(key),
           },
           log: (message) => console.error(message),
         })

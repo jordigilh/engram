@@ -470,6 +470,17 @@ function readProcessStart(pid: number, runPs: (args: string[]) => Promise<Proces
 }
 
 /**
+ * Strip userinfo credentials from a remote URL at parse time
+ * (`https://user:token@github.com/o/r` → `https://github.com/o/r`), so no
+ * downstream consumer (repo anchors, hashes, log lines, metrics) ever sees
+ * credential text. scp-style `user@host:` carries no password and is left
+ * intact.
+ */
+export function stripRemoteCredentials(url: string): string {
+  return url.replace(/^(https?|ssh|git|file):\/\/[^/@]+@/i, "$1://")
+}
+
+/**
  * Parse a GitHub `owner/repo` slug from a git remote URL. Host-anchored:
  * `https://github.com/o/r`, scp-style `git@github.com:o/r`, or
  * `ssh://git@github.com/o/r`. Dots are legal in repository names
@@ -586,6 +597,9 @@ export interface SessionStoreScanApi {
     next?: string
   }>
   remove: (key: string) => Promise<void>
+  /** Re-read a single key: used to re-verify staleness immediately before a
+   * deferred deletion, closing the scan-to-removal race. */
+  get?: (key: string) => Promise<unknown>
 }
 
 export interface SessionStoreScanInput {
@@ -660,7 +674,32 @@ export async function scanSessionStores(input: SessionStoreScanInput): Promise<R
     if (page === 99) capped = true
   }
   for (const key of deadKeys) {
-    // Best-effort: a pruning hiccup must never fail the evaluation closed.
+    // Coordinated deletion: the scan snapshot can be stale — a live owner
+    // (or a PID-reusing successor of the same generation) may have written
+    // fresh liveness evidence between the scan and this deferred removal.
+    // Re-read the key and skip deletion when any entry is no longer
+    // expired; deleting fresh evidence could let cleanup remove a worktree
+    // in use. Best-effort throughout: a pruning hiccup must never fail the
+    // evaluation closed.
+    if (storage.get) {
+      try {
+        const current = await storage.get(key)
+        if (current && typeof current === "object") {
+          const stillExpired = Object.values(current as Record<string, StoredSession>).every(
+            (session) => {
+              const recency = Math.max(
+                session?.updatedAtMs ?? 0,
+                session?.observedAtMs ?? 0,
+              )
+              return recency < now() - recencyWindowMs
+            },
+          )
+          if (!stillExpired) continue
+        }
+      } catch {
+        /* unreadable: proceed with the best-effort removal */
+      }
+    }
     await storage.remove(key).catch(() => {})
   }
   if (capped) {
@@ -928,11 +967,15 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     path.join(process.env["HOME"] || homedir(), ".engram", "locks")
   const lockPath = path.join(
     lockDirectory,
-    // Collision-free: sanitized name plus a short hash of the anchor.
-    `worktree-cleanup-${(options.lockAnchor ?? project).replace(/[^a-z0-9-]/gi, "-")}-${createHash("sha256")
+    // Fixed prefix + hash of the anchor ONLY: the anchor (repository
+    // remotes) can contain credential text, so no sanitized-but-readable
+    // portion may appear in the filename — it is rendered in log lines and
+    // metrics too. The hash is stable across restarts (same anchor → same
+    // file), so lock takeover still works.
+    `worktree-cleanup-${createHash("sha256")
       .update(options.lockAnchor ?? project)
       .digest("hex")
-      .slice(0, 8)}.lock`,
+      .slice(0, 16)}.lock`,
   )
 
   const cache = new Map<string, CachedGhFacts>()

@@ -1158,6 +1158,57 @@ describe("helpers", () => {
       expect(ops.events.some((line) => line.startsWith("rename") && line.includes(bad))).toBe(true)
     })
 
+    test("a LOST legacy takeover backs off instead of proceeding", async () => {
+      // The captured legacy copy is replaced mid-window (content differs
+      // from expectedRaw on the sidecar): takeOverStaleLock loses, a live
+      // holder stands at legacyPath, and the acquire must back off — never
+      // write its entry and hold alongside the legacy holder.
+      const ops = genOps(
+        new Map([[legacyPath, { content: `${JSON.stringify({ pid: 555, startedAt: "start-old" })}\n`, mtimeMs: 0 }]]),
+        { alive: () => "dead" },
+      )
+      // The rename swaps content, simulating a replacement between the
+      // sweep's read and the capture's rename.
+      const realRename = ops.rename
+      ops.rename = async (from: string, to: string) => {
+        await realRename(from, to)
+        const file = ops.files.get(to)
+        if (file) ops.files.set(to, { ...file, content: `${JSON.stringify({ pid: 777, startedAt: "replacement" })}\n` })
+      }
+      const handle = await acquireGenerationsLock({ entriesDir, legacyPath, record: recordB, staleMs: 1_000, ops })
+      expect(handle.held).toBe(false)
+      // No entry was written.
+      expect([...ops.files.keys()].filter((key) => key.startsWith(entriesDir))).toEqual([])
+    })
+
+    test("releaseTombstone never destroys a foreign replacement", async () => {
+      // Won takeover + entries contender → backoff releases OUR tombstone;
+      // a foreign record replaces it mid-release (rename swaps content):
+      // the foreign record must be restored at legacyPath, not deleted.
+      const contenderEntry = `${entriesDir}/111-<hash>-aaaa.lock`.replace("<hash>", "x")
+      const ops = genOps(
+        new Map([
+          [legacyPath, { content: `${JSON.stringify({ pid: 555, startedAt: "start-old" })}\n`, mtimeMs: 0 }],
+          [contenderEntry, { content: `${JSON.stringify(recordA)}\n`, mtimeMs: 9_999 }],
+        ]),
+        { alive: (pid) => (pid === 555 ? "dead" : "live"), starts: { 111: "start-a" } },
+      )
+      const realRename = ops.rename
+      let swapped = false
+      ops.rename = async (from: string, to: string) => {
+        await realRename(from, to)
+        if (!swapped && from === legacyPath) {
+          swapped = true
+          const file = ops.files.get(to)
+          if (file) ops.files.set(to, { ...file, content: `${JSON.stringify({ pid: 777, startedAt: "replacement" })}\n` })
+        }
+      }
+      const handle = await acquireGenerationsLock({ entriesDir, legacyPath, record: recordB, staleMs: 1_000, ops })
+      expect(handle.held).toBe(false)
+      // The foreign replacement was restored at the legacy path.
+      expect(ops.files.get(legacyPath)?.content).toBe(`${JSON.stringify({ pid: 777, startedAt: "replacement" })}\n`)
+    })
+
     test("a stale legacy record with an unusable pid is swept, not held forever", async () => {
       const ops = genOps(
         new Map([[legacyPath, { content: `${JSON.stringify({ pid: null })}\n`, mtimeMs: 0 }]]),

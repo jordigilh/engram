@@ -806,8 +806,26 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
   let tombstoneOurs = false
   const releaseTombstone = async (): Promise<void> => {
     if (!tombstoneOurs) return
-    if (ownMatch(await readRecordAt(legacyPath))) {
-      await ops.rm(legacyPath).catch(() => {})
+    // Rename-based removal (the rename is the winner election): a foreign
+    // holder may replace the tombstone between the read and a bare rm —
+    // which would destroy its lock. The sidecar content is re-verified
+    // before deletion; a foreign sidecar is restored via link(), which
+    // refuses to clobber a successor.
+    const releasePath = `${legacyPath}.release-${record.pid}`
+    try {
+      await ops.rename(legacyPath, releasePath)
+    } catch {
+      return // vanished or unrenamable: nothing to release
+    }
+    if (ownMatch(parseLockRecord(await ops.readFile(releasePath).catch(() => undefined)))) {
+      await ops.rm(releasePath).catch(() => {})
+    } else {
+      try {
+        await ops.link(releasePath, legacyPath)
+      } catch {
+        /* legacyPath occupied: the successor's lock stands */
+      }
+      await ops.rm(releasePath).catch(() => {})
     }
   }
   const backoff = async (): Promise<{ held: false }> => {
@@ -1032,6 +1050,12 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
           if (won) {
             tombstoneOurs = true
             log(`[engram-plugin] worktree-cleanup stole stale lock ${legacyPath} (malformed or unusable pid)`)
+          } else {
+            // The captured copy was fresh or replaced mid-window: a live
+            // holder stands at legacyPath. Back off — proceeding would let
+            // this build hold while a pre-generations holder still does.
+            log(`[engram-plugin] worktree-cleanup skipped evaluation: legacy lock held by a live holder`)
+            return { held: false }
           }
         } else {
           // Fresh but unparseable/unusable: may be a live pre-generations
@@ -1071,6 +1095,12 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
               `[engram-plugin] worktree-cleanup stole stale lock ${legacyPath} ` +
                 `(pid ${pid} dead=${pidDead} reused=${startMismatch === true})`,
             )
+          } else {
+            // The captured copy was fresh or replaced mid-window: a live
+            // holder stands at legacyPath. Back off — proceeding would let
+            // this build hold while a pre-generations holder still does.
+            log(`[engram-plugin] worktree-cleanup skipped evaluation: legacy lock held by a live holder`)
+            return { held: false }
           }
         } else {
           if (mtimeAgeMs >= staleMs) {

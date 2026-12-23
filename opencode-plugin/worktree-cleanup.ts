@@ -644,6 +644,9 @@ export interface GenerationsLockOps {
    * final name is never visible mid-write, so a concurrent sweeper can
    * never observe an empty entry. */
   writeTempRename(temp: string, final: string, content: string): Promise<void>
+  /** Refresh a path's timestamps (adoption of a stale leftover tombstone
+   * must not leave a stale mtime for a pre-generations build to steal). */
+  utimes(path: string, atime: Date, mtime: Date): Promise<void>
   kill(pid: number, signal: 0): void
   ps(pid: number): Promise<string | undefined>
   now(): number
@@ -749,6 +752,62 @@ export async function captureSweepStale(input: {
 }
 
 /**
+ * Rename-based removal of our own record at a shared lock path: read-verify
+ * first (skip entirely when the path already belongs to someone else), then
+ * rename (the winner election), re-verify the sidecar content, and delete
+ * only when it is still ours — a foreign replacement mid-window is
+ * restored via link(), which refuses to clobber a successor. Shared by the
+ * generations core's tombstone release (injected ops) and the wiring's
+ * release (real fs), so both stay in lockstep on the contract.
+ */
+export async function removeOwnRecordAt(input: {
+  target: string
+  claimPath: string
+  pid: number
+  startedAt: string
+  nonce?: string
+  ops: {
+    rename: (from: string, to: string) => Promise<void>
+    readFile: (path: string) => Promise<string>
+    rm: (path: string) => Promise<void>
+    link: (from: string, to: string) => Promise<void>
+  }
+  log?: (message: string) => void
+}): Promise<void> {
+  const { target, claimPath, ops } = input
+  const own = (parsed: Partial<LockRecord> | undefined): boolean =>
+    Boolean(
+      parsed &&
+        parsed.pid === input.pid &&
+        parsed.startedAt === input.startedAt &&
+        (parsed.nonce ?? "") === (input.nonce ?? ""),
+    )
+  // Pre-read: never rename a path that is already foreign (the rename
+  // window would briefly vacate the path for a pre-generations acquire).
+  if (!own(parseLockRecord(await ops.readFile(target).catch(() => undefined)))) return
+  try {
+    await ops.rename(target, claimPath)
+  } catch {
+    return // vanished or unrenamable: nothing to release
+  }
+  const sidecar = parseLockRecord(await ops.readFile(claimPath).catch(() => undefined))
+  if (own(sidecar)) {
+    await ops.rm(claimPath).catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error)
+      input.log?.(`[engram-plugin] worktree-cleanup could not remove own lock copy ${claimPath}: ${message}`)
+    })
+    return
+  }
+  // Foreign replacement mid-window: restore without clobbering.
+  try {
+    await ops.link(claimPath, target)
+  } catch {
+    /* target occupied: the successor's lock stands */
+  }
+  await ops.rm(claimPath).catch(() => {})
+}
+
+/**
  * Per-holder generations acquisition. Contenders NEVER capture, rename, or
  * unlink another live holder's entry: the sweep removes an entry only when
  * its holder is provably dead (ESRCH) or PID-reused (ps start mismatch),
@@ -806,27 +865,15 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
   let tombstoneOurs = false
   const releaseTombstone = async (): Promise<void> => {
     if (!tombstoneOurs) return
-    // Rename-based removal (the rename is the winner election): a foreign
-    // holder may replace the tombstone between the read and a bare rm —
-    // which would destroy its lock. The sidecar content is re-verified
-    // before deletion; a foreign sidecar is restored via link(), which
-    // refuses to clobber a successor.
-    const releasePath = `${legacyPath}.release-${record.pid}`
-    try {
-      await ops.rename(legacyPath, releasePath)
-    } catch {
-      return // vanished or unrenamable: nothing to release
-    }
-    if (ownMatch(parseLockRecord(await ops.readFile(releasePath).catch(() => undefined)))) {
-      await ops.rm(releasePath).catch(() => {})
-    } else {
-      try {
-        await ops.link(releasePath, legacyPath)
-      } catch {
-        /* legacyPath occupied: the successor's lock stands */
-      }
-      await ops.rm(releasePath).catch(() => {})
-    }
+    await removeOwnRecordAt({
+      target: legacyPath,
+      claimPath: `${legacyPath}.release-${record.pid}`,
+      pid: normalizedRecord.pid,
+      startedAt: normalizedRecord.startedAt,
+      nonce,
+      ops,
+      log,
+    })
   }
   const backoff = async (): Promise<{ held: false }> => {
     await releaseTombstone()
@@ -1022,11 +1069,15 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
     const parsed = parseLockRecord(raw)
     if (ownMatch(parsed) && sweepOwnDebris) {
       // Our own leftover tombstone from a previous acquire (no evaluation
-      // in this instance is holding): adopted and refreshed below. When a
-      // sibling evaluation IS holding (sweepOwnDebris false), the tombstone
-      // belongs to it — fall through to the well-formed branch, which sees
-      // our own live pid and backs off WITHOUT touching the tombstone.
+      // in this instance is holding): adopted, and its mtime refreshed —
+      // a stale mtime would let a pre-generations build's steal check pass
+      // before our first heartbeat. When a sibling evaluation IS holding
+      // (sweepOwnDebris false), the tombstone belongs to it — fall through
+      // to the well-formed branch, which sees our own live pid and backs
+      // off WITHOUT touching the tombstone.
       tombstoneOurs = true
+      const stamp = new Date(ops.now())
+      await ops.utimes(legacyPath, stamp, stamp).catch(() => {})
     } else {
       const pid = typeof parsed?.pid === "number" ? parsed.pid : NaN
       const pidOk = Number.isInteger(pid) && pid > 0
@@ -1148,7 +1199,11 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
       await ops.rm(entryPath).catch(() => {})
       return backoff()
     }
+    // Our own leftover: adopt and refresh the stale mtime (a pre-generations
+    // build's steal check must not pass before our first heartbeat).
     tombstoneOurs = true
+    const stamp = new Date(ops.now())
+    await ops.utimes(legacyPath, stamp, stamp).catch(() => {})
   }
 
   return { held: true, entryPath, tempPath }
@@ -1666,6 +1721,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           await writeFile(temp, content, { flag: "wx" })
           await rename(temp, final)
         },
+        utimes: (target, atime, mtime) => utimes(target, atime, mtime),
         kill: (pid, signal) => process.kill(pid, signal),
         ps: (pid) => runPs(["-o", "lstart=", "-p", String(pid)]).then((result) =>
           result.ok ? result.stdout.trim() || undefined : undefined),
@@ -1710,43 +1766,23 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
             const message = error instanceof Error ? error.message : String(error)
             log(`[engram-plugin] worktree-cleanup could not remove own lock temp ${tempPath}: ${message}`)
           })
-          const parsed = parseLockRecord(await readFile(lockPath, "utf8").catch(() => undefined))
-          if (
-            parsed?.pid === record.pid &&
-            parsed.startedAt === record.startedAt &&
-            parsed.nonce === record.nonce
-          ) {
-            // Rename-based removal (the rename is the winner election): a
-            // foreign holder may have replaced the tombstone between the
-            // read above and a bare rm — which would destroy its lock. The
-            // sidecar content is re-verified before deletion; a foreign
-            // sidecar is restored via link(), which refuses to clobber a
-            // successor.
-            const releasePath = `${lockPath}.release-${record.pid}`
-            try {
-              await rename(lockPath, releasePath)
-            } catch {
-              return // vanished or unrenamable: nothing to release
-            }
-            const sidecar = parseLockRecord(await readFile(releasePath, "utf8").catch(() => undefined))
-            if (
-              sidecar?.pid === record.pid &&
-              sidecar.startedAt === record.startedAt &&
-              sidecar.nonce === record.nonce
-            ) {
-              await rm(releasePath, { force: true }).catch((error: unknown) => {
-                const message = error instanceof Error ? error.message : String(error)
-                log(`[engram-plugin] worktree-cleanup could not remove own legacy tombstone ${releasePath}: ${message}`)
-              })
-            } else {
-              try {
-                await link(releasePath, lockPath)
-              } catch {
-                /* lockPath occupied: the successor's lock stands */
-              }
-              await rm(releasePath, { force: true }).catch(() => {})
-            }
-          }
+          // Shared rename-based removal (winner election + content
+          // re-verification + link-restore), identical to the core's
+          // releaseTombstone.
+          await removeOwnRecordAt({
+            target: lockPath,
+            claimPath: `${lockPath}.release-${record.pid}`,
+            pid: record.pid,
+            startedAt: record.startedAt,
+            nonce: record.nonce,
+            ops: {
+              rename: (from, to) => rename(from, to),
+              readFile: (target) => readFile(target, "utf8"),
+              rm: (target) => rm(target, { force: true }),
+              link: (from, to) => link(from, to),
+            },
+            log,
+          })
         } finally {
           // Clear the hold ONLY after the entry unlink completed: a new
           // acquire that starts while the unlink is still in flight would

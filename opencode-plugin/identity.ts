@@ -68,6 +68,11 @@ export function normalizeRepositoryRemote(remote: string): string {
   } else if (normalized.startsWith("ssh://git@")) {
     normalized = `https://${normalized.slice("ssh://git@".length)}`
   }
+  // Same credential stripping as detectRemotes (AFTER the conventional
+  // git@/ssh://git@ forms are converted): a configured remote key embedding
+  // credentials (a common private-mirror/PAT pattern) must still match the
+  // credential-free detected remote, and vice versa.
+  normalized = normalized.replace(/^(https?|ssh|git|file):\/\/[^/]*@/i, "$1://")
   return normalized.replace(/\.git$/, "")
 }
 

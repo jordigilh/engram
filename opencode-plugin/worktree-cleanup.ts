@@ -806,9 +806,12 @@ export interface WorktreeCleanerOptions {
   /**
    * Whether a candidate branch's gateway route opted into cleanup. Branches
    * that resolve to a route without `worktreeCleanup` enabled are kept
-   * (cross-route protection, docs/OPENCODE.md).
+   * (cross-route protection, docs/OPENCODE.md). The candidate's own
+   * directory basename is provided so route resolution mirrors the plugin's
+   * real routing per checkout (release-suffix basenames included), not just
+   * the canonical checkout's.
    */
-  isBranchRouteEnabled?: (branch: string) => boolean
+  isBranchRouteEnabled?: (branch: string, directory: string) => boolean
   refreshWorktrees?: () => Promise<void>
   realpath?: (target: string) => Promise<string>
   lockDirectory?: string
@@ -1616,7 +1619,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     // Cross-route protection: a branch mapping to a gateway route whose
     // deployment policy did not opt into cleanup is kept. Computed before
     // the early-return block so a non-opted route spends no gh subprocess.
-    const routeEnabled = isBranchRouteEnabled && branch ? isBranchRouteEnabled(branch) : true
+    const routeEnabled = isBranchRouteEnabled && branch ? isBranchRouteEnabled(branch, entry.directory) : true
     // Cheapest gates first: the canonical checkout, detached HEADs,
     // unparseable branches, and non-opted routes are kept regardless of
     // GitHub state, so no dirty/reachability/gh subprocess is spent on them.
@@ -2540,7 +2543,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       lockUnknown: locked === undefined,
       // The branch may have changed since the decision pass: re-resolve the
       // route opt-in from the re-read branch, not the stale value.
-      routeEnabled: isBranchRouteEnabled && branch ? isBranchRouteEnabled(branch) : candidate.routeEnabled,
+      routeEnabled: isBranchRouteEnabled && branch ? isBranchRouteEnabled(branch, candidate.directory) : candidate.routeEnabled,
       branch,
       headSha,
       github,

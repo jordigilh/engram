@@ -562,6 +562,14 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => Promise<voi
   // instance evaluates, so sibling sessions never race a second evaluator.
   // Report-only unless the deployment policy sets apply: true.
   const cleanupPolicy = options.worktreeCleanup || {}
+  // Cheap pre-check: without any opt-in surface the enablement computation
+  // is provably false, so the remotes subprocess and the
+  // resolveRepositoryOptions pass are skipped entirely for the (common)
+  // unconfigured deployments.
+  const cleanupConfigured = options.worktreeCleanup !== undefined
+  const cleanupPossible =
+    cleanupConfigured &&
+    (cleanupPolicy.enabled === true || (cleanupPolicy.projects?.length ?? 0) > 0)
   // The evaluator is created when ANY route this repository's branches can
   // resolve to opted in — not just this project's own route. Without an
   // explicit options.project that includes branch routes defined at the
@@ -575,8 +583,7 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => Promise<voi
   // location's routeDirectory can differ from canonicalDirectory, in which
   // case this is one fresh subprocess per setup.
   const routeBasename = repositoryDirectoryBasename(canonicalDirectory)
-  const cleanupConfigured = options.worktreeCleanup !== undefined
-  const remotesOutcome = await detectRemotesOutcome(canonicalDirectory)
+  const remotesOutcome = cleanupPossible ? await detectRemotesOutcome(canonicalDirectory) : { ok: true, remotes: [] as string[] }
   if (!remotesOutcome.ok && cleanupConfigured) {
     // Anchor stability: a transient `git remote -v` failure must NOT
     // silently switch the repo anchor (remotes hash -> basename fallback),
@@ -680,10 +687,11 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => Promise<voi
     // gateway route than this project (release routes, sibling mappings);
     // such a worktree is only cleaned when THAT route opted in. Resolution
     // mirrors the plugin's real routing (resolveEngramState) exactly,
-    // including the projectFromRepositoryMapping precedence.
-    const resolveRouteForBranch = (branch: string): string =>
+    // including the projectFromRepositoryMapping precedence and per-checkout
+    // directory basenames (release-suffixed worktree names included).
+    const resolveRouteForBranch = (branch: string, checkoutDirectory: string): string =>
       resolveBranchRouteProject({
-        directoryBasename: routeBasename,
+        directoryBasename: repositoryDirectoryBasename(checkoutDirectory),
         branch,
         remotes: routeRemotes,
         options,
@@ -746,8 +754,8 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => Promise<voi
         }
         await ctx.storage.set(sessionStoreKey, JSON.parse(JSON.stringify(state)))
       },
-      isBranchRouteEnabled: (branch: string) => {
-        const route = resolveRouteForBranch(branch)
+      isBranchRouteEnabled: (branch: string, checkoutDirectory: string) => {
+        const route = resolveRouteForBranch(branch, checkoutDirectory)
         return shouldCleanupWorktrees(route, cleanupPolicy)
       },
       refreshWorktrees: async () => {
@@ -810,7 +818,11 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => Promise<voi
     worktreeIndexer?.dispose()
     // Await the cleaner's teardown so in-flight persistence (including the
     // flush of the pending trailing write) lands before the storage port is
-    // torn down.
+    // torn down. The SDK Cleanup contract is `() => Promise<void> | void`;
+    // a host that invokes this fire-and-forget still gets the synchronous
+    // prefix (abort, indexer dispose, disposed-flag, timer clears), and the
+    // flush is best-effort — the same residual as any host-not-awaiting
+    // teardown.
     await worktreeCleaner?.dispose()
     readySessions.clear()
     pendingSessionReadiness.clear()

@@ -123,6 +123,9 @@ async function withCleanupRoot(fn: (root: string) => Promise<void>): Promise<voi
   const root = await mkdtemp(path.join(tmpdir(), "engram-plugin-wiring-"))
   try {
     execFileSync("git", ["init", "-q", "-b", "main", root], {})
+    // CI runners have no global git identity; a commit without one fails.
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: root })
+    execFileSync("git", ["config", "user.name", "Plugin Test"], { cwd: root })
     await writeFile(path.join(root, "README.md"), "# test\n")
     execFileSync("git", ["add", "."], { cwd: root })
     execFileSync("git", ["commit", "-qm", "init"], { cwd: root })
@@ -141,22 +144,19 @@ async function waitForStorageWrite(storageMap: Map<string, unknown>): Promise<vo
 
 describe("worktree cleanup wiring", () => {
   test("a failed remotes lookup is not cached as an empty success", async () => {
-    await withCleanupRoot(async (root) => {
-      // First: git fails (no repository yet — but the dir exists, so use a
-      // plain directory that is not a repo).
-      const bare = await mkdtemp(path.join(tmpdir(), "engram-not-a-repo-"))
-      try {
-        expect(await detectRemotes(bare)).toEqual([])
-        // The failed lookup was evicted: after the directory becomes a
-        // repository with a remote, the next call retries and sees it.
-        execFileSync("git", ["init", "-q", "-b", "main", bare], {})
-        execFileSync("git", ["remote", "add", "origin", "https://github.com/example/repo.git"], { cwd: bare })
-        expect(await detectRemotes(bare)).toEqual(["https://github.com/example/repo.git"])
-      } finally {
-        await rm(bare, { recursive: true, force: true })
-      }
-      void root
-    })
+    const bare = await mkdtemp(path.join(tmpdir(), "engram-not-a-repo-"))
+    try {
+      // First: git fails (the directory is not a repository) and the
+      // failure is evicted from the memo.
+      expect(await detectRemotes(bare)).toEqual([])
+      // After the directory becomes a repository with a remote, the next
+      // call retries and sees it — a cached empty success would not.
+      execFileSync("git", ["init", "-q", "-b", "main", bare], {})
+      execFileSync("git", ["remote", "add", "origin", "https://github.com/example/repo.git"], { cwd: bare })
+      expect(await detectRemotes(bare)).toEqual(["https://github.com/example/repo.git"])
+    } finally {
+      await rm(bare, { recursive: true, force: true })
+    }
   })
 
   test("an explicit project restricts enablement to that project only", async () => {

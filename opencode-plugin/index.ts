@@ -736,7 +736,7 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => Promise<voi
         return scanSessionStores({
           prefix: sessionStorePrefix,
           ownPid: process.pid,
-          ownGeneration: sessionGeneration,
+          ownGeneration: generation,
           now: () => Date.now(),
           recencyWindowMs,
           isGenerationLive: (generation) => liveSetupGenerations.has(generation ?? ""),

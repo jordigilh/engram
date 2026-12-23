@@ -23,6 +23,7 @@ import {
   buildMcpServerConfigV2,
   deriveIdentity,
   mergeMcpEditor,
+  resolveBranchRouteProject,
   resolveRepositoryOptions,
   withWorkspaceContext,
   type EngramPluginOptions,
@@ -43,6 +44,7 @@ import {
 } from "./probe"
 import {
   createWorktreeCleaner,
+  DEFAULT_RECENT_SESSION_WINDOW_HOURS,
   shouldCleanupWorktrees,
   toEpochMs,
   type StoredSession,
@@ -505,8 +507,18 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
   // instance evaluates, so sibling sessions never race a second evaluator.
   // Report-only unless the deployment policy sets apply: true.
   const cleanupPolicy = options.worktreeCleanup || {}
-  const cleanupEnabled = shouldCleanupWorktrees(identity.project, cleanupPolicy)
-    || shouldCleanupWorktrees(canonicalIdentity.project, cleanupPolicy)
+  // The evaluator is created when ANY route this repository's branches can
+  // resolve to opted in — not just this project's own route. Without this,
+  // an opted-in branch-route target (a release route) could have no
+  // evaluator at all when this project's own route did not opt in; the
+  // per-candidate route gate keeps every non-opted branch's worktrees.
+  const cleanupRouteTargets = new Set<string>([identity.project, canonicalIdentity.project])
+  for (const route of Object.values(options.branchRoutes || {})) {
+    if (route) cleanupRouteTargets.add(route)
+  }
+  const cleanupEnabled = [...cleanupRouteTargets].some((route) =>
+    shouldCleanupWorktrees(route, cleanupPolicy),
+  )
   if (cleanupEnabled && directory.trim()) {
     // Every instance observes session events into the persisted liveness
     // index (session-event routing across sibling directories is not
@@ -534,30 +546,32 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
     // Per-instance storage keys: each plugin instance writes only its own
     // key, so cross-instance observation merges without a lost-update race;
     // the evaluator reads every instance's key through the prefix scan. The
-    // key hashes this SETUP's location directory (not the shared project
-    // canonical), so sibling worktree setups of one project loaded in one
-    // process never collide on a key.
-    const sessionStorePrefix = "engram.worktreeCleanup.sessions."
+    // prefix is scoped to this project's route so instances never adopt (or
+    // churn) foreign projects' observations, and the key hashes this SETUP's
+    // location directory (not the shared project canonical), so sibling
+    // worktree setups of one project loaded in one process never collide.
+    const sessionStorePrefix =
+      `engram.worktreeCleanup.sessions.${identity.project.replace(/[^a-z0-9-]/gi, "-")}` +
+      `-${createHash("sha256").update(identity.project).digest("hex").slice(0, 8)}.`
     const sessionStoreKey =
       `${sessionStorePrefix}${process.pid}.` +
       `${createHash("sha256").update(directory).digest("hex").slice(0, 8)}`
+    const recencyWindowMs =
+      (cleanupPolicy.recentSessionWindowHours ?? DEFAULT_RECENT_SESSION_WINDOW_HOURS) * 3600_000
     // Cross-route protection: a candidate branch may map to a different
     // gateway route than this project (release routes, sibling mappings);
     // such a worktree is only cleaned when THAT route opted in. Resolution
-    // mirrors the plugin's real routing (resolveEngramState): repository
-    // mappings are resolved from the canonical remotes so deployment
-    // `repositories.directories`/`remotes` overlays cannot diverge.
+    // mirrors the plugin's real routing (resolveEngramState) exactly,
+    // including the projectFromRepositoryMapping precedence.
     const routeBasename = repositoryDirectoryBasename(canonicalDirectory)
     const routeRemotes = await detectRemotes(canonicalDirectory)
-    const routeOptions = resolveRepositoryOptions(routeBasename, routeRemotes, options)
-    const resolveRouteForBranch = (branch: string): string => {
-      const resolved = deriveIdentity({
+    const resolveRouteForBranch = (branch: string): string =>
+      resolveBranchRouteProject({
         directoryBasename: routeBasename,
         branch,
-        options: routeOptions,
+        remotes: routeRemotes,
+        options,
       })
-      return resolved.project
-    }
     worktreeCleaner = createWorktreeCleaner({
       project: identity.project,
       canonicalDirectory,
@@ -603,10 +617,6 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
                 process.kill(pid, 0)
               } catch (error) {
                 if ((error as NodeJS.ErrnoException).code === "ESRCH") {
-                  // Confirmed dead instance: its store is still returned
-                  // (a recently-dead instance's sessions must keep blocking
-                  // removal), and its key is queued for removal after the
-                  // scan. EPERM means the process exists; keep its entries.
                   dead = true
                 }
               }
@@ -614,7 +624,25 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
             if (entry.value && typeof entry.value === "object") {
               stores.push(entry.value as Record<string, StoredSession>)
             }
-            if (dead) deadKeys.push(entry.key)
+            // A dead instance's key is retained until every entry ages out
+            // of the recency window: its liveness evidence must survive the
+            // instance, and the evaluator persists adopted entries into its
+            // own key, so removing an expired key loses nothing. PID reuse
+            // cannot resurrect a retained key's removal decision because a
+            // recycled PID's key parses as alive (kill succeeds) and is kept.
+            if (dead && entry.value && typeof entry.value === "object") {
+              const recencyCutoff = Date.now() - recencyWindowMs
+              const agedOut = Object.values(entry.value as Record<string, StoredSession>).every(
+                (session) => {
+                  const recency = Math.max(
+                    session?.updatedAtMs ?? 0,
+                    session?.observedAtMs ?? 0,
+                  )
+                  return recency < recencyCutoff
+                },
+              )
+              if (agedOut) deadKeys.push(entry.key)
+            }
           }
           after = scanned.next
           if (!after) break
@@ -649,15 +677,14 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
       },
       refreshWorktrees: async () => {
         const projectID = ctx.location.project?.id
-        if (projectID) {
-          await ctx.worktree.refresh({ projectID })
-        } else {
+        if (!projectID) {
           // Degenerate location (no project id): tolerating it as an
-          // evaluator means the registry-refresh skip must be diagnosable.
-          console.error(
-            "[engram-plugin] worktree-cleanup skipped worktree refresh: no project id in location",
-          )
+          // evaluator means the registry refresh cannot run — throw so
+          // refreshRegistry arms the pending-retry flag instead of silently
+          // resolving the skip and letting OpenCode's inventory drift.
+          throw new Error("no project id in location")
         }
+        await ctx.worktree.refresh({ projectID })
       },
     })
     worktreeCleaner.start()

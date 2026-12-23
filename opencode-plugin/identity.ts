@@ -131,6 +131,28 @@ export function deriveIdentity(input: DeriveIdentityInput): ResolvedIdentity {
   return { project, family, branchSuffix }
 }
 
+/**
+ * Resolve the gateway route a candidate branch maps to, with exactly the
+ * precedence the plugin's own routing (resolveEngramState) uses: repository
+ * mappings are resolved from the remotes, a branch route overrides a
+ * repository-mapped default, and an explicit top-level project wins over
+ * both. Used by the worktree cleanup's cross-route protection (#356).
+ */
+export function resolveBranchRouteProject(input: {
+  directoryBasename: string
+  branch: string
+  remotes: string[]
+  options: RepositoryIdentityOptions
+}): string {
+  const resolved = resolveRepositoryOptions(input.directoryBasename, input.remotes, input.options)
+  return deriveIdentity({
+    directoryBasename: input.directoryBasename,
+    branch: input.branch,
+    options: resolved,
+    projectFromRepositoryMapping: !input.options.project && Boolean(resolved.project),
+  }).project
+}
+
 /** Native V2 (OpenCode 2.x) remote server shape. V2 enables OAuth by default,
  *  so the LAN gateway entry must opt out explicitly; `disabled: false` is the
  *  explicit enabled state for the server. */

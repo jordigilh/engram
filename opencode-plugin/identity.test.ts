@@ -4,6 +4,7 @@ import {
   buildMcpServerConfigV2,
   mergeMcpEditor,
   normalizeRepositoryRemote,
+  resolveBranchRouteProject,
   resolveRepositoryOptions,
   withWorkspaceContext,
 } from "./identity"
@@ -135,6 +136,53 @@ describe("repository mappings", () => {
     )
 
     expect(options).toEqual({ project: "dcm", family: "dcm" })
+  })
+})
+
+describe("resolveBranchRouteProject (cross-route protection parity)", () => {
+  const remotes = ["https://github.com/dcm-project/dcm.git"]
+
+  test("a branch route overrides a repository-mapped default", () => {
+    // The repository mapping sets project "dcm" (the mapped default); the
+    // branch route for this branch maps to a release route: the branch
+    // route wins, exactly like the plugin's own routing.
+    const project = resolveBranchRouteProject({
+      directoryBasename: "dcm",
+      branch: "release/v1.5",
+      remotes,
+      options: {
+        repositories: { remotes: { "https://github.com/dcm-project/dcm": { project: "dcm" } } },
+        branchRoutes: { "release/v1.5": "dcm-release" },
+      },
+    })
+    expect(project).toBe("dcm-release")
+  })
+
+  test("an explicit top-level project wins over both mapping and branch routes", () => {
+    const project = resolveBranchRouteProject({
+      directoryBasename: "dcm",
+      branch: "release/v1.5",
+      remotes,
+      options: {
+        project: "explicit-route",
+        repositories: { remotes: { "https://github.com/dcm-project/dcm": { project: "dcm" } } },
+        branchRoutes: { "release/v1.5": "dcm-release" },
+      },
+    })
+    expect(project).toBe("explicit-route")
+  })
+
+  test("a repository-mapped default applies when no branch route matches", () => {
+    const project = resolveBranchRouteProject({
+      directoryBasename: "dcm",
+      branch: "feature/no-route",
+      remotes,
+      options: {
+        repositories: { remotes: { "https://github.com/dcm-project/dcm": { project: "dcm" } } },
+        branchRoutes: { "release/v1.5": "dcm-release" },
+      },
+    })
+    expect(project).toBe("dcm")
   })
 })
 

@@ -482,6 +482,94 @@ export function parseGitHubSlug(url: string): string | undefined {
   return match ? `${match[1]}/${match[2]}` : undefined
 }
 
+/** Injected filesystem surface for takeOverStaleLock so tests can control
+ * the contender schedule (interleavings) deterministically. */
+export interface LockTakeoverOps {
+  rename: (from: string, to: string) => Promise<void>
+  readFile: (path: string) => Promise<string>
+  stat: (path: string) => Promise<{ mtimeMs: number }>
+  rm: (path: string) => Promise<void>
+  writeExclusive: (path: string, content: string) => Promise<void>
+  now: () => number
+}
+
+export interface LockTakeoverInput {
+  lockPath: string
+  /** The exact raw record content judged stale (structured path); undefined
+   * for a malformed record (staleness of the renamed file decides). */
+  expectedRaw: string | undefined
+  /** Staleness threshold: a renamed lock whose mtime is fresher than this
+   * window was replaced by a contender and must be restored. */
+  staleMs: number
+  /** The new lock content this holder writes on success. */
+  newRecord: string
+  ops: LockTakeoverOps
+}
+
+/**
+ * Rename-based stale-lock takeover: atomic for the unlink window. The
+ * rename itself is the winner election — if a contender replaced the lock
+ * after our staleness judgment, the renamed content (fresh mtime, or a
+ * record differing from the one judged stale) is restored and the takeover
+ * fails. The lock file is never unlinked without the atomic rename step.
+ */
+export async function takeOverStaleLock(input: LockTakeoverInput): Promise<boolean> {
+  const { lockPath, expectedRaw, staleMs, newRecord, ops } = input
+  const stalePath = `${lockPath}.stale-${process.pid}`
+  try {
+    await ops.rename(lockPath, stalePath)
+  } catch {
+    return false // A contender already removed or replaced it.
+  }
+  let restore = false
+  try {
+    const stats = await ops.stat(stalePath)
+    if (ops.now() - stats.mtimeMs < staleMs) {
+      // The renamed lock is FRESHER than the staleness window: it is a
+      // contender's replacement, not the record we judged stale.
+      restore = true
+    } else if (expectedRaw !== undefined) {
+      const raw = await ops.readFile(stalePath)
+      if (raw !== expectedRaw) {
+        // Structured path: the complete record must match the one judged
+        // stale; anything else is a replacement holder's lock.
+        restore = true
+      }
+    }
+  } catch {
+    // Unreadable renamed lock (malformed-record path): the atomic rename
+    // already won; staleness was verified before it.
+  }
+  if (restore) {
+    // If a contender already wrote a fresh lock in the window, restoring
+    // would clobber it — drop the renamed copy instead.
+    try {
+      await ops.stat(lockPath)
+      await ops.rm(stalePath)
+    } catch {
+      try {
+        await ops.rename(stalePath, lockPath)
+      } catch {
+        /* best effort restore */
+      }
+    }
+    return false
+  }
+  try {
+    await ops.writeExclusive(lockPath, newRecord)
+    await ops.rm(stalePath)
+    return true
+  } catch {
+    // Another contender wrote first: leave their lock in place.
+    try {
+      await ops.rm(stalePath)
+    } catch {
+      /* best effort */
+    }
+    return false
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Orchestrator
 // ---------------------------------------------------------------------------
@@ -744,24 +832,49 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     await mkdir(lockDirectory, { recursive: true })
     const record: LockRecord = { pid: process.pid, startedAt: await readProcessStart(process.pid, runPs).catch(() => undefined) || "" }
     const write = async () => writeFile(lockPath, `${JSON.stringify(record)}\n`, { flag: "wx" })
-    // Release only a lock that still belongs to this holder: an unrelated
-    // evaluator must never have its lock unlinked by someone else's cleanup.
+    // Real-filesystem ops for the rename-based takeover; tests inject a
+    // scripted schedule through the exported takeOverStaleLock instead.
+    const takeoverOps: LockTakeoverOps = {
+      rename: (from, to) => rename(from, to),
+      readFile: (target) => readFile(target, "utf8"),
+      stat: (target) => stat(target),
+      rm: (target) => rm(target, { force: true }),
+      writeExclusive: (target, content) => writeFile(target, content, { flag: "wx" }),
+      now,
+    }
+    // Release only a lock that still belongs to this holder, via the same
+    // rename-based pattern as the takeover: an unrelated evaluator must
+    // never have its lock destroyed by someone else's cleanup.
     const ownRelease = async () => {
+      const releasePath = `${lockPath}.release-${process.pid}`
       try {
-        const current = await readFile(lockPath, "utf8")
-        const currentRecord = JSON.parse(current) as Partial<LockRecord>
-        if (currentRecord.pid !== process.pid || currentRecord.startedAt !== record.startedAt) return
+        await rename(lockPath, releasePath)
       } catch {
         return
       }
-      // Re-verify immediately before the unlink (same narrowing pattern as
-      // the steal path): a contender that replaced the lock in the window
-      // between the read and the rm must not have its lock destroyed.
-      const recheck = await readLockRecord()
-      if (!recheck || recheck.pid !== process.pid || recheck.startedAt !== record.startedAt) {
-        return
+      try {
+        const raw = await readFile(releasePath, "utf8")
+        const currentRecord = JSON.parse(raw) as Partial<LockRecord>
+        if (currentRecord.pid !== process.pid || currentRecord.startedAt !== record.startedAt) {
+          // Not ours: restore unless a contender already took lockPath.
+          try {
+            await stat(lockPath)
+            await rm(releasePath, { force: true })
+          } catch {
+            await rename(releasePath, lockPath).catch(() => {})
+          }
+          return
+        }
+        await rm(releasePath, { force: true })
+      } catch {
+        // Unreadable renamed content: restore fail-safe.
+        try {
+          await stat(lockPath)
+          await rm(releasePath, { force: true })
+        } catch {
+          await rename(releasePath, lockPath).catch(() => {})
+        }
       }
-      await rm(lockPath, { force: true })
     }
     const ownLock = { held: true, release: ownRelease }
     ownRecord = record
@@ -816,29 +929,22 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           startMismatch = currentStart !== existing.startedAt
         }
         if (shouldStealLock({ mtimeAgeMs, pidDead, startMismatch }, lockStaleMs)) {
-          // Re-verify the victim immediately before unlinking: a contender
-          // may have replaced the stale holder's lock with a fresh one since
-          // the check. Unlinking a different record than the one judged
-          // stale would destroy a live holder's lock.
-          const recheck = await readLockRecord()
-          if (
-            !recheck ||
-            recheck.pid !== existing.pid ||
-            recheck.startedAt !== existing.startedAt
-          ) {
-            return noLock
-          }
-          await rm(lockPath, { force: true })
-          try {
-            await write()
-            log(
-              `[engram-plugin] worktree-cleanup stole stale lock ${lockPath} ` +
-                `(pid ${existing.pid} dead=${pidDead} reused=${startMismatch === true})`,
-            )
-            return ownLock
-          } catch {
-            return noLock
-          }
+          // Rename-based takeover: the atomic rename is the winner
+          // election; a contender's replacement (fresh mtime or a record
+          // differing from the COMPLETE one judged stale) is restored.
+          const won = await takeOverStaleLock({
+            lockPath,
+            expectedRaw: raw,
+            staleMs: lockStaleMs,
+            newRecord: `${JSON.stringify(record)}\n`,
+            ops: takeoverOps,
+          })
+          if (!won) return noLock
+          log(
+            `[engram-plugin] worktree-cleanup stole stale lock ${lockPath} ` +
+              `(pid ${existing.pid} dead=${pidDead} reused=${startMismatch === true})`,
+          )
+          return ownLock
         }
         if (mtimeAgeMs >= lockStaleMs) {
           logMetric({
@@ -856,81 +962,93 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         )
         return noLock
       }
-      // Malformed lock with a real mtime: staleness decides, re-verified
-      // immediately before the unlink so a fresh replacement lock written
-      // by a contender in the interim is never destroyed.
+      // Malformed lock with a real mtime: the rename-based takeover decides
+      // (a fresh replacement written after the staleness check has a fresh
+      // mtime on the renamed file and is restored).
       if (mtimeAgeMs >= lockStaleMs) {
-        const recheck = await stat(lockPath).catch(() => undefined)
-        if (!recheck || now() - recheck.mtimeMs < lockStaleMs) return noLock
-        await rm(lockPath, { force: true })
-        try {
-          await write()
-          return ownLock
-        } catch {
-          return noLock
-        }
+        const won = await takeOverStaleLock({
+          lockPath,
+          expectedRaw: undefined,
+          staleMs: lockStaleMs,
+          newRecord: `${JSON.stringify(record)}\n`,
+          ops: takeoverOps,
+        })
+        return won ? ownLock : noLock
       }
       return noLock
     }
   }
 
-  /** Read and parse the current lock record, or undefined when unavailable. */
-  async function readLockRecord(): Promise<LockRecord | undefined> {
-    try {
-      const raw = await readFile(lockPath, "utf8")
-      const parsed = JSON.parse(raw) as LockRecord
-      return typeof parsed.pid === "number" ? parsed : undefined
-    } catch {
-      return undefined
-    }
-  }
 
   // -- helpers -----------------------------------------------------------
   const sessionIndex = new Map<string, StoredSession>()
   let sessionIndexLoaded = false
 
-  async function ensureSessionIndex(): Promise<void> {
-    if (sessionIndexLoaded || !loadSessionStores) return
-    sessionIndexLoaded = true
-    await mergeStoredSessions()
+  async function ensureSessionIndex(): Promise<boolean> {
+    if (sessionIndexLoaded || !loadSessionStores) return true
+    if (await mergeStoredSessions()) {
+      sessionIndexLoaded = true
+      return true
+    }
+    // A failed initial load leaves the index unmarked so the next
+    // evaluation retries it; an empty index must never masquerade as
+    // "no live sessions".
+    return false
   }
 
   /**
    * Merge entries persisted by every plugin instance into the in-memory
    * index. Each instance writes only its own storage key (single-writer per
-   * key), so cross-instance observation merges without a lost-update race;
-   * in-memory entries win (they are the most recent observation) and
-   * stored-only entries are adopted so a restarting evaluator sees what
-   * sibling instances observed.
+   * key), so cross-instance observation merges without a lost-update race.
+   * Per session ID, the FRESHEST evidence wins: a sibling's newer
+   * observation replaces an older local entry, so a session a sibling saw
+   * seconds ago is not shadowed by this instance's stale view. Returns
+   * false when the storage refresh failed so callers can fail closed.
    */
-  async function mergeStoredSessions(): Promise<void> {
-    if (!loadSessionStores) return
+  async function mergeStoredSessions(): Promise<boolean> {
+    if (!loadSessionStores) return true
     try {
       const stores = await loadSessionStores()
-      if (!Array.isArray(stores)) return
+      if (!Array.isArray(stores)) return true
+      let adopted = false
       for (const stored of stores) {
         if (!stored || typeof stored !== "object") continue
         for (const [id, entry] of Object.entries(stored)) {
-          if (sessionIndex.has(id)) continue
           if (
-            entry &&
-            typeof entry === "object" &&
-            typeof entry.directory === "string" &&
-            (typeof entry.updatedAtMs === "number" || typeof entry.observedAtMs === "number")
+            !entry ||
+            typeof entry !== "object" ||
+            typeof entry.directory !== "string" ||
+            (typeof entry.updatedAtMs !== "number" && typeof entry.observedAtMs !== "number")
           ) {
-            // Expired stored entries are never adopted: pruning must stick
-            // across the merge, or the index would grow without bound.
-            if (isExpiredEntry(entry as StoredSession)) continue
-            sessionIndex.set(id, {
-              directory: entry.directory,
-              updatedAtMs: typeof entry.updatedAtMs === "number" ? entry.updatedAtMs : undefined,
-              observedAtMs: typeof entry.observedAtMs === "number" ? entry.observedAtMs : undefined,
-            })
+            continue
+          }
+          const candidate = {
+            directory: entry.directory,
+            updatedAtMs: typeof entry.updatedAtMs === "number" ? entry.updatedAtMs : undefined,
+            observedAtMs: typeof entry.observedAtMs === "number" ? entry.observedAtMs : undefined,
+          }
+          // Expired stored entries are never adopted: pruning must stick
+          // across the merge, or the index would grow without bound.
+          if (isExpiredEntry(candidate)) continue
+          const existing = sessionIndex.get(id)
+          if (!existing) {
+            sessionIndex.set(id, candidate)
+            adopted = true
+            continue
+          }
+          // Freshest evidence wins: a sibling's newer observation replaces
+          // the older local entry.
+          if (sessionRecencyMs(candidate)! > sessionRecencyMs(existing)!) {
+            sessionIndex.set(id, candidate)
+            adopted = true
           }
         }
       }
+      if (adopted) persistSessionIndex()
+      return true
     } catch {
-      /* unreadable storage: keep the in-memory view */
+      /* unreadable storage: keep the in-memory view, fail closed */
+      return false
     }
   }
 
@@ -1527,13 +1645,18 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
   async function listPurgeableTrash(): Promise<string[]> {
     const purgeable: string[] = []
     for (const pool of policy.poolDirectories || []) {
+      let poolReal: string
       let trashDir: string
       try {
-        const poolReal = await realpath(pool)
+        poolReal = await realpath(pool)
         trashDir = await realpath(path.join(poolReal, TRASH_DIRECTORY_NAME))
       } catch {
         continue
       }
+      // The resolved trash root must sit strictly inside the resolved pool
+      // BEFORE any entry is read: a symlinked `.engram-trash` escaping the
+      // pool must never be purged from.
+      if (!isPathInside(poolReal, trashDir) || trashDir === poolReal) continue
       let entries: string[]
       try {
         entries = await readdir(trashDir)
@@ -1551,6 +1674,8 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         } catch {
           continue
         }
+        // Re-checked at the deletion boundary: an entry that resolves
+        // outside the trash root (symlink escape) is never purgeable.
         if (!isPathInside(trashDir, targetReal) || targetReal === trashDir) continue
         purgeable.push(targetReal)
       }
@@ -1603,9 +1728,10 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     const owned = entries.every((filePath) => isOwnedCachePath(filePath))
     if (!owned) return false
     if (!cleanCaches) return true // dry-run: report the removal apply would perform
-    // Disposal must abort before the destructive cache deletion.
-    if (disposed) return undefined
+    // Disposal is re-checked INSIDE the deletion loop: each cache directory
+    // is a separate destructive mutation, and dispose can fire between them.
     for (const name of PLUGIN_OWNED_CACHE_PATHS) {
+      if (disposed) return undefined
       await rm(path.join(directory, name), { recursive: true, force: true })
     }
     const after = await runGit(statusArgs, directory)
@@ -1726,9 +1852,23 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       if (refreshPending) await refreshRegistry()
       // First load and sibling merge share one storage read: the merge is
       // only needed to adopt entries observed since this instance loaded.
+      // A failed refresh fails the whole evaluation closed: sibling
+      // liveness evidence must be current before any destructive decision.
       const wasLoaded = sessionIndexLoaded
-      await ensureSessionIndex()
-      if (wasLoaded) await mergeStoredSessions()
+      if (!(await ensureSessionIndex())) {
+        log(
+          "[engram-plugin] worktree-cleanup skipped evaluation: session-store refresh failed; " +
+            "sibling liveness cannot be verified",
+        )
+        return
+      }
+      if (wasLoaded && !(await mergeStoredSessions())) {
+        log(
+          "[engram-plugin] worktree-cleanup skipped evaluation: session-store refresh failed; " +
+            "sibling liveness cannot be verified",
+        )
+        return
+      }
       pruneSessionIndex()
       sessionRealCache.clear()
       const [worktreeList, repo] = await Promise.all([
@@ -1831,13 +1971,18 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         // minutes (gh subprocess waits), so session liveness is re-read
         // immediately before the destructive action — including entries
         // sibling instances observed and persisted during the confirmation.
+        // A failed store refresh keeps the candidate: sibling liveness
+        // cannot be verified, so nothing is destroyed on stale evidence.
         let finalReal: string
         try {
           finalReal = await realpath(candidate.directory)
         } catch {
           continue
         }
-        await mergeStoredSessions()
+        if (!(await mergeStoredSessions())) {
+          log(`[engram-plugin] worktree-cleanup kept ${candidate.directory}: session-store refresh failed at the removal boundary`)
+          continue
+        }
         pruneSessionIndex()
         if (await liveSessionFor(finalReal)) {
           log(`[engram-plugin] worktree-cleanup kept ${candidate.directory}: a live session appeared during confirmation`)
@@ -1918,6 +2063,22 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       if (gitEntry !== "absent") return undefined
       const bareProbe = await runGit(["rev-parse", "--is-bare-repository"], candidateReal)
       if (bareProbe.ok && bareProbe.stdout.trim() === "true") return undefined
+      // Ancestor re-check against a FRESH worktree listing: a worktree
+      // registered beneath this directory since the scan must keep it, and
+      // a failed listing fails closed.
+      const listing = await runGit(["worktree", "list", "--porcelain"], canonicalDirectory)
+      if (!listing.ok) return undefined
+      for (const registered of parseWorktreeList(listing.stdout)) {
+        let registeredReal: string
+        try {
+          registeredReal = await realpath(registered.directory)
+        } catch {
+          registeredReal = path.resolve(registered.directory)
+        }
+        if (isPathInside(candidateReal, registeredReal) && candidateReal !== registeredReal) {
+          return undefined
+        }
+      }
       const fresh: WorktreeCandidate = { ...candidate, liveSession }
       return decideWorktreeRemoval(fresh)
     }

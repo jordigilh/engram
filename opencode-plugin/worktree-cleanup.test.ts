@@ -19,6 +19,7 @@ import {
   parseWorktreeList,
   shouldCleanupWorktrees,
   shouldStealLock,
+  takeOverStaleLock,
   toEpochMs,
   type GithubFacts,
   type WorktreeCandidate,
@@ -447,6 +448,169 @@ describe("helpers", () => {
     expect(isPathInside("/a/b", "/a/b/..foo/bar")).toBe(true)
     expect(isPathInside("/a/b", "/a")).toBe(false)
     expect(isPathInside("/a/b", "/a/..")).toBe(false)
+  })
+
+  // -------------------------------------------------------------------------
+  // Lock takeover schedules (scripted contender interleavings)
+  // -------------------------------------------------------------------------
+
+  interface ScriptedFile {
+    content?: string
+    mtimeMs: number
+  }
+
+  function scriptedOps(initial: Map<string, ScriptedFile>, clock: { now: number }) {
+    const files = new Map(initial)
+    const events: string[] = []
+    const ops = {
+      rename: async (from: string, to: string) => {
+        const file = files.get(from)
+        if (!file) throw new Error(`ENOENT ${from}`)
+        files.delete(from)
+        files.set(to, file)
+        events.push(`rename ${from} -> ${to}`)
+      },
+      readFile: async (target: string) => {
+        const file = files.get(target)
+        if (!file) throw new Error(`ENOENT ${target}`)
+        return file.content ?? ""
+      },
+      stat: async (target: string) => {
+        const file = files.get(target)
+        if (!file) throw new Error(`ENOENT ${target}`)
+        return { mtimeMs: file.mtimeMs }
+      },
+      rm: async (target: string) => {
+        files.delete(target)
+        events.push(`rm ${target}`)
+      },
+      writeExclusive: async (target: string, content: string) => {
+        if (files.has(target)) throw new Error("EEXIST")
+        files.set(target, { content, mtimeMs: clock.now })
+        events.push(`write ${target}`)
+      },
+      now: () => clock.now,
+      files,
+      events,
+    }
+    return ops
+  }
+
+  describe("takeOverStaleLock schedules", () => {
+    const lockPath = "/locks/project.lock"
+    const staleRecord = `${JSON.stringify({ pid: 111, startedAt: "old start" })}\n`
+    const newRecord = `${JSON.stringify({ pid: process.pid, startedAt: "my start" })}\n`
+    const replacementRecord = () => `${JSON.stringify({ pid: 222, startedAt: "contender" })}\n`
+
+    test("structured steal wins when the stale record is intact", async () => {
+      const clock = { now: 10_000 }
+      const ops = scriptedOps(new Map([[lockPath, { content: staleRecord, mtimeMs: 0 }]]), clock)
+      const won = await takeOverStaleLock({
+        lockPath,
+        expectedRaw: staleRecord,
+        staleMs: 1_000,
+        newRecord,
+        ops,
+      })
+      expect(won).toBe(true)
+      expect(ops.files.get(lockPath)?.content).toBe(newRecord)
+      expect(ops.files.has(`${lockPath}.stale-${process.pid}`)).toBe(false)
+    })
+
+    test("structured steal restores a contender's replacement (content differs)", async () => {
+      const clock = { now: 10_000 }
+      const replacement = replacementRecord()
+      // The renamed file holds the contender's record with a stale-looking
+      // mtime: only the complete-record comparison catches the replacement.
+      const ops = scriptedOps(new Map([[lockPath, { content: replacement, mtimeMs: 0 }]]), clock)
+      const won = await takeOverStaleLock({
+        lockPath,
+        expectedRaw: staleRecord,
+        staleMs: 1_000,
+        newRecord,
+        ops,
+      })
+      expect(won).toBe(false)
+      // The contender's lock is restored intact.
+      expect(ops.files.get(lockPath)?.content).toBe(replacement)
+      expect(ops.files.has(`${lockPath}.stale-${process.pid}`)).toBe(false)
+    })
+
+    test("structured steal restores when the renamed mtime is fresh", async () => {
+      const clock = { now: 10_000 }
+      const ops = scriptedOps(new Map([[lockPath, { content: staleRecord, mtimeMs: 9_500 }]]), clock)
+      const won = await takeOverStaleLock({
+        lockPath,
+        expectedRaw: staleRecord,
+        staleMs: 1_000,
+        newRecord,
+        ops,
+      })
+      expect(won).toBe(false)
+      expect(ops.files.get(lockPath)?.content).toBe(staleRecord)
+    })
+
+    test("malformed-record takeover wins when stale, restores when fresh", async () => {
+      const clock = { now: 10_000 }
+      const staleOps = scriptedOps(new Map([[lockPath, { content: "not json", mtimeMs: 0 }]]), clock)
+      expect(
+        await takeOverStaleLock({ lockPath, expectedRaw: undefined, staleMs: 1_000, newRecord, ops: staleOps }),
+      ).toBe(true)
+      expect(staleOps.files.get(lockPath)?.content).toBe(newRecord)
+
+      const freshOps = scriptedOps(new Map([[lockPath, { content: "not json", mtimeMs: 9_999 }]]), clock)
+      expect(
+        await takeOverStaleLock({ lockPath, expectedRaw: undefined, staleMs: 1_000, newRecord, ops: freshOps }),
+      ).toBe(false)
+      expect(freshOps.files.get(lockPath)?.content).toBe("not json")
+    })
+
+    test("a contender that wins the fresh write keeps its lock", async () => {
+      const clock = { now: 10_000 }
+      const ops = scriptedOps(new Map([[lockPath, { content: staleRecord, mtimeMs: 0 }]]), clock)
+      // The contender writes a new lock at lockPath the moment our renamed
+      // copy is verified: the wx write fails and the contender's lock stays.
+      const originalWrite = ops.writeExclusive
+      ops.writeExclusive = async (target: string, content: string) => {
+        if (target === lockPath && !ops.files.has(lockPath)) {
+          ops.files.set(lockPath, { content: replacementRecord(), mtimeMs: clock.now })
+        }
+        return originalWrite(target, content)
+      }
+      const won = await takeOverStaleLock({
+        lockPath,
+        expectedRaw: staleRecord,
+        staleMs: 1_000,
+        newRecord,
+        ops,
+      })
+      expect(won).toBe(false)
+      expect(ops.files.get(lockPath)?.content).toBe(replacementRecord())
+      expect(ops.files.has(`${lockPath}.stale-${process.pid}`)).toBe(false)
+    })
+
+    test("a replacement written during the restore window is not clobbered", async () => {
+      const clock = { now: 10_000 }
+      const ops = scriptedOps(new Map([[lockPath, { content: staleRecord, mtimeMs: 9_999 }]]), clock)
+      // The contender writes at lockPath right after our rename: restore
+      // must drop the renamed copy instead of clobbering the fresh lock.
+      const originalStat = ops.stat
+      ops.stat = async (target: string) => {
+        if (target === lockPath && !ops.files.has(lockPath)) {
+          ops.files.set(lockPath, { content: replacementRecord(), mtimeMs: clock.now })
+        }
+        return originalStat(target)
+      }
+      const won = await takeOverStaleLock({
+        lockPath,
+        expectedRaw: staleRecord,
+        staleMs: 1_000,
+        newRecord,
+        ops,
+      })
+      expect(won).toBe(false)
+      expect(ops.files.get(lockPath)?.content).toBe(replacementRecord())
+    })
   })
   test("parseTrashEntryAgeMs", () => {
     expect(parseTrashEntryAgeMs("1700000000000-name")).toBe(1700000000000)
@@ -1282,8 +1446,112 @@ describe("worktree cleaner lifecycle", () => {
     await rm(cleaner.lockPath, { force: true })
   }, 30_000)
 
-  test("a failed registry refresh is retried on the next evaluation", async () => {
-    const dir = await harness.makeWorktree("386-refresh", "386-refresh-retry")
+  test("disposal during the cache-deletion loop aborts the deletion", async () => {
+    const dir = await harness.makeWorktree("390-dispose", "390-dispose-mid-cache")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    await mkdir(path.join(dir, ".zvec-grep"), { recursive: true })
+    await writeFile(path.join(dir, ".zvec-grep", "manifest.json"), "{}\n")
+    await mkdir(path.join(dir, ".serena"), { recursive: true })
+    await writeFile(path.join(dir, ".serena", "cache.bin"), "x\n")
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "390-dispose-mid-cache", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "390", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 390 }))
+    let cleanerRef: ReturnType<typeof createWorktreeCleaner> | undefined
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true },
+      {
+        // Dispose fires during the post-clean status call, i.e. between the
+        // first and second cache deletion... the in-loop guard must abort
+        // before the FIRST deletion.
+        runGit: async (args, cwd) => {
+          if (args[0] === "status" && cwd === dir && cleanerRef) {
+            await Promise.resolve()
+            cleanerRef.dispose()
+          }
+          return execGit(args, cwd ?? harness.canonical)
+        },
+      },
+    )
+    cleanerRef = cleaner
+    await cleaner.evaluate("test-dispose-mid-cache")
+    // Both cache directories survive: the deletion loop aborted.
+    expect(await pathExists(path.join(dir, ".zvec-grep"))).toBe(true)
+    expect(await pathExists(path.join(dir, ".serena"))).toBe(true)
+  })
+
+  test("an expired entry under an escaping trash root is never purged", async () => {
+    const outside = path.join(harness.root, "escape-target")
+    await mkdir(outside, { recursive: true })
+    await writeFile(path.join(outside, "old.txt"), "precious\n")
+    const pool2 = path.join(harness.root, "pool3")
+    await mkdir(pool2, { recursive: true })
+    await (await import("node:fs/promises")).symlink(outside, path.join(pool2, ".engram-trash"))
+    const cleaner = createWorktreeCleaner({
+      project: "engram",
+      canonicalDirectory: harness.canonical,
+      policy: { poolDirectories: [pool2], apply: true, projects: ["engram"] },
+      log: (message) => harness.logs.push(message),
+      lockDirectory: harness.lockDir,
+      minEvaluationIntervalMs: 0,
+      lockStaleMs: 1,
+      loadSessionStores: async () => [],
+      runGh: async () => ({ ok: true, stdout: "[]", stderr: "" }),
+    })
+    await cleaner.evaluate("test-escaping-trash-purge")
+    cleaner.dispose()
+    expect(await pathExists(path.join(outside, "old.txt"))).toBe(true)
+  })
+
+  test("a newer sibling observation replaces the older local entry", async () => {
+    const dir = await harness.makeWorktree("391-merge", "391-newer-sibling")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "391-newer-sibling", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "391", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 391 }))
+    // Local view: the session was last seen long ago (would NOT block).
+    let clock = Date.now() - 90 * 24 * 3600 * 1000
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true },
+      { now: () => clock },
+    )
+    harness.sessionInfos.set("ses_merge", { directory: dir, updatedAtMs: Date.now() - 90 * 24 * 3600 * 1000 })
+    await cleaner.observeSession("ses_merge")
+    // Sibling observed the same session seconds ago: the fresher evidence
+    // must win over the stale local entry.
+    harness.storedSessions = {
+      ses_merge: { directory: dir, updatedAtMs: Date.now() - 1000, observedAtMs: Date.now() - 1000 },
+    }
+    clock = Date.now()
+    await cleaner.evaluate("test-newer-sibling")
+    cleaner.dispose()
+    expect(await pathExists(dir)).toBe(true)
+    expect(harness.logs.some((line) => line.includes("a live session references the directory"))).toBe(true)
+  }, 30_000)
+
+  test("a failed session-store refresh fails the evaluation closed", async () => {
+    const dir = await harness.makeWorktree("392-storefail", "392-store-refresh-failure")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "392-store-refresh-failure", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "392", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 392 }))
+    let refreshCalls = 0
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true },
+      {
+        loadSessionStores: async () => {
+          refreshCalls += 1
+          throw new Error("storage unavailable")
+        },
+      },
+    )
+    await cleaner.evaluate("test-store-failure")
+    cleaner.dispose()
+    // The evaluation aborted before any destructive decision.
+    expect(await pathExists(dir)).toBe(true)
+    expect(
+      harness.logs.some((line) => line.includes("session-store refresh failed")),
+    ).toBe(true)
+    expect(refreshCalls).toBeGreaterThanOrEqual(1)
+  })
+
+  test("a failed registry refresh is retried on the next evaluation", async () => {    const dir = await harness.makeWorktree("386-refresh", "386-refresh-retry")
     const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
     setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "386-refresh-retry", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
     setGhState(["issue", "view", "386", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 386 }))

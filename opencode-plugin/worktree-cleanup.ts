@@ -696,6 +696,10 @@ export interface GenerationsLockHandle {
   held: true
   entryPath: string
   tempPath: string
+  /** The NORMALIZED record actually serialized into the entry and the
+   * tombstone (a nonce is generated when the input record omitted one) —
+   * the heartbeat's ownership comparison must use this, not the input. */
+  record: LockRecord
 }
 
 /**
@@ -1221,7 +1225,7 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
     await ops.utimes(legacyPath, stamp, stamp).catch(() => {})
   }
 
-  return { held: true, entryPath, tempPath }
+  return { held: true, entryPath, tempPath, record: normalizedRecord }
 }
 
 // ---------------------------------------------------------------------------
@@ -1756,7 +1760,11 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       // evaluation must never delete the current holder's entry.
       const entryPath = handle.entryPath
       const tempPath = handle.tempPath
-      ownRecord = record
+      // The NORMALIZED record (with the lockNonce the wiring always sets,
+      // but the release and heartbeat must compare exactly what was
+      // serialized).
+      const heldRecord = handle.record
+      ownRecord = heldRecord
       ownEntryPath = entryPath
       activeHold = true
       // Release: our entry name embeds pid+start+nonce — no other live
@@ -1782,10 +1790,10 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           // releaseTombstone.
           await removeOwnRecordAt({
             target: lockPath,
-            claimPath: `${lockPath}.release-${record.pid}`,
-            pid: record.pid,
-            startedAt: record.startedAt,
-            nonce: record.nonce,
+            claimPath: `${lockPath}.release-${heldRecord.pid}`,
+            pid: heldRecord.pid,
+            startedAt: heldRecord.startedAt,
+            nonce: heldRecord.nonce,
             ops: {
               rename: (from, to) => rename(from, to),
               readFile: (target) => readFile(target, "utf8"),
@@ -2752,7 +2760,13 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
    * aborts before any further mutation — two evaluators must never act
    * concurrently. */
   async function refreshLockMtime(): Promise<boolean> {
-    if (!ownRecord || !ownEntryPath) return false
+    if (!ownRecord || !ownEntryPath) {
+      // Unset state means the heartbeat fired outside a held evaluation
+      // (an ordering regression): ownership is unprovable, and the abort
+      // must be as observable as every other ownership-loss path.
+      log("[engram-plugin] worktree-cleanup aborted evaluation: lock state missing at heartbeat")
+      return false
+    }
     const currentRecord = parseLockRecord(await readFile(ownEntryPath, "utf8").catch(() => undefined))
     if (currentRecord === undefined) {
       // Missing or unparseable entry: ownership is unprovable. Fail closed.

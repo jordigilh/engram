@@ -473,6 +473,18 @@ function readProcessStart(pid: number, runPs: (args: string[]) => Promise<Proces
   )
 }
 
+/** Parse a lock record from raw bytes; undefined when absent or garbage.
+ * Single source of truth for the ownership-check contract (read → parse →
+ * compare) used by acquisition, release, and the heartbeat. */
+function parseLockRecord(raw: string | undefined): Partial<LockRecord> | undefined {
+  if (raw === undefined) return undefined
+  try {
+    return JSON.parse(raw) as Partial<LockRecord>
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * Strip userinfo credentials from a remote URL at parse time
  * (`https://user:token@github.com/o/r` → `https://github.com/o/r`), so no
@@ -697,12 +709,24 @@ export async function captureSweepStale(input: {
   if (!stale) {
     // Restore without clobbering: link() fails EEXIST when a successor
     // already occupies the target, so its lock always stands.
+    let restored = false
     try {
       await ops.link(claimPath, target)
-    } catch {
-      /* target occupied: the successor's lock stands */
+      restored = true
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+        restored = true // target occupied by a successor: its lock stands
+      } else {
+        // EXDEV/EPERM/EACCES...: the restore did NOT happen. RETAIN the
+        // captured copy — destroying it would leave a live holder with no
+        // lock and no successor either — and make the failure observable.
+        const message = error instanceof Error ? error.message : String(error)
+        log(`[engram-plugin] worktree-cleanup could not restore captured lock ${claimPath}: ${message}`)
+      }
     }
-    await ops.rm(claimPath).catch(() => {})
+    if (restored) {
+      await ops.rm(claimPath).catch(() => {})
+    }
     return false
   }
   await ops.rm(claimPath).catch((error: unknown) => {
@@ -749,6 +773,10 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
   const ownMatch = (parsed: Partial<LockRecord> | undefined): boolean =>
     Boolean(parsed && parsed.pid === record.pid && parsed.startedAt === record.startedAt && parsed.nonce === nonce)
 
+  /** Read and parse the record at `target`; undefined when absent/garbage. */
+  const readRecordAt = async (target: string): Promise<Partial<LockRecord> | undefined> =>
+    parseLockRecord(await ops.readFile(target).catch(() => undefined))
+
   // True once a won legacy takeover (or our own leftover) has written OUR
   // record to legacyPath. Every back-off after that point must remove the
   // tombstone — otherwise our live pid blocks every contender while we hold
@@ -756,17 +784,8 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
   let tombstoneOurs = false
   const releaseTombstone = async (): Promise<void> => {
     if (!tombstoneOurs) return
-    try {
-      const raw = await ops.readFile(legacyPath).catch(() => undefined)
-      let parsed: Partial<LockRecord> | undefined
-      try {
-        parsed = JSON.parse(raw || "") as Partial<LockRecord>
-      } catch {
-        parsed = undefined
-      }
-      if (ownMatch(parsed)) await ops.rm(legacyPath).catch(() => {})
-    } catch {
-      /* best effort: a stale tombstone is swept by the next legacy sweep */
+    if (ownMatch(await readRecordAt(legacyPath))) {
+      await ops.rm(legacyPath).catch(() => {})
     }
   }
   const backoff = async (): Promise<{ held: false }> => {
@@ -774,8 +793,8 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
     return { held: false }
   }
 
-  /** Probe a foreign pid: "dead" | "reused" | "live" | "unknown". */
-  const probeHolder = (pid: number): "dead" | "reused" | "live" | "unknown" => {
+  /** Probe a foreign pid: "dead" (ESRCH) | "live" | "unknown" (fail closed). */
+  const probeHolder = (pid: number): "dead" | "live" | "unknown" => {
     try {
       ops.kill(pid, 0)
     } catch (error) {
@@ -789,13 +808,18 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
     return "live"
   }
 
-  /** Classify one snapshot of a foreign entry: sweepable or a contender. */
-  const classifyForeign = async (target: string, name: string): Promise<"sweep" | "sweep-malformed" | "contender" | "skip"> => {
+  /** Classify one snapshot of a foreign entry. Returns the kind plus the
+   * raw bytes read (the caller reuses them as the capture identity check,
+   * avoiding a second read that could race a concurrent replacement). */
+  const classifyForeign = async (
+    target: string,
+    name: string,
+  ): Promise<{ kind: "sweep" | "sweep-malformed" | "contender" | "skip"; raw: string | undefined }> => {
     let mtimeMs: number
     try {
       mtimeMs = (await ops.stat(target)).mtimeMs
     } catch {
-      return "skip" // vanished between readdir and stat: not ours to touch
+      return { kind: "skip", raw: undefined } // vanished between readdir and stat: not ours to touch
     }
     let raw: string | undefined
     try {
@@ -803,24 +827,19 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
     } catch {
       raw = undefined
     }
-    let parsed: Partial<LockRecord> | undefined
-    try {
-      parsed = JSON.parse(raw || "") as Partial<LockRecord>
-    } catch {
-      parsed = undefined
-    }
+    const parsed = parseLockRecord(raw)
     const pid = typeof parsed?.pid === "number" ? parsed.pid : Number(/^(\d+)-/.exec(name)?.[1])
     if (!Number.isInteger(pid) || pid <= 0 || parsed === undefined) {
       // Malformed (unparseable content or name): only a STALE one is
       // sweepable, and only through the atomic capture protocol — a
       // fresh-mtime malformed entry may be mid-write or momentarily
       // unreadable, so it counts as a contender and we back off.
-      if (ops.now() - mtimeMs < staleMs) return "contender"
-      return "sweep-malformed"
+      if (ops.now() - mtimeMs < staleMs) return { kind: "contender", raw }
+      return { kind: "sweep-malformed", raw }
     }
     const holderState = probeHolder(pid)
-    if (holderState === "dead") return "sweep"
-    if (holderState === "unknown") return "contender"
+    if (holderState === "dead") return { kind: "sweep", raw }
+    if (holderState === "unknown") return { kind: "contender", raw }
     // Live pid: PID reuse (recorded start differs from the live process's
     // start) proves the recorded holder is gone. Entry names embed the
     // start hash, so the reused process's own entry has a different name —
@@ -829,9 +848,9 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
     const recordedStart = typeof parsed.startedAt === "string" ? parsed.startedAt : ""
     const currentStart = await ops.ps(pid).catch(() => undefined)
     if (recordedStart && currentStart !== undefined && currentStart !== recordedStart) {
-      return "sweep"
+      return { kind: "sweep", raw }
     }
-    return "contender"
+    return { kind: "contender", raw }
   }
 
   const sweepDir = async (dir: string, filter: (name: string) => boolean): Promise<boolean> => {
@@ -847,6 +866,15 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
     for (const name of names) {
       if (!filter(name)) continue
       const target = path.join(dir, name)
+      // Our OWN debris from a failed release or a crashed acquire: the
+      // entry/temp name embeds this instance's pid+start+nonce, and we are
+      // by definition not holding while acquiring, so it can be removed
+      // unconditionally — otherwise the sweep below would classify our own
+      // leftover as a live contender and block our own reacquisition.
+      if (name === entryName || name === path.basename(tempPath)) {
+        await ops.rm(target).catch(() => {})
+        continue
+      }
       // Crash-orphaned temp files: sweep only when the embedded pid is
       // provably dead; a live pid may still be mid-write.
       const tempMatch = /\.tmp-(\d+)(?:-|$)/.exec(name)
@@ -868,7 +896,7 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
         continue
       }
       if (!/\.lock$/.test(name)) continue
-      const kind = await classifyForeign(target, name)
+      const { kind, raw } = await classifyForeign(target, name)
       if (kind === "skip") continue
       if (kind === "contender") {
         contender = true
@@ -881,12 +909,6 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
       } else {
         // Stale malformed entry: atomic capture protocol (the rename is the
         // winner election; a fresh replacement is restored via link).
-        let raw: string | undefined
-        try {
-          raw = await ops.readFile(target)
-        } catch {
-          raw = undefined
-        }
         await captureSweepStale({
           target,
           claimPath: `${target}.stale-${record.pid}`,
@@ -902,6 +924,15 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
 
   // -- sweep phase ---------------------------------------------------------
   // Legacy single-file lock (pre-generations builds + our own tombstone).
+  const takeoverOps = {
+    rename: ops.rename,
+    link: ops.link,
+    readFile: ops.readFile,
+    stat: ops.stat,
+    rm: ops.rm,
+    writeExclusive: ops.writeFileExclusive,
+    now: ops.now,
+  }
   try {
     let raw: string | undefined
     try {
@@ -910,12 +941,7 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
       raw = undefined // absent, unreadable, or a directory (EISDIR)
     }
     const stats = await ops.stat(legacyPath)
-    let parsed: Partial<LockRecord> | undefined
-    try {
-      parsed = JSON.parse(raw || "") as Partial<LockRecord>
-    } catch {
-      parsed = undefined
-    }
+    const parsed = parseLockRecord(raw)
     if (ownMatch(parsed)) {
       // our own tombstone from a previous acquire: refreshed below
       tombstoneOurs = true
@@ -930,15 +956,7 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
           expectedRaw: raw,
           staleMs,
           newRecord: recordJSON,
-          ops: {
-            rename: ops.rename,
-            link: ops.link,
-            readFile: ops.readFile,
-            stat: ops.stat,
-            rm: ops.rm,
-            writeExclusive: ops.writeFileExclusive,
-            now: ops.now,
-          },
+          ops: takeoverOps,
           log,
         })
         if (won) {
@@ -971,15 +989,7 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
             expectedRaw: raw,
             staleMs,
             newRecord: recordJSON,
-            ops: {
-              rename: ops.rename,
-              link: ops.link,
-              readFile: ops.readFile,
-              stat: ops.stat,
-              rm: ops.rm,
-              writeExclusive: ops.writeFileExclusive,
-              now: ops.now,
-            },
+            ops: takeoverOps,
             log,
           })
           if (won) {
@@ -1008,29 +1018,16 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
   if (await sweepDir(entriesDir, () => true)) return backoff()
 
   // -- write phase ---------------------------------------------------------
+  // The sweep above already removed this instance's own leftover entry and
+  // temp (their names embed our pid+start+nonce), so a write failure here
+  // means debris, a nonce collision, or a filesystem error: never hold,
+  // never leak the tombstone, never crash the evaluation loop.
   try {
     await ops.writeTempRename(tempPath, entryPath, recordJSON)
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code
-    let adopted = false
-    if (code === "EEXIST") {
-      // Our own leftover from this instance (a release that failed): adopt.
-      const raw = await ops.readFile(entryPath).catch(() => "")
-      let parsed: Partial<LockRecord> | undefined
-      try {
-        parsed = JSON.parse(raw) as Partial<LockRecord>
-      } catch {
-        parsed = undefined
-      }
-      adopted = ownMatch(parsed)
-    }
-    if (!adopted) {
-      // Debris, collision, or a filesystem error: never hold, never leak
-      // the tombstone, never crash the evaluation loop.
-      const message = error instanceof Error ? error.message : String(error)
-      log(`[engram-plugin] worktree-cleanup could not write lock entry ${entryPath}: ${message}`)
-      return backoff()
-    }
+    const message = error instanceof Error ? error.message : String(error)
+    log(`[engram-plugin] worktree-cleanup could not write lock entry ${entryPath}: ${message}`)
+    return backoff()
   }
 
   // -- rescan phase --------------------------------------------------------
@@ -1046,14 +1043,7 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
   } catch {
     // EEXIST: a foreign legacy holder appeared after the sweep (an old
     // build acquired concurrently). Back off; our entry goes with us.
-    const raw = await ops.readFile(legacyPath).catch(() => "")
-    let parsed: Partial<LockRecord> | undefined
-    try {
-      parsed = JSON.parse(raw) as Partial<LockRecord>
-    } catch {
-      parsed = undefined
-    }
-    if (!ownMatch(parsed)) {
+    if (!ownMatch(await readRecordAt(legacyPath))) {
       await ops.rm(entryPath).catch(() => {})
       return backoff()
     }
@@ -1590,14 +1580,13 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       release: async () => {
         await rm(ownEntryPath ?? "", { force: true }).catch(() => {})
         await rm(ownTempPath ?? "", { force: true }).catch(() => {})
-        try {
-          const raw = await readFile(lockPath, "utf8")
-          const parsed = JSON.parse(raw) as Partial<LockRecord>
-          if (parsed.pid === record.pid && parsed.startedAt === record.startedAt && parsed.nonce === record.nonce) {
-            await rm(lockPath, { force: true })
-          }
-        } catch {
-          /* missing or unreadable tombstone: nothing to release */
+        const parsed = parseLockRecord(await readFile(lockPath, "utf8").catch(() => undefined))
+        if (
+          parsed?.pid === record.pid &&
+          parsed.startedAt === record.startedAt &&
+          parsed.nonce === record.nonce
+        ) {
+          await rm(lockPath, { force: true }).catch(() => {})
         }
       },
     }
@@ -2537,11 +2526,8 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
    * concurrently. */
   async function refreshLockMtime(): Promise<boolean> {
     if (!ownRecord || !ownEntryPath) return false
-    let currentRecord: Partial<LockRecord>
-    try {
-      const current = await readFile(ownEntryPath, "utf8")
-      currentRecord = JSON.parse(current) as Partial<LockRecord>
-    } catch {
+    const currentRecord = parseLockRecord(await readFile(ownEntryPath, "utf8").catch(() => undefined))
+    if (currentRecord === undefined) {
       // Missing or unparseable entry: ownership is unprovable. Fail closed.
       log("[engram-plugin] worktree-cleanup aborted evaluation: lock entry missing or unreadable")
       return false
@@ -2563,13 +2549,15 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     // Legacy tombstone: refresh when it is still ours; rewrite when it
     // vanished (a pre-generations sweeper may have consumed it); leave a
     // foreign one alone (impossible while we are alive, but never clobber).
-    try {
-      const raw = await readFile(lockPath, "utf8")
-      const parsed = JSON.parse(raw) as Partial<LockRecord>
-      if (parsed.pid === ownRecord.pid && parsed.startedAt === ownRecord.startedAt && parsed.nonce === ownRecord.nonce) {
-        await utimes(lockPath, stamp, stamp).catch(() => {})
-      }
-    } catch {
+    const tombstone = parseLockRecord(await readFile(lockPath, "utf8").catch(() => undefined))
+    if (
+      tombstone &&
+      tombstone.pid === ownRecord.pid &&
+      tombstone.startedAt === ownRecord.startedAt &&
+      tombstone.nonce === ownRecord.nonce
+    ) {
+      await utimes(lockPath, stamp, stamp).catch(() => {})
+    } else if (tombstone === undefined) {
       await writeFile(lockPath, `${JSON.stringify(ownRecord)}\n`, { flag: "wx" }).catch(() => {})
     }
     return true

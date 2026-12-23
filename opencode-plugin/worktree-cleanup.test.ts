@@ -4,11 +4,13 @@
 // refresh, trash, purge, and lock behavior are discriminated for real.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test"
 import { execFileSync } from "node:child_process"
+import { createHash } from "node:crypto"
 import { mkdir, mkdtemp, readdir, rm, stat, utimes, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import * as path from "node:path"
 import {
   acquireGenerationsLock,
+  captureSweepStale,
   classifyGhResult,
   createWorktreeCleaner,
   decideWorktreeRemoval,
@@ -1003,6 +1005,68 @@ describe("helpers", () => {
       }
       const handle = await acquireGenerationsLock({ entriesDir, legacyPath, record: recordB, staleMs: 1_000, ops })
       expect(handle.held).toBe(false)
+    })
+
+    test("this instance's own leftover entry and temp are swept, allowing reacquisition", async () => {
+      // A failed release left OUR entry and temp behind. Their names embed
+      // this instance's pid+start+nonce and we cannot be holding while
+      // acquiring, so the sweep removes them instead of classifying our own
+      // live pid as a contender (which would block reacquisition forever).
+      const realhash = createHash("sha256").update(recordB.startedAt).digest("hex").slice(0, 8)
+      const ownEntry = `${entriesDir}/222-${realhash}-bbbb.lock`
+      const ownTemp = `${ownEntry}.tmp-222-bbbb`
+      const ops = genOps(
+        new Map([
+          [ownEntry, { content: `${JSON.stringify(recordB)}\n`, mtimeMs: 9_999 }],
+          [ownTemp, { content: `${JSON.stringify(recordB)}\n`, mtimeMs: 9_999 }],
+        ]),
+        { alive: () => "live", starts: { 222: "start-b" } },
+      )
+      const handle = await acquireGenerationsLock({ entriesDir, legacyPath, record: recordB, staleMs: 1_000, ops })
+      expect(handle.held).toBe(true)
+      expect(ops.files.has(ownTemp)).toBe(false)
+      // The leftover entry was removed and the fresh one written.
+      const entries = [...ops.files.keys()].filter((key) => key.endsWith(".lock") && key.startsWith(entriesDir))
+      expect(entries).toHaveLength(1)
+    })
+
+    test("captureSweepStale retains the captured copy on a non-EEXIST link failure", async () => {
+      const files = new Map([
+        ["/locks/mal.lock", { content: "not json", mtimeMs: 9_999 }],
+      ])
+      const claim = "/locks/mal.lock.stale-222"
+      const logs: string[] = []
+      const ops = {
+        rename: async (from: string, to: string) => {
+          const file = files.get(from)
+          files.delete(from)
+          files.set(to, file!)
+        },
+        readFile: async (target: string) => (files.get(target)?.content ?? ""),
+        stat: async (target: string) => ({ mtimeMs: files.get(target)?.mtimeMs ?? 0 }),
+        rm: async (target: string) => {
+          files.delete(target)
+        },
+        link: async () => {
+          const exdev = new Error("EXDEV link")
+          ;(exdev as NodeJS.ErrnoException).code = "EXDEV"
+          throw exdev
+        },
+        now: () => 10_000,
+      }
+      const swept = await captureSweepStale({
+        target: "/locks/mal.lock",
+        claimPath: claim,
+        expectedRaw: "not json",
+        staleMs: 1_000,
+        ops,
+        log: (message: string) => logs.push(message),
+      })
+      expect(swept).toBe(false)
+      // The captured fresh copy is RETAINED (not destroyed) and the failure
+      // is observable.
+      expect(files.has(claim)).toBe(true)
+      expect(logs.some((line) => line.includes("could not restore captured lock"))).toBe(true)
     })
   })
   test("parseTrashEntryAgeMs", () => {

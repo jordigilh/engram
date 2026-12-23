@@ -2086,6 +2086,33 @@ describe("worktree cleaner lifecycle", () => {
     // garbage left there is swept by the next beforeEach resetLockDir.
   }, 30_000)
 
+  test("evaluation aborts when a foreign holder takes the legacy tombstone mid-flight", async () => {
+    const dir = await harness.makeWorktree("385-foreigntomb", "385-foreign-tombstone")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "385-foreign-tombstone", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "385", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 385 }))
+    let replaced = false
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true },
+      {
+        runGh: async (args) => {
+          // A pre-generations build acquires the legacy path while we hold
+          // our entry: the heartbeat must fail closed instead of letting
+          // two evaluators act concurrently.
+          if (!replaced && args.includes("--head")) {
+            replaced = true
+            await writeFile(cleaner.lockPath, `${JSON.stringify({ pid: 424242, startedAt: "old-build" })}\n`)
+          }
+          return harness.runGh(args)
+        },
+      },
+    )
+    await cleaner.evaluate("test-foreign-tombstone")
+    cleaner.dispose()
+    expect(await pathExists(dir)).toBe(true)
+    expect(harness.logs.some((line) => line.includes("legacy lock tombstone belongs to another holder"))).toBe(true)
+  }, 30_000)
+
   test("disposal during the cache-deletion loop aborts the deletion", async () => {
     const dir = await harness.makeWorktree("390-dispose", "390-dispose-mid-cache")
     const sha = run("git", ["rev-parse", "HEAD"], dir).trim()

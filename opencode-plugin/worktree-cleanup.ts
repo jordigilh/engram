@@ -950,6 +950,28 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
   async function acquireLock(): Promise<{ held: boolean; release: () => Promise<void> }> {
     const noLock = { held: false, release: async () => {} }
     await mkdir(lockDirectory, { recursive: true })
+    // Sweep crash-orphaned takeover/release sidecar files: a holder that
+    // died between the rename and the cleanup leaves
+    // `<lock>.stale-<pid>`/`<lock>.release-<pid>` debris forever. Sidecars
+    // whose embedded PID is provably dead are removed; live PIDs keep
+    // theirs (their owner may still be mid-operation).
+    try {
+      for (const name of await readdir(lockDirectory)) {
+        const match = /^(?:.*\.lock)\.(?:stale|release)-(\d+)$/.exec(name)
+        if (!match) continue
+        const pid = Number(match[1])
+        if (!Number.isInteger(pid) || pid <= 0) continue
+        try {
+          process.kill(pid, 0)
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ESRCH") {
+            await rm(path.join(lockDirectory, name), { force: true })
+          }
+        }
+      }
+    } catch {
+      /* best-effort sweep: never blocks lock acquisition */
+    }
     const record: LockRecord = { pid: process.pid, startedAt: await readProcessStart(process.pid, runPs).catch(() => undefined) || "" }
     const write = async () => writeFile(lockPath, `${JSON.stringify(record)}\n`, { flag: "wx" })
     // Real-filesystem ops for the rename-based takeover; tests inject a

@@ -105,7 +105,11 @@ async function detectBranch(directory: string): Promise<string | undefined> {
 
 // Remotes cannot change within one plugin process; memoized so the
 // canonical remotes are detected once even though both the MCP identity
-// resolution and the cleanup wiring need them.
+// resolution and the cleanup wiring need them. Growth is bounded by the
+// number of distinct checkout directories the process sets up in (one small
+// entry per worktree setup); a long-lived server churning through ephemeral
+// worktrees accumulates proportionally to its setup count, which stays
+// small relative to the process's session count.
 const remotesCache = new Map<string, Promise<string[]>>()
 function detectRemotes(directory: string): Promise<string[]> {
   let cached = remotesCache.get(directory)

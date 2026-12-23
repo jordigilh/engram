@@ -149,24 +149,57 @@ Implemented:
   runs before port allocation, refusing only callers that cannot afford one
   spawn). The restart-loop refusal is a cooldown (`ready_timeout_s +
   TERMINATE_GRACE + 5 s`), not a latch: after it elapses exactly one
-  budgeted spawn attempt is permitted (prewarm and `tools/list` keep the
-  historical always-attempt form), its failure re-arms the window, and a
-  successful start clears the accounting. Only explicit `Spawn`/`NotReady`
-  returns on the tool-call path count toward the threshold — cancellation
-  rollbacks, `NoPortAvailable`, `Starting`, `EvictionRefused`, and `Stopped`
-  never do, and prewarm/`tools/list` (which keep the historical unbounded
-  form) never count or check. The threshold counts failed *start attempts*,
-  not client calls: one call against a broken upstream spans several
-  internal start attempts and can trip the cooldown on its own.
+  budgeted spawn attempt is permitted (prewarm keeps the historical
+  always-attempt form), its failure re-arms the window, and a
+  successful start clears the accounting. Only budgeted callers count
+  toward the threshold — explicit `Spawn`/`NotReady` returns, plus
+  young deaths observed at the entry fast path (#363: an entry younger
+  than the restart window dying is a start that readiness already
+  blessed and lost; its immediate replacement's insert does not clear
+  the cycle). Cancellation rollbacks, `NoPortAvailable`, `Starting`,
+  `EvictionRefused`, and `Stopped` never do. The threshold counts
+  failed *start attempts*, not client calls: one call against a broken
+  upstream spans several internal start attempts and can trip the
+  cooldown on its own. The gate is consulted only once the warm fast
+  path cannot serve, so a healthy warm entry is never refused by
+  accounting.
   Wait-path enforcement parity: bounded — `tools/call` on both the
-  freshness and non-freshness Serena routes; unbounded by design — startup
-  prewarm, `tools/list` catalog fetches, `stop()`, and lifecycle sweeps
-  (the workspace auth check is separately bounded by `auth_timeout_s`).
+  freshness and non-freshness Serena routes, and the `tools/list`
+  catalog lane (#363, see below); unbounded by design — startup
+  workspace prewarm (`ensure`), `stop()`, and lifecycle sweeps (the
+  workspace auth check is separately bounded by `auth_timeout_s`). The
+  freshness path's `recycle_checked` key-lock wait is bounded by the
+  same call-wait budget (#363): a peer's in-flight spawn cannot stall
+  the recycle, and a refused caller never tears anything down.
   Both new budgets are carried verbatim through the typed envelope
   (`retry_after_ms`) and the `Retry-After` header. Both are upper bounds —
   one full recovery cycle, never shorter than actual recovery — not ETAs:
   a caller refused just before a window expires is still told the full
   budget.
+- Bounded `tools/list` catalog lane (#363): the Serena adapter's catalog
+  probe (`list_tools`) takes a catalog-flavored wait budget (same
+  resolution as the tool-call path) instead of the historical unbounded
+  lease, so a cycling catalog workspace fails fast with a typed,
+  retryable `workspace_flushing` error carrying the honest retry budget,
+  and the `tools/list` response serves the remaining catalog explicitly
+  degraded — the freshness envelope's `backend_errors` names the probe
+  with the retry hint rather than blocking the serialized refresh chain
+  or answering with silence. The catalog lane counts failed starts like
+  a tool call, but its restart gate is latched: once the threshold is
+  reached, `tools/list` probes are refused without spawning until a
+  successful tool-call or prewarm start clears the accounting, so
+  client-driven reconnect probes can never consume the single
+  post-cooldown spawn attempt a tool call is permitted. The latched
+  refusal advertises the cooldown budget as the retry hint; the probe
+  lane's actual recovery is a successful start from another lane or a
+  gateway restart, not the cooldown elapsing. Residuals, accepted and
+  documented: the `refresh_lock` wait itself stays unbudgeted (a
+  `tools/list` queued behind another backend's hung `list_tools` waits;
+  every other backend's fetch is HTTP-timeout bounded), and each
+  cold/degraded catalog refresh may cost up to one spawn cycle
+  (`call_wait_timeout_s`) while serialized behind `refresh_lock`. The
+  startup catalog probe shares this budgeted lane; startup *workspace*
+  prewarm keeps the unbudgeted always-attempt form.
 - Typed `-32002` envelopes: upstream `workspace_unbound` (409) and
   `workspace_flushing` (503 + `Retry-After`) are relayed unchanged;
   `outcome_unknown` (409, non-retryable) is gateway-owned for

@@ -17,6 +17,7 @@ import {
   isPathInside,
   parseGitHubSlug,
   parseIssueOrPrNumber,
+  parseLockRecord,
   parsePorcelainZ,
   parseTrashEntryAgeMs,
   parseWorktreeList,
@@ -27,6 +28,7 @@ import {
   takeOverStaleLock,
   toEpochMs,
   type GithubFacts,
+  type LockRecord,
   type WorktreeCandidate,
   type WorktreeCleanupPolicy,
 } from "./worktree-cleanup"
@@ -1062,11 +1064,72 @@ describe("helpers", () => {
         ops,
         log: (message: string) => logs.push(message),
       })
-      expect(swept).toBe(false)
+      expect(swept).toBe("contender")
       // The captured fresh copy is RETAINED (not destroyed) and the failure
       // is observable.
       expect(files.has(claim)).toBe(true)
       expect(logs.some((line) => line.includes("could not restore captured lock"))).toBe(true)
+    })
+
+    test("a nonce-less record still round-trips: ownMatch matches the serialized tombstone", async () => {
+      // record.nonce undefined → serialized JSON omits the key → parsed
+      // round-trip yields undefined. The comparator must normalize both
+      // sides, or releaseTombstone would never remove our own tombstone.
+      const nonceless = { pid: 222, startedAt: "start-b" } as LockRecord
+      const realhash = createHash("sha256").update("start-b").digest("hex").slice(0, 8)
+      // A previous acquire left our tombstone at the legacy path.
+      const ops = genOps(
+        new Map([[legacyPath, { content: `${JSON.stringify(nonceless)}\n`, mtimeMs: 9_999 }]]),
+        { alive: () => "live", starts: { 222: "start-b" } },
+      )
+      const handle = await acquireGenerationsLock({ entriesDir, legacyPath, record: nonceless, staleMs: 1_000, ops })
+      expect(handle.held).toBe(true)
+      // The pre-existing tombstone was adopted as ours (ownMatch normalizes
+      // the missing nonce on both sides) rather than blocking acquisition.
+      const tombstone = parseLockRecord(ops.files.get(legacyPath)?.content)
+      expect(tombstone?.pid).toBe(222)
+      expect(tombstone?.startedAt).toBe("start-b")
+      // The fresh ENTRY carries the normalized record (nonce: "") so every
+      // later round-trip compares equal.
+      const entries = [...ops.files.keys()].filter((key) => key.startsWith(entriesDir) && key.endsWith(".lock"))
+      expect(entries).toEqual([`${entriesDir}/222-${realhash}-.lock`])
+      expect(ops.files.get(entries[0] ?? "")?.content).toBe(`${JSON.stringify({ pid: 222, startedAt: "start-b", nonce: "" })}\n`)
+    })
+
+    test("sweepOwnDebris: false reports our own entry as a contender instead of removing it", async () => {
+      // A sibling evaluation in this instance holds the entry; a new
+      // acquire must NOT remove it, and must back off.
+      const realhash = createHash("sha256").update(recordB.startedAt).digest("hex").slice(0, 8)
+      const ownEntry = `${entriesDir}/222-${realhash}-bbbb.lock`
+      const ops = genOps(
+        new Map([[ownEntry, { content: `${JSON.stringify(recordB)}\n`, mtimeMs: 9_999 }]]),
+        { alive: () => "live", starts: { 222: "start-b" } },
+      )
+      const handle = await acquireGenerationsLock({
+        entriesDir, legacyPath, record: recordB, staleMs: 1_000, ops, sweepOwnDebris: false,
+      })
+      expect(handle.held).toBe(false)
+      expect(ops.files.get(ownEntry)?.content).toBe(`${JSON.stringify(recordB)}\n`)
+    })
+
+    test("a stale capture that turns out fresh is reported as a contender by the sweep", async () => {
+      // Stale-looking malformed entry whose captured copy re-checks fresh
+      // (mtime 9_999 at capture time): restored, and the sweep must report
+      // a contender instead of swallowing the verdict.
+      const fresh = `${entriesDir}/mal-fresh.lock`
+      const ops = genOps(new Map([[fresh, { content: "not json", mtimeMs: 9_999 }]]))
+      const handle = await acquireGenerationsLock({ entriesDir, legacyPath, record: recordB, staleMs: 1_000, ops })
+      expect(handle.held).toBe(false)
+      expect(ops.files.get(fresh)?.content).toBe("not json")
+    })
+
+    test("a stale legacy record with an unusable pid is swept, not held forever", async () => {
+      const ops = genOps(
+        new Map([[legacyPath, { content: `${JSON.stringify({ pid: null })}\n`, mtimeMs: 0 }]]),
+      )
+      const handle = await acquireGenerationsLock({ entriesDir, legacyPath, record: recordB, staleMs: 1_000, ops })
+      expect(handle.held).toBe(true)
+      expect(ops.files.get(legacyPath)?.content).toBe(`${JSON.stringify(recordB)}\n`)
     })
   })
   test("parseTrashEntryAgeMs", () => {

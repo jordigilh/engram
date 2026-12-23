@@ -1627,7 +1627,10 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           branch,
           headSha,
           dirty,
-          liveSession: await liveSessionFor(candidateReal),
+          // The keep decision is fixed here; no session scan is spent on
+          // dirty/unavailable candidates (the common state for in-flight
+          // worktrees), matching the early-path branch above.
+          liveSession: false,
           insideConfiguredPool: false,
           removeForeignRepositories: false,
           github: "unknown",

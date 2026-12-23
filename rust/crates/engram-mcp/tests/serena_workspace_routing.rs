@@ -921,6 +921,7 @@ async fn a_cycling_catalog_workspace_serves_a_degraded_explicit_tools_list() {
         .as_str()
         .expect("backend_errors names the serena probe");
     assert!(error.contains("restart loop"), "{error}");
+    assert!(error.contains("catalog probe latched"), "{error}");
     assert!(error.contains("retry in"), "{error}");
     assert_eq!(
         launcher.launch_count(),

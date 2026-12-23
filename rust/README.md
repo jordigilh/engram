@@ -190,9 +190,10 @@ Implemented:
   successful tool-call or prewarm start clears the accounting, so
   client-driven reconnect probes can never consume the single
   post-cooldown spawn attempt a tool call is permitted. The latched
-  refusal advertises the cooldown budget as the retry hint; the probe
-  lane's actual recovery is a successful start from another lane or a
-  gateway restart, not the cooldown elapsing. Residuals, accepted and
+  refusal advertises the cooldown budget as the retry hint and says so in
+  the message (`catalog probe latched`); the probe lane's actual recovery
+  is a successful start from another lane or a gateway restart, not the
+  cooldown elapsing. Residuals, accepted and
   documented: the `refresh_lock` wait itself stays unbudgeted (a
   `tools/list` queued behind another backend's hung `list_tools` waits;
   every other backend's fetch is HTTP-timeout bounded), and each

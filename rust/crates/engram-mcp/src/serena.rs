@@ -2365,13 +2365,31 @@ impl SerenaWorkspaceAdapter {
         let prefix = format!("could not start Serena catalog probe: {}", error.message());
         match &error {
             SupervisorError::EvictionRefused { retry_after_ms }
-            | SupervisorError::WaitBudgetExceeded { retry_after_ms }
-            | SupervisorError::RestartLoop { retry_after_ms } => BackendError::transient(prefix)
+            | SupervisorError::WaitBudgetExceeded { retry_after_ms } => {
+                BackendError::transient(prefix).typed(
+                    TypedError::flushing()
+                        .in_workspace(self.catalog_workspace.clone())
+                        .with_retry_after_ms(*retry_after_ms),
+                )
+            }
+            SupervisorError::RestartLoop { retry_after_ms } => {
+                // The latched probe lane reopens only via a successful
+                // tool-call/prewarm start or a gateway restart, so the
+                // cooldown budget alone would overpromise retryability —
+                // say so explicitly in the message (the aggregation drops
+                // the typed payload; issue #363's degraded catalog must be
+                // explicit, not just retry-hinted).
+                BackendError::transient(format!(
+                    "{prefix} (catalog probe latched: recovery requires a \
+                     successful tool call or a gateway restart, not the \
+                     retry window)"
+                ))
                 .typed(
                     TypedError::flushing()
                         .in_workspace(self.catalog_workspace.clone())
                         .with_retry_after_ms(*retry_after_ms),
-                ),
+                )
+            }
             _ => {
                 let retry_after_ms = self.supervisor_retry_ms(&error);
                 BackendError::transient(format!(
@@ -5836,9 +5854,11 @@ mod tests {
         assert_eq!(launches_after_first, 1);
 
         // The second probe hits the latched gate: typed flushing with the
-        // honest cooldown budget, and no spawn.
+        // honest cooldown budget, an explicit latch note in the message,
+        // and no spawn.
         let error = adapter.list_tools().await.expect_err("latched refusal");
         assert!(error.message.contains("restart loop"), "{error:?}");
+        assert!(error.message.contains("catalog probe latched"), "{error:?}");
         let typed = error.typed.expect("typed flushing envelope");
         assert_eq!(typed.kind, crate::error::ErrorKind::WorkspaceFlushing);
         // cooldown = ready(0.05) + TERMINATE_GRACE(5) + 5 = 10.05s

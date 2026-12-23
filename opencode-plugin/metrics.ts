@@ -4,6 +4,10 @@
 // Events (one JSON object per line):
 //   {kind:"nudge", ts, sessionID, cli, query, hits}
 //   {kind:"engram_tool_use", ts, sessionID, tool}
+//   {kind:"worktree_cleanup_gh_error", ts, directory?, message?, consecutiveFailures?}
+//   {kind:"worktree_cleanup_gh_truncated", ts, directory?, message?}
+//   {kind:"worktree_cleanup_gh_empty", ts, directory?, emptyResults?}
+//   {kind:"worktree_cleanup_lock_held", ts, lockPath?, holderPid?, mtimeAgeMs?}
 // Conversion = sessions with a nudge followed by an engram tool use.
 // Reads like: N nudges → M sessions converted (M/N %).
 
@@ -23,7 +27,24 @@ export interface EngramToolUseEvent {
   tool: string
 }
 
-export type MetricEvent = NudgeEvent | EngramToolUseEvent
+/** Health events from the stale-worktree cleanup evaluator (#356). */
+export interface CleanupMetricEvent {
+  kind:
+    | "worktree_cleanup_gh_error"
+    | "worktree_cleanup_gh_truncated"
+    | "worktree_cleanup_gh_empty"
+    | "worktree_cleanup_lock_held"
+  ts: string
+  directory?: string
+  message?: string
+  consecutiveFailures?: number
+  emptyResults?: number
+  lockPath?: string
+  holderPid?: number
+  mtimeAgeMs?: number
+}
+
+export type MetricEvent = NudgeEvent | EngramToolUseEvent | CleanupMetricEvent
 
 export function buildNudgeEvent(sessionID: string, cli: string, query: string, hits: number): NudgeEvent {
   return { kind: "nudge", ts: new Date().toISOString(), sessionID, cli, query: query.slice(0, 80), hits }

@@ -12,6 +12,8 @@
 // and https://github.com/jordigilh/engram/issues/22 for the design spikes
 // this implements.
 import type { WorktreeIndexPolicy } from "./worktree-index"
+import type { WorktreeCleanupPolicy } from "./worktree-cleanup"
+import { stripRemoteCredentials } from "./worktree-cleanup"
 import type { PluginArtifactExpectation } from "./build-info"
 
 /** Query parameter carried by every generated or explicit Engram MCP URL. */
@@ -40,6 +42,8 @@ export interface EngramPluginOptions extends RepositoryIdentityOptions {
   pluginArtifact?: PluginArtifactExpectation
   /** Deployment-local worktree indexing policy; projects must be explicitly listed. */
   worktreeIndex?: WorktreeIndexPolicy
+  /** Stale-worktree cleanup policy (#356); report-only unless apply is true. */
+  worktreeCleanup?: WorktreeCleanupPolicy
 }
 
 export interface DeriveIdentityInput {
@@ -65,6 +69,13 @@ export function normalizeRepositoryRemote(remote: string): string {
   } else if (normalized.startsWith("ssh://git@")) {
     normalized = `https://${normalized.slice("ssh://git@".length)}`
   }
+  // Same credential stripping as detectRemotes (AFTER the conventional
+  // git@/ssh://git@ forms are converted): a configured remote key embedding
+  // credentials (a common private-mirror/PAT pattern) must still match the
+  // credential-free detected remote, and vice versa. A credential-stripped
+  // ssh:// URL (no git@ left) also converges to https:// so both sides of
+  // the comparison land on one canonical form.
+  normalized = stripRemoteCredentials(normalized).replace(/^ssh:\/\//i, "https://")
   return normalized.replace(/\.git$/, "")
 }
 
@@ -126,6 +137,44 @@ export function deriveIdentity(input: DeriveIdentityInput): ResolvedIdentity {
   const family = options.family || baseName
 
   return { project, family, branchSuffix }
+}
+
+/**
+ * Mapping-precedence flag shared by the plugin's real routing
+ * (resolveEngramState) and the cleanup route resolver
+ * (resolveBranchRouteProject) so their parity is structural, not
+ * hand-duplicated: a repository-mapped default project is only selected
+ * when no explicit top-level project exists.
+ */
+export function projectFromRepositoryMappingFlag(
+  topLevel: RepositoryIdentityOptions | undefined,
+  resolved: RepositoryIdentityOptions,
+): boolean {
+  return !topLevel?.project && Boolean(resolved.project)
+}
+
+/**
+ * Resolve the gateway route a candidate branch maps to, with exactly the
+ * precedence the plugin's own routing (resolveEngramState) uses: repository
+ * options are resolved from the remotes of the caller-provided basename —
+ * which resolveEngramState sets to the CANONICAL checkout's basename for
+ * every worktree in the project — a branch route overrides a
+ * repository-mapped default, and an explicit top-level project wins over
+ * both. Used by the worktree cleanup's cross-route protection (#356).
+ */
+export function resolveBranchRouteProject(input: {
+  directoryBasename: string
+  branch: string
+  remotes: string[]
+  options: EngramPluginOptions
+}): string {
+  const resolved = resolveRepositoryOptions(input.directoryBasename, input.remotes, input.options)
+  return deriveIdentity({
+    directoryBasename: input.directoryBasename,
+    branch: input.branch,
+    options: resolved,
+    projectFromRepositoryMapping: projectFromRepositoryMappingFlag(input.options, resolved),
+  }).project
 }
 
 /** Native V2 (OpenCode 2.x) remote server shape. V2 enables OAuth by default,

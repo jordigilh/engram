@@ -3,6 +3,8 @@ import { homedir } from "node:os"
 import * as path from "node:path"
 import type { EngramPluginOptions, EngramRepositoryMappings, RepositoryIdentityOptions } from "./identity"
 import type { WorktreeIndexPolicy } from "./worktree-index"
+import type { WorktreeCleanupPolicy } from "./worktree-cleanup"
+import { MIN_EVALUATION_INTERVAL_MINUTES } from "./worktree-cleanup"
 import type { PluginArtifactExpectation, PluginArtifactSource } from "./build-info"
 
 export const DEFAULT_ENGRAM_PLUGIN_CONFIG = ".engram/opencode.json"
@@ -146,6 +148,62 @@ export function validateWorktreeIndexPolicy(
   return validated
 }
 
+/** Validate the cleanup policy before it reaches the evaluator (#356). */
+export function validateWorktreeCleanupPolicy(
+  value: unknown,
+  label = "worktreeCleanup",
+): WorktreeCleanupPolicy | undefined {
+  if (value === undefined) return undefined
+  if (!isObject(value)) throw new EngramConfigValidationError(`${label} must be an object`)
+
+  const validated = { ...value } as WorktreeCleanupPolicy
+
+  for (const key of ["enabled", "apply", "removeForeignRepositories"] as const) {
+    if (value[key] !== undefined && typeof value[key] !== "boolean") {
+      throw new EngramConfigValidationError(`${label}.${key} must be a boolean`)
+    }
+  }
+  if (value.projects !== undefined) {
+    validated.projects = validateStringArray(value.projects, `${label}.projects`)
+  }
+  if (value.poolDirectories !== undefined) {
+    validated.poolDirectories = validateAbsoluteRoots(value.poolDirectories, `${label}.poolDirectories`)
+  }
+  for (const key of [
+    "recentSessionWindowHours",
+    "reconcileIntervalMinutes",
+    "trashRetentionDays",
+  ] as const) {
+    if (value[key] === undefined) continue
+    const duration = value[key]
+    if (typeof duration !== "number" || !Number.isFinite(duration) || duration <= 0) {
+      throw new EngramConfigValidationError(`${label}.${key} must be a positive number`)
+    }
+    if (key === "reconcileIntervalMinutes" && duration < MIN_EVALUATION_INTERVAL_MINUTES) {
+      throw new EngramConfigValidationError(
+        `${label}.reconcileIntervalMinutes must be at least ${MIN_EVALUATION_INTERVAL_MINUTES} ` +
+          `(the evaluation floor)`,
+      )
+    }
+  }
+  // Build the validated object explicitly so unknown keys never leak into
+  // the policy.
+  const known: WorktreeCleanupPolicy = {}
+  for (const key of [
+    "enabled",
+    "apply",
+    "removeForeignRepositories",
+    "projects",
+    "poolDirectories",
+    "recentSessionWindowHours",
+    "reconcileIntervalMinutes",
+    "trashRetentionDays",
+  ] as const) {
+    if (validated[key] !== undefined) known[key] = validated[key]
+  }
+  return known
+}
+
 export function validateEngramOptions(value: unknown, label: string): Partial<EngramPluginOptions> {
   if (!isObject(value)) throw new EngramConfigValidationError(`${label} must be an object`)
   const validated = { ...value } as Partial<EngramPluginOptions>
@@ -170,6 +228,8 @@ export function validateEngramOptions(value: unknown, label: string): Partial<En
   }
   const worktreeIndex = validateWorktreeIndexPolicy(value.worktreeIndex, `${label}.worktreeIndex`)
   if (worktreeIndex !== undefined) validated.worktreeIndex = worktreeIndex
+  const worktreeCleanup = validateWorktreeCleanupPolicy(value.worktreeCleanup, `${label}.worktreeCleanup`)
+  if (worktreeCleanup !== undefined) validated.worktreeCleanup = worktreeCleanup
   return validated
 }
 
@@ -208,12 +268,20 @@ function mergeRecord<T extends JsonObject>(base: T | undefined, override: T | un
   return merged
 }
 
+/** Shallow per-key merge shared by every nested policy block. `T extends
+ * object` (not `Record<string, unknown>`): interfaces lack implicit index
+ * signatures, so they are not assignable to Record types. */
+function mergeShallow<T extends object>(configured: T | undefined, explicit: T | undefined): T | undefined {
+  if (!configured && !explicit) return undefined
+  return { ...(configured || {}), ...(explicit || {}) } as T
+}
+
 function mergeWorktreeIndex(
   configured: WorktreeIndexPolicy | undefined,
   explicit: WorktreeIndexPolicy | undefined,
 ): WorktreeIndexPolicy | undefined {
-  if (!configured && !explicit) return undefined
-  const merged = { ...(configured || {}), ...(explicit || {}) }
+  const merged = mergeShallow(configured, explicit)
+  if (!merged) return undefined
   if (configured?.familyRoots || explicit?.familyRoots) {
     const familyRoots = Object.create(null) as Record<string, string[]>
     Object.assign(familyRoots, configured?.familyRoots || {}, explicit?.familyRoots || {})
@@ -222,12 +290,18 @@ function mergeWorktreeIndex(
   return merged
 }
 
+function mergeWorktreeCleanup(
+  configured: WorktreeCleanupPolicy | undefined,
+  explicit: WorktreeCleanupPolicy | undefined,
+): WorktreeCleanupPolicy | undefined {
+  return mergeShallow(configured, explicit)
+}
+
 function mergePluginArtifact(
   configured: PluginArtifactExpectation | undefined,
   explicit: PluginArtifactExpectation | undefined,
 ): PluginArtifactExpectation | undefined {
-  if (!configured && !explicit) return undefined
-  return { ...(configured || {}), ...(explicit || {}) }
+  return mergeShallow(configured, explicit)
 }
 
 /** Merge deployment config first, with explicit OpenCode options as an override. */
@@ -247,6 +321,7 @@ export function mergeEngramOptions(
   }
   merged.pluginArtifact = mergePluginArtifact(configured.pluginArtifact, explicit.pluginArtifact)
   merged.worktreeIndex = mergeWorktreeIndex(configured.worktreeIndex, explicit.worktreeIndex)
+  merged.worktreeCleanup = mergeWorktreeCleanup(configured.worktreeCleanup, explicit.worktreeCleanup)
   return merged
 }
 

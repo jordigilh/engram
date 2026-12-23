@@ -92,6 +92,20 @@ function runGit(args: string[], directory: string, timeoutMs = 5000): Promise<st
   })
 }
 
+/**
+ * runGit with the exit status surfaced: runGit intentionally resolves ""
+ * on failure (never rejects), but some callers must distinguish a failed
+ * or timed-out lookup from a successful empty result. One spawn
+ * implementation, two projections.
+ */
+function runGitStatus(args: string[], directory: string, timeoutMs = 5000): Promise<{ ok: boolean; stdout: string }> {
+  return new Promise((resolve) => {
+    execFile("git", args, { cwd: directory, timeout: timeoutMs }, (error, stdout) => {
+      resolve({ ok: !error, stdout: String(stdout || "") })
+    })
+  })
+}
+
 async function detectBranch(directory: string): Promise<string | undefined> {
   try {
     const out = await runGit(["rev-parse", "--abbrev-ref", "HEAD"], directory)
@@ -118,11 +132,7 @@ export function detectRemotes(directory: string): Promise<string[]> {
   let cached = remotesCache.get(directory)
   if (!cached) {
     cached = (async () => {
-      const result = await new Promise<{ ok: boolean; stdout: string }>((resolve) => {
-        execFile("git", ["remote", "-v"], { cwd: directory, timeout: 5000 }, (error, stdout) => {
-          resolve({ ok: !error, stdout: String(stdout || "") })
-        })
-      })
+      const result = await runGitStatus(["remote", "-v"], directory)
       if (!result.ok) {
         // Transient failure: evict so callers retry instead of receiving a
         // cached empty list forever. Identity resolution still sees [].

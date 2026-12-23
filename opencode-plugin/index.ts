@@ -48,7 +48,6 @@ import {
   scanSessionStores,
   shouldCleanupWorktrees,
   toEpochMs,
-  type StoredSession,
 } from "./worktree-cleanup"
 import {
   buildNudgeEvent,
@@ -509,12 +508,19 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
   // Report-only unless the deployment policy sets apply: true.
   const cleanupPolicy = options.worktreeCleanup || {}
   // The evaluator is created when ANY route this repository's branches can
-  // resolve to opted in — not just this project's own route. Without this,
-  // an opted-in branch-route target (a release route) could have no
-  // evaluator at all when this project's own route did not opt in; the
+  // resolve to opted in — not just this project's own route. This includes
+  // branch routes defined at the top level AND inside repository mappings
+  // (resolveRepositoryOptions merges a mapping's own branchRoutes): an
+  // opted-in route target must never silently lack an evaluator, and the
   // per-candidate route gate keeps every non-opted branch's worktrees.
+  const routeBasename = repositoryDirectoryBasename(canonicalDirectory)
+  const routeRemotes = await detectRemotes(canonicalDirectory)
+  const routeResolvedOptions = resolveRepositoryOptions(routeBasename, routeRemotes, options)
   const cleanupRouteTargets = new Set<string>([identity.project, canonicalIdentity.project])
   for (const route of Object.values(options.branchRoutes || {})) {
+    if (route) cleanupRouteTargets.add(route)
+  }
+  for (const route of Object.values(routeResolvedOptions.branchRoutes || {})) {
     if (route) cleanupRouteTargets.add(route)
   }
   const cleanupEnabled = [...cleanupRouteTargets].some((route) =>
@@ -569,8 +575,6 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => void) | voi
     // such a worktree is only cleaned when THAT route opted in. Resolution
     // mirrors the plugin's real routing (resolveEngramState) exactly,
     // including the projectFromRepositoryMapping precedence.
-    const routeBasename = repositoryDirectoryBasename(canonicalDirectory)
-    const routeRemotes = await detectRemotes(canonicalDirectory)
     const resolveRouteForBranch = (branch: string): string =>
       resolveBranchRouteProject({
         directoryBasename: routeBasename,

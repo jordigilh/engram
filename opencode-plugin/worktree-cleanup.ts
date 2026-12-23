@@ -1722,7 +1722,6 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     // (observable, fail-closed) instead of attempting an unverified rename.
     let name = `${now()}-${path.basename(candidate.directory)}`
     let target = path.join(trashDir, name)
-    let nameVerified = false
     for (let attempt = 1; ; attempt += 1) {
       try {
         await stat(target)
@@ -1733,11 +1732,9 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           log(`[engram-plugin] worktree-cleanup refused to trash into ${trashDir}: name probe failed (${(error as NodeJS.ErrnoException).code})`)
           return false
         }
-        nameVerified = true
         break
       }
     }
-    if (!nameVerified) return false
     if (disposed) return false
     await rename(candidate.directory, target)
     log(`[engram-plugin] worktree-cleanup trashed ${candidate.directory} -> ${target}`)

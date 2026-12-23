@@ -19,11 +19,14 @@ jobs:
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
         with:
-          # Pinned: bun 1.5.0's Linux build undercounts lcov coverage
-          # (reproducibly 87.4% vs the true 93.4% — worktree-cleanup.ts
-          # drops out of the lcov entirely in parallel mode; 1.4.2 counts
-          # identically on Linux and macOS). Re-evaluate when bun fixes the
-          # Linux coverage regression.
+          # Pinned: bun 1.5.0's Linux build undercounts lcov coverage.
+          # Empirical receipts (Linux container, same tree): 1.4.2 reports
+          # 93.1% (3482/3740) matching macOS; 1.5.0-Linux reports 86.6%
+          # (3010/3477) with the SAME tests passing — in parallel test mode
+          # worktree-cleanup.ts drops out of the lcov entirely, and
+          # worktree-index.ts reports ~85 uncovered lines that 1.4.2 (and
+          # 1.5.0-macOS) count as covered. A missing SF record is not true
+          # coverage. Re-evaluate when bun fixes the Linux lcov regression.
           bun-version: 1.4.2
 
       - name: Install plugin deps

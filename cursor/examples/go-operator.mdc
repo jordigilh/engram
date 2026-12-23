@@ -100,13 +100,15 @@ off briefly and retry the SAME tool before switching tools — switching to
 wait for an unbounded one.
 
 Build parallelism: on shared multi-session hosts, bound build/test parallelism
-instead of accepting the default core count: `go build -p 4`, `go test -p 4`
-(or `GOFLAGS='-p=4'`), `cargo --jobs 4`, `mvn -T 4`, `make -j 4`; cap linters
-and per-fork test JVMs too (`golangci-lint --concurrency 4`, surefire
-`argLine -Xmx2g`). Before a heavy build, check `uptime`; if load exceeds
-~2x cores, defer, `nice` it, or lower parallelism further. Unbounded
-parallelism starves shared services (the zvec daemon, Serena JVMs) and OS
-memory pressure SIGKILLs them.
+instead of accepting the default core count: `go build -p 4`, `go test -p 4
+-parallel 4` (GOFLAGS='-p=4' covers -p; -parallel is separate), `cargo build
+--jobs 4`, `cargo test --jobs 4 -- --test-threads=4`, `mvn -T 4`, `make -j 4`;
+cap linters and per-fork test JVMs too (`golangci-lint run --concurrency 4`,
+surefire `argLine -Xmx2g`). Package and per-test limits combine; they are not
+a host total. Before a heavy build, check `uptime`; if load exceeds ~2x cores,
+defer, `nice` it, or lower parallelism further. Unbounded parallelism starves
+shared services (the zvec daemon, Serena JVMs) and OS memory pressure SIGKILLs
+them.
 
 ## When to skip (OK)
 

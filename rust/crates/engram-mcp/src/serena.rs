@@ -757,10 +757,12 @@ struct SupervisorState {
     next_generation: u64,
     /// Consecutive failed starts per workspace, counted only on budgeted
     /// call paths (issue #353): explicit `Spawn`/`NotReady` returns, plus
-    /// young deaths observed at the entry fast path (issue #363).
-    /// Cancellation-induced rollbacks, `NoPortAvailable`, `Starting`,
-    /// `EvictionRefused`, and `Stopped` never count; prewarm keeps the
-    /// unbudgeted form and never counts. The counter counts failed
+    /// young deaths observed at the entry fast path or preserved by a
+    /// budgeted cap-pressure reclaim of another workspace's exited young
+    /// entry (issue #363). Cancellation-induced rollbacks,
+    /// `NoPortAvailable`, `Starting`, `EvictionRefused`, and `Stopped`
+    /// never count; unbudgeted callers (prewarm, evict_idle, watchdog)
+    /// never count. The counter counts failed
     /// *starts*, not failed calls: one call may increment it twice.
     failed_starts: HashMap<String, u32>,
     /// Restart-loop cooldown expiry (`clock.now()` timestamp) per workspace.
@@ -769,17 +771,22 @@ struct SupervisorState {
     /// post-cooldown attempt is permitted without any transition write; a
     /// new failure re-arms the window, a successful insert clears both maps
     /// (unless a fresh young-death marker says the cycle is still live,
-    /// #363). The gate is consulted only once the warm fast path cannot
-    /// serve, and identically by the tool-call and `tools/list` catalog
-    /// lanes — the catalog lane must stay a recovery path when the catalog
-    /// has never been fetched (CodeRabbit, PR #364).
+    /// #363), and a live entry that survives past the restart window also
+    /// clears both maps at its next touch (a proven healthy run interrupts
+    /// the consecutive-failure accounting, CodeRabbit PR #364). The gate is
+    /// consulted only once the warm fast path cannot serve, and identically
+    /// by the tool-call and `tools/list` catalog lanes — the catalog lane
+    /// must stay a recovery path when the catalog has never been fetched
+    /// (CodeRabbit, PR #364).
     restart_loop_until: HashMap<String, f64>,
     /// `clock.now()` timestamp of the last young death observed on a
-    /// budgeted path (issue #363). A successful insert inside one
-    /// restart-loop window of a young death keeps the accounting (the
-    /// replacement spawning cleanly must not erase the cycle it is part
-    /// of, including across calls and other removal paths); an entry that
-    /// survives past the window clears the marker — its death would be
+    /// budgeted path (issue #363) — at the entry fast path or via a
+    /// budgeted cap-pressure reclaim of another workspace's exited young
+    /// entry. A successful insert inside one restart-loop window of a
+    /// young death keeps the accounting (the replacement spawning cleanly
+    /// must not erase the cycle it is part of, including across calls and
+    /// other removal paths); an entry that survives past the window clears
+    /// the marker (together with the failure count) — its death would be
     /// normal lifecycle, not a failed start.
     young_death_at: HashMap<String, f64>,
 }
@@ -1524,10 +1531,17 @@ impl SerenaSupervisor {
                             warm_return = true;
                         }
                         // A live entry that outlived the restart-loop window
-                        // has proven itself: clear any young-death marker
-                        // so its eventual death is normal lifecycle (#363).
+                        // has proven itself: clear the young-death marker
+                        // AND the carried failure count — a healthy run
+                        // this long interrupts the consecutive-failure
+                        // accounting, so a later single failure counts
+                        // fresh instead of tripping a stale near-threshold
+                        // count (#363, CodeRabbit PR #364 round 2). Its
+                        // eventual death is normal lifecycle.
                         if now - started_at >= self.restart_cooldown.as_secs_f64() {
                             state.young_death_at.remove(&key);
+                            state.failed_starts.remove(&key);
+                            state.restart_loop_until.remove(&key);
                         }
                         if warm_return {
                             return Ok(url);
@@ -1647,10 +1661,11 @@ impl SerenaSupervisor {
             // entry here is safe under the state lock, unlike the socket
             // liveness probe which must never run while holding it.
             if let Some(max) = self.max_processes {
-                let mut reclaimed: Vec<Entry> = Vec::new();
+                let mut reclaimed: Vec<(String, Entry, bool)> = Vec::new();
                 {
                     let mut state = self.state.lock().await;
                     if state.processes.len() + state.starting + state.retiring.len() >= max {
+                        let now = self.clock.now();
                         let mut exited: Vec<String> = Vec::new();
                         for (key, entry) in state.processes.iter_mut() {
                             if entry.in_flight == 0 && entry.process.has_exited() {
@@ -1660,7 +1675,18 @@ impl SerenaSupervisor {
                         for key in exited {
                             if let Some(entry) = state.processes.remove(&key) {
                                 state.reserved_ports.insert(entry.port);
-                                reclaimed.push(entry);
+                                // A budgeted caller reclaiming another
+                                // workspace's exited YOUNG entry preserves
+                                // the pending young-death observation for
+                                // that key (CodeRabbit, PR #364): a later
+                                // replacement's clean insert must not erase
+                                // a cycle it never observed. Unbudgeted
+                                // sweeps (evict_idle, watchdog) stay exempt
+                                // from counting; established entries dying
+                                // are normal lifecycle either way.
+                                let died_young = budget.is_some()
+                                    && now - entry.started_at < self.restart_cooldown.as_secs_f64();
+                                reclaimed.push((key, entry, died_young));
                             }
                         }
                     }
@@ -1673,12 +1699,22 @@ impl SerenaSupervisor {
                     // cancellation here abandons the wait, never the
                     // cleanup. Awaiting the handles before the loop retry
                     // keeps port reuse deterministic.
+                    let mut young_deaths: Vec<String> = Vec::new();
                     let mut handles = Vec::with_capacity(reclaimed.len());
-                    for entry in reclaimed {
+                    for (key, entry, died_young) in reclaimed {
+                        if died_young {
+                            young_deaths.push(key);
+                        }
                         handles.push(spawn_retire(Arc::clone(&self.state), entry));
                     }
                     for handle in handles {
                         let _ = handle.await;
+                    }
+                    // Accounting after the cleanup is registered and
+                    // awaited (best-effort under cancellation, same
+                    // ordering as the retire branch).
+                    for key in young_deaths {
+                        self.record_young_death(&key).await;
                     }
                     continue;
                 }
@@ -6019,13 +6055,22 @@ mod tests {
         }
 
         // The replacement survives past the window: the next budgeted call
-        // clears the marker (proven), and a later death of this now-aged
-        // entry is normal lifecycle whose replacement clears everything.
+        // clears the marker AND the carried count (a proven healthy run
+        // interrupts the consecutive-failure accounting, CodeRabbit PR
+        // #364 round 2) — and a later death of this now-aged entry is
+        // normal lifecycle whose replacement clears everything.
         clock.advance(12.0);
         supervisor
             .ensure_with_budget("/workspace", Some(&budget))
             .await
             .expect("warm serve clears the marker");
+        {
+            let state = supervisor.state.lock().await;
+            assert!(
+                !state.failed_starts.contains_key(&key),
+                "a proven healthy run clears the carried failure count"
+            );
+        }
         launcher.kill_latest(); // established death
         supervisor
             .ensure_with_budget("/workspace", Some(&budget))
@@ -6035,6 +6080,133 @@ mod tests {
         assert!(!state.failed_starts.contains_key(&key));
         assert!(!state.restart_loop_until.contains_key(&key));
         assert!(!state.young_death_at.contains_key(&key));
+    }
+
+    // CodeRabbit PR #364: a budgeted cap-pressure reclaim of another
+    // workspace's exited YOUNG entry preserves the pending young-death
+    // observation — the reclaimed workspace's later clean replacement does
+    // not erase a cycle it never observed.
+    #[tokio::test]
+    async fn cap_pressure_reclaim_preserves_another_workspaces_young_death() {
+        let launcher = FakeLauncher::new();
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.allowed_roots = vec!["/alpha".into(), "/beta".into()];
+        settings.max_processes = Some(1);
+        let supervisor = Arc::new(supervised(
+            &settings,
+            Arc::clone(&launcher),
+            alive_probe(),
+            Arc::clone(&clock),
+        ));
+        let budget = CallWaitBudget::new(Duration::from_secs(60), Duration::from_millis(50));
+        let beta_key = normalize_path(Path::new("/beta"))
+            .to_string_lossy()
+            .into_owned();
+
+        // beta holds the single slot, then dies young.
+        supervisor.ensure("/beta").await.expect("beta start");
+        launcher.kill_latest();
+
+        // alpha's budgeted call hits cap pressure and reclaims beta's
+        // exited young entry: the pre-pass must record beta's young death.
+        supervisor
+            .ensure_with_budget("/alpha", Some(&budget))
+            .await
+            .expect("alpha start after reclaim");
+        {
+            let state = supervisor.state.lock().await;
+            assert_eq!(
+                state.failed_starts.get(&beta_key).copied(),
+                Some(1),
+                "the reclaim preserves beta's pending young death"
+            );
+            assert!(
+                state.young_death_at.contains_key(&beta_key),
+                "the young-death marker survives the removal path"
+            );
+        }
+
+        // beta's later clean replacement insert is suppressed by the
+        // preserved marker: the cycle count is not erased.
+        supervisor
+            .ensure_with_budget("/beta", Some(&budget))
+            .await
+            .expect("beta replacement");
+        {
+            let state = supervisor.state.lock().await;
+            assert_eq!(
+                state.failed_starts.get(&beta_key).copied(),
+                Some(1),
+                "the clean replacement does not erase the preserved cycle"
+            );
+        }
+    }
+
+    // Boundary: reclaiming an ESTABLISHED (aged past the restart window)
+    // exited entry records nothing — normal lifecycle.
+    #[tokio::test]
+    async fn cap_pressure_reclaim_of_an_established_entry_counts_nothing() {
+        let launcher = FakeLauncher::new();
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.allowed_roots = vec!["/alpha".into(), "/beta".into()];
+        settings.max_processes = Some(1);
+        let supervisor = Arc::new(supervised(
+            &settings,
+            Arc::clone(&launcher),
+            alive_probe(),
+            Arc::clone(&clock),
+        ));
+        let budget = CallWaitBudget::new(Duration::from_secs(60), Duration::from_millis(50));
+        let beta_key = normalize_path(Path::new("/beta"))
+            .to_string_lossy()
+            .into_owned();
+
+        supervisor.ensure("/beta").await.expect("beta start");
+        clock.advance(20.0); // past the restart window (11s)
+        launcher.kill_latest();
+        supervisor
+            .ensure_with_budget("/alpha", Some(&budget))
+            .await
+            .expect("alpha start after reclaim");
+        let state = supervisor.state.lock().await;
+        assert!(
+            !state.failed_starts.contains_key(&beta_key),
+            "an established death is normal lifecycle"
+        );
+        assert!(!state.young_death_at.contains_key(&beta_key));
+    }
+
+    // Exemption: an UNBUDGETED caller's pre-pass reclaim records nothing
+    // (sweeps stay exempt from counting).
+    #[tokio::test]
+    async fn an_unbudgeted_reclaim_records_no_young_death() {
+        let launcher = FakeLauncher::new();
+        let clock = FakeClock::new();
+        let mut settings = spec(&["serena", "--port", "{port}"]);
+        settings.allowed_roots = vec!["/alpha".into(), "/beta".into()];
+        settings.max_processes = Some(1);
+        let supervisor = Arc::new(supervised(
+            &settings,
+            Arc::clone(&launcher),
+            alive_probe(),
+            Arc::clone(&clock),
+        ));
+        let beta_key = normalize_path(Path::new("/beta"))
+            .to_string_lossy()
+            .into_owned();
+
+        supervisor.ensure("/beta").await.expect("beta start");
+        launcher.kill_latest();
+        // Unbudgeted (prewarm-shaped): the reclaim must not count.
+        supervisor.ensure("/alpha").await.expect("alpha start");
+        let state = supervisor.state.lock().await;
+        assert!(
+            !state.failed_starts.contains_key(&beta_key),
+            "unbudgeted callers never count"
+        );
+        assert!(!state.young_death_at.contains_key(&beta_key));
     }
 
     // Issue #363 cell (c): a start-then-die cycle arms the restart loop —

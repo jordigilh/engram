@@ -159,12 +159,19 @@ Implemented:
   survives removal paths and call boundaries: a replacement spawning
   cleanly inside one restart window does not clear the cycle's
   accounting, while an entry that survives past the window clears the
-  marker — its eventual death is normal lifecycle. Cancellation
+  marker and the carried failure count (a proven healthy run
+  interrupts the consecutive-failure accounting) — its eventual death
+  is normal lifecycle. Cancellation
   rollbacks, `NoPortAvailable`, `Starting`, `EvictionRefused`, and
   `Stopped` never count. The threshold counts
   failed *start attempts*, not client calls: one call against a broken
   upstream spans several internal start attempts and can trip the
-  cooldown on its own. The gate is consulted only once the warm fast
+  cooldown on its own. Young deaths are preserved across removal paths
+  on budgeted callers — the entry fast path and the cap-pressure
+  reclaim of another workspace's exited young entry both record the
+  pending observation; unbudgeted sweeps (`evict_idle`, watchdog) and
+  the liveness-probe recycle of a hung listener stay exempt from
+  counting. The gate is consulted only once the warm fast
   path cannot serve, so a healthy warm entry is never refused by
   accounting.
   Wait-path enforcement parity: bounded — `tools/call` on both the
@@ -174,7 +181,14 @@ Implemented:
   workspace auth check is separately bounded by `auth_timeout_s`). The
   freshness path's `recycle_checked` key-lock wait is bounded by the
   same call-wait budget (#363): a peer's in-flight spawn cannot stall
-  the recycle, and a refused caller never tears anything down.
+  the recycle, and a refused caller never tears anything down. One
+  pre-existing exception stands: a teardown that outlasts the grace
+  credited by the relaxed post-teardown budget can leave the
+  replacement lease refused after the removal (bounded and honest —
+  covered by
+  `a_teardown_longer_than_the_relaxed_cost_is_still_refused`; crediting
+  arbitrary measured teardown time would let replacement spawning
+  exceed the documented call-wait bound).
   Both new budgets are carried verbatim through the typed envelope
   (`retry_after_ms`) and the `Retry-After` header. Both are upper bounds —
   one full recovery cycle, never shorter than actual recovery — not ETAs:
@@ -198,7 +212,9 @@ Implemented:
   cooldown window. Residuals, accepted and
   documented: the `refresh_lock` wait itself stays unbudgeted (a
   `tools/list` queued behind another backend's hung `list_tools` waits;
-  every other backend's fetch is HTTP-timeout bounded), and each
+  every other HTTP backend's fetch is HTTP-timeout bounded; stdio
+  backends are not — `timeout_seconds` is not enforced for stdio, as
+  noted above), and each
   cold/degraded catalog refresh may cost up to one spawn cycle
   (`call_wait_timeout_s`) while serialized behind `refresh_lock`. The
   startup catalog probe shares this budgeted lane; startup *workspace*

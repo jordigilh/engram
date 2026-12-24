@@ -376,7 +376,13 @@ export function mergeEngramOptions(
   // its opt-in surface may arrive from different sources, so rejecting a
   // fragment in isolation would abort load for a functional split-source
   // configuration.
-  assertWorktreeCleanupOptIn(merged.worktreeCleanup, "merged worktreeCleanup")
+  // User-facing label: the guard fires at plugin load on the COMBINED
+  // policy, so the error names the config surface, not internal merge
+  // terminology.
+  assertWorktreeCleanupOptIn(
+    merged.worktreeCleanup,
+    "worktreeCleanup (deployment config combined with plugin options)",
+  )
   return merged
 }
 

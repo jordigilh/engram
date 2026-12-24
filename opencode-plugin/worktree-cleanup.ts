@@ -1930,89 +1930,89 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       // treating our own leftover tombstone as a live old-form holder
       // would block every evaluation forever.
       if (oldFormPath !== lockPath) {
-      let oldStats: Awaited<ReturnType<typeof stat>> | undefined
-      try {
-        oldStats = await stat(oldFormPath)
-      } catch (error) {
-        // Only ENOENT means no old-form lock stands; a transient EIO/EMFILE
-        // leaves an old-form holder's state UNKNOWN, and this build never
-        // writes that path, so there is no exclusive-write safety net after
-        // the probe — fail closed (finding-2's bug class).
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-          const message = error instanceof Error ? error.message : String(error)
-          log(`[engram-plugin] worktree-cleanup skipped evaluation: legacy-form lock stat unavailable: ${message}`)
-          return noLock
-        }
-      }
-      if (oldStats) {
-        let oldRaw: string | undefined
+        let oldStats: Awaited<ReturnType<typeof stat>> | undefined
         try {
-          oldRaw = await readFile(oldFormPath, "utf8")
+          oldStats = await stat(oldFormPath)
         } catch (error) {
-          // Same triage as classifyForeign: only ENOENT is absence; a
-          // transient read failure could be a live holder's record we
-          // could not read — misrouting it to the malformed sweep path
-          // could destroy it, so fail closed.
+          // Only ENOENT means no old-form lock stands; a transient EIO/EMFILE
+          // leaves an old-form holder's state UNKNOWN, and this build never
+          // writes that path, so there is no exclusive-write safety net after
+          // the probe — fail closed (finding-2's bug class).
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
             const message = error instanceof Error ? error.message : String(error)
-            log(`[engram-plugin] worktree-cleanup skipped evaluation: legacy-form lock read unavailable: ${message}`)
+            log(`[engram-plugin] worktree-cleanup skipped evaluation: legacy-form lock stat unavailable: ${message}`)
             return noLock
           }
         }
-        const oldParsed = parseLockRecord(oldRaw)
-        const oldPid = typeof oldParsed?.pid === "number" ? oldParsed.pid : NaN
-        const oldWellFormed = oldParsed !== undefined && Number.isInteger(oldPid) && oldPid > 0
-        const oldStale = now() - oldStats.mtimeMs >= lockStaleMs
-        let oldSweepable = false
-        if (oldWellFormed) {
-          const holderState = probeLockHolder(ops.kill, oldPid)
-          if (holderState === "dead") {
-            oldSweepable = true
-          } else if (holderState === "live") {
-            // PID reuse is the only proof the recorded holder is gone; a
-            // paused-but-live old holder (or an unprobable one) always
-            // backs us off, matching the generations-entry semantics.
-            const recordedStart = typeof oldParsed!.startedAt === "string" ? oldParsed!.startedAt : ""
-            const currentStart = await ops.ps(oldPid).catch(() => undefined)
-            const reused = recordedStart !== "" && currentStart !== undefined && currentStart !== recordedStart
-            if (reused) {
+        if (oldStats) {
+          let oldRaw: string | undefined
+          try {
+            oldRaw = await readFile(oldFormPath, "utf8")
+          } catch (error) {
+            // Same triage as classifyForeign: only ENOENT is absence; a
+            // transient read failure could be a live holder's record we
+            // could not read — misrouting it to the malformed sweep path
+            // could destroy it, so fail closed.
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+              const message = error instanceof Error ? error.message : String(error)
+              log(`[engram-plugin] worktree-cleanup skipped evaluation: legacy-form lock read unavailable: ${message}`)
+              return noLock
+            }
+          }
+          const oldParsed = parseLockRecord(oldRaw)
+          const oldPid = typeof oldParsed?.pid === "number" ? oldParsed.pid : NaN
+          const oldWellFormed = oldParsed !== undefined && Number.isInteger(oldPid) && oldPid > 0
+          const oldStale = now() - oldStats.mtimeMs >= lockStaleMs
+          let oldSweepable = false
+          if (oldWellFormed) {
+            const holderState = probeLockHolder(ops.kill, oldPid)
+            if (holderState === "dead") {
               oldSweepable = true
+            } else if (holderState === "live") {
+              // PID reuse is the only proof the recorded holder is gone; a
+              // paused-but-live old holder (or an unprobable one) always
+              // backs us off, matching the generations-entry semantics.
+              const recordedStart = typeof oldParsed!.startedAt === "string" ? oldParsed!.startedAt : ""
+              const currentStart = await ops.ps(oldPid).catch(() => undefined)
+              const reused = recordedStart !== "" && currentStart !== undefined && currentStart !== recordedStart
+              if (reused) {
+                oldSweepable = true
+              } else {
+                log(
+                  `[engram-plugin] worktree-cleanup skipped evaluation: legacy-form lock held by live pid ${oldPid}`,
+                )
+                return noLock
+              }
             } else {
-              log(
-                `[engram-plugin] worktree-cleanup skipped evaluation: legacy-form lock held by live pid ${oldPid}`,
-              )
+              // Unprovable holder state: fail closed.
+              log(`[engram-plugin] worktree-cleanup skipped evaluation: legacy-form lock holder state unknown`)
               return noLock
             }
           } else {
-            // Unprovable holder state: fail closed.
-            log(`[engram-plugin] worktree-cleanup skipped evaluation: legacy-form lock holder state unknown`)
-            return noLock
+            // Malformed: only a STALE one is sweepable; a fresh one may be a
+            // live pre-generations holder mid-write.
+            if (oldStale) {
+              oldSweepable = true
+            } else {
+              log(`[engram-plugin] worktree-cleanup skipped evaluation: legacy-form lock fresh but unparseable`)
+              return noLock
+            }
           }
-        } else {
-          // Malformed: only a STALE one is sweepable; a fresh one may be a
-          // live pre-generations holder mid-write.
-          if (oldStale) {
-            oldSweepable = true
-          } else {
-            log(`[engram-plugin] worktree-cleanup skipped evaluation: legacy-form lock fresh but unparseable`)
-            return noLock
-          }
-        }
-        if (oldSweepable) {
-          const outcome = await captureSweepStale({
-            target: oldFormPath,
-            claimPath: `${oldFormPath}.stale-${record.pid}`,
-            expectedRaw: oldRaw,
-            staleMs: lockStaleMs,
-            ops,
-            log,
-          })
-          if (outcome === "contender") {
-            log(`[engram-plugin] worktree-cleanup skipped evaluation: legacy-form lock not sweepable`)
-            return noLock
+          if (oldSweepable) {
+            const outcome = await captureSweepStale({
+              target: oldFormPath,
+              claimPath: `${oldFormPath}.stale-${record.pid}`,
+              expectedRaw: oldRaw,
+              staleMs: lockStaleMs,
+              ops,
+              log,
+            })
+            if (outcome === "contender") {
+              log(`[engram-plugin] worktree-cleanup skipped evaluation: legacy-form lock not sweepable`)
+              return noLock
+            }
           }
         }
-      }
       }
       const handle = await acquireGenerationsLock({
         entriesDir: lockEntriesDir,

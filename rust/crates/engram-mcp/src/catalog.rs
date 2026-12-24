@@ -156,12 +156,16 @@ const RECALL_ONLY_HINDSIGHT: [&str; 1] = ["recall"];
 const METHODOLOGY_HINDSIGHT: [&str; 2] = ["recall", "get_mental_model"];
 const MANUAL_TOOLS: [&str; 1] = ["manual_mental_model"];
 const RECALL_ONLY_CODE: [&str; 1] = ["kuadrant_code_search"];
-const ZVEC_MANAGEMENT: [&str; 5] = [
+// 2026-12-24: zvec_grep_rg removed from this list. It is a read-only search
+// tool (also present in ZVEC_AGENT), and its presence here accidentally hid
+// it from every `code`-keyed backend (kubernaut, kubernaut-operator), giving
+// those routes a smaller catalog than `zg`-keyed routes without any policy
+// reason. Only lifecycle/management tools remain filtered for `code`.
+const ZVEC_MANAGEMENT: [&str; 4] = [
     "zvec_grep_index",
     "zvec_grep_index_drop",
     "zvec_grep_index_status",
     "zvec_grep_server_status",
-    "zvec_grep_rg",
 ];
 const ZVEC_AGENT: [&str; 13] = [
     "zvec_grep_search",
@@ -686,7 +690,8 @@ mod tests {
             ]
         )
         .iter()
-        .all(|tool| tool["name"] == "zvec_grep_search"));
+        .map(|tool| tool["name"].as_str().unwrap())
+        .eq(["zvec_grep_rg", "zvec_grep_search"]));
         assert!(filter_relevant_tools(
             "serena",
             vec![tool("search_for_pattern"), tool("find_symbol")]

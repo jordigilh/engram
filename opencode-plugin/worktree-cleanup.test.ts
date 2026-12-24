@@ -579,6 +579,39 @@ describe("helpers", () => {
       expect(ops.files.has(`${lockPath}.stale-${process.pid}`)).toBe(false)
     })
 
+    test("structured steal restores a contender's replacement when validation fails", async () => {
+      // The renamed copy holds the contender's LIVE replacement, but its
+      // stat throws EIO so the content cannot be re-verified. The
+      // pre-rename staleness verdict must not authorize destroying it:
+      // restore (non-clobbering) and report failed recovery — never write
+      // our record over an unverified live holder's lock.
+      const clock = { now: 10_000 }
+      const replacement = replacementRecord()
+      const logs: string[] = []
+      const ops = scriptedOps(new Map([[lockPath, { content: replacement, mtimeMs: 0 }]]), clock)
+      const realStat = ops.stat
+      ops.stat = async (target: string) => {
+        if (target === `${lockPath}.stale-${process.pid}`) {
+          const io = new Error("EIO stat")
+          ;(io as NodeJS.ErrnoException).code = "EIO"
+          throw io
+        }
+        return realStat(target)
+      }
+      const won = await takeOverStaleLock({
+        lockPath,
+        expectedRaw: staleRecord,
+        staleMs: 1_000,
+        newRecord,
+        ops,
+        log: (message: string) => logs.push(message),
+      })
+      expect(won).toBe(false)
+      expect(ops.files.get(lockPath)?.content).toBe(replacement)
+      expect(ops.files.has(`${lockPath}.stale-${process.pid}`)).toBe(false)
+      expect(logs.some((line) => line.includes("could not validate captured lock"))).toBe(true)
+    })
+
     test("structured steal restores when the renamed mtime is fresh", async () => {
       const clock = { now: 10_000 }
       const ops = scriptedOps(new Map([[lockPath, { content: staleRecord, mtimeMs: 9_500 }]]), clock)
@@ -1919,6 +1952,39 @@ describe("worktree cleaner lifecycle", () => {
     cleaner.dispose()
     expect(await pathExists(entry)).toBe(false)
   })
+
+  test("a session persisted during the lock heartbeat blocks the trash move", async () => {
+    // The trash branch's post-heartbeat boundary (merge #3 on the trash
+    // path; pre-fix there is no #3, so a sibling's persist during the
+    // heartbeat's file-I/O awaits is invisible and the trash proceeds).
+    const orphan = path.join(harness.pool, "orphan-hb")
+    await mkdir(orphan, { recursive: true })
+    let mergeCalls = 0
+    let injectedAtHeartbeatBoundary = false
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true },
+      {
+        loadSessionStores: async () => {
+          mergeCalls += 1
+          if (mergeCalls === 3) {
+            // The sibling's persist, materialized at the first read after
+            // the shared heartbeat: fresh liveness evidence for the orphan.
+            injectedAtHeartbeatBoundary = true
+            return [{ ses_hb: { directory: orphan, updatedAtMs: Date.now(), observedAtMs: Date.now() } }]
+          }
+          return harness.storedSessions ? [harness.storedSessions as Record<string, never>] : []
+        },
+      },
+    )
+    await cleaner.evaluate("test-trash-hb")
+    cleaner.dispose()
+    expect(injectedAtHeartbeatBoundary).toBe(true)
+    expect(mergeCalls).toBe(3)
+    expect(await pathExists(orphan)).toBe(true)
+    expect(
+      harness.logs.some((line) => line.includes("a live session appeared during the lock heartbeat")),
+    ).toBe(true)
+  }, 30_000)
 
   test("apply: a symlinked trash entry cannot escape the pool", async () => {
     const outside = path.join(harness.root, "outside-secret")

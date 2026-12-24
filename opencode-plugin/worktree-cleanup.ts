@@ -603,9 +603,18 @@ export async function takeOverStaleLock(input: LockTakeoverInput): Promise<boole
         restore = true
       }
     }
-  } catch {
-    // Unreadable renamed lock (malformed-record path): the atomic rename
-    // already won; staleness was verified before it.
+  } catch (error) {
+    // Validation of the captured copy FAILED (EIO/EMFILE...): the copy may
+    // be a contender's LIVE replacement that landed between the staleness
+    // verdict and the rename. The pre-rename verdict cannot be trusted for
+    // a record we could not re-verify — destroying it would delete a live
+    // holder's lock and let two evaluators proceed. Treat it as a
+    // replacement: restore below and report failed recovery.
+    restore = true
+    const message = error instanceof Error ? error.message : String(error)
+    ;(input.log || (() => {}))(
+      `[engram-plugin] worktree-cleanup could not validate captured lock ${stalePath}: ${message}`,
+    )
   }
   if (restore) {
     try {
@@ -2954,6 +2963,9 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       }
       if (currentReal !== targetReal) continue
       if (!isPathInside(trashDir, currentReal) || currentReal === trashDir) continue
+      // Disposal can land during the realpath await above: no destructive
+      // purge outlives the teardown, so the boundary stays tight at the rm.
+      if (disposed) return
       try {
         await rm(targetReal, { recursive: true, force: true })
         log(`[engram-plugin] worktree-cleanup purged trash entry ${targetReal}`)

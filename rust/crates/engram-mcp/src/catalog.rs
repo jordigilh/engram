@@ -681,6 +681,10 @@ mod tests {
             filter_relevant_tools("kuadrant_docs", vec![tool("recall"), tool("retain")]).is_empty()
         );
         assert!(
+            filter_relevant_tools("kuadrant_issues", vec![tool("recall"), tool("retain")])
+                .is_empty()
+        );
+        assert!(
             filter_relevant_tools("kuadrant_code", vec![tool("kuadrant_code_search")]).is_empty()
         );
         assert_eq!(

@@ -22,12 +22,7 @@ impl Catalog {
     }
 }
 
-pub const PREFIXED_BACKENDS: [&str; 4] = [
-    "docs",
-    "issues",
-    "docs_manual",
-    "issues_manual",
-];
+pub const PREFIXED_BACKENDS: [&str; 4] = ["docs", "issues", "docs_manual", "issues_manual"];
 
 pub fn prefixed_tool_name(backend_key: &str, raw_name: &str) -> String {
     if matches!(backend_key, "docs_manual" | "issues_manual") && raw_name == "manual_mental_model" {
@@ -204,6 +199,11 @@ fn allowed_for(backend_key: &str) -> Option<&'static [&'static str]> {
         "serena" => Some(&SERENA_TOOLS),
         "zg" => Some(&ZVEC_AGENT),
         "docs_manual" | "issues_manual" => Some(&MANUAL_TOOLS),
+        // Retired Kuadrant keys (2026-12-24 deprecation): if a stale registry
+        // entry still names one, expose nothing rather than passing every
+        // upstream tool through unfiltered — the registry parser accepts any
+        // backend key, and an unknown key must not widen into write tools.
+        "kuadrant_docs" | "kuadrant_issues" | "kuadrant_code" => Some(&[]),
         _ => None,
     }
 }
@@ -677,6 +677,12 @@ mod tests {
         )
         .iter()
         .any(|tool| tool["name"] == "search_for_pattern"));
+        assert!(
+            filter_relevant_tools("kuadrant_docs", vec![tool("recall"), tool("retain")]).is_empty()
+        );
+        assert!(
+            filter_relevant_tools("kuadrant_code", vec![tool("kuadrant_code_search")]).is_empty()
+        );
         assert_eq!(
             filter_relevant_tools("unknown", vec![tool("anything")]).len(),
             1

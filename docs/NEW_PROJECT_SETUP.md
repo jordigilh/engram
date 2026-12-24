@@ -63,8 +63,13 @@ new bank, no new ingestion service, no new launchd service — just:
    Hindsight's LLM-backed `create_mental_model`/`refresh_mental_model` tools.
 2. An optional `repo` parameter on the zvec-grep search tool, which scopes
    code search to a configured source tag or repository alias.
-3. The OpenCode plugin's prompt-time guidance, which defaults recall to the
-   session's resolved project route (see [OpenCode Integration](OPENCODE.md)).
+3. The OpenCode plugin's prompt-time guidance, which names the session's
+   resolved project route (see [OpenCode Integration](OPENCODE.md)). The
+   route selects the gateway mount, not the sub-repository tag: for a
+   shared docs bank, pass the repository's tag on own-repository recall
+   (e.g. `tags: ["<repo>"]`) and omit it for cross-repository/upstream
+   triage — an untagged recall from a shared bank can return
+   sibling-repository material.
 
 Use the full pattern below when a sub-repo's content volume, access pattern,
 or lifecycle genuinely warrants isolation; use the tag-scoped variant when it

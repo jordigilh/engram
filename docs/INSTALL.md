@@ -365,18 +365,7 @@ Type-aware code intelligence is provided by the gateway's Serena backend through
 the OpenCode plugin. Do not configure a separate `gopls` entry; see
 [OpenCode Integration](OPENCODE.md).
 
-## 15. Install the observability hook
-
-This hook logs MCP calls through the Engram gateway for effectiveness monitoring:
-
-```bash
-mkdir -p ~/.cursor/hooks
-cp cursor/hooks/log-mcp-calls.sh ~/.cursor/hooks/
-chmod +x ~/.cursor/hooks/log-mcp-calls.sh
-sed "s|__HOME__|$HOME|g" cursor/hooks.json > ~/.cursor/hooks.json
-```
-
-## 16. Native ingestion Setup (macOS launchd)
+## 15. Native ingestion Setup (macOS launchd)
 
 Native `engram-ingest` replaces the retired Python/CocoIndex flows for docs,
 PDFs, issues, discussions, boards, and transcripts. Code search is zvec-grep.
@@ -436,7 +425,7 @@ per-stream issue poll results. See
 > branches. See [NEW_PROJECT_SETUP.md](NEW_PROJECT_SETUP.md) for the full
 > walkthrough.
 
-## 17. Install the OpenCode/OpenChamber plugin
+## 16. Install the OpenCode/OpenChamber plugin
 
 The production plugin is a pinned, self-contained GitHub Release artifact. Do
 not point production OpenCode at the Engram checkout.
@@ -473,7 +462,7 @@ scripts/opencode-plugin-dev
 
 This sets `source: "local-checkout"` and must not replace the production path.
 
-## 18. Reload the client
+## 17. Reload the client
 
 Reload the OpenCode/OpenChamber host after changing the gateway route, plugin,
 rule, or hook configuration.
@@ -630,5 +619,31 @@ rm -rf ~/.engram ~/.pg0
 
 # Remove the retired Cursor rule copies if any remain (unsupported since #370)
 rm -f ~/.cursor/rules/hindsight-memory.mdc
+
+# Remove the retired observability hook an earlier install may have left:
+# delete the Engram hook script, and remove just the Engram entry from
+# ~/.cursor/hooks.json if it holds other hooks (a plain rm would break them).
+rm -f ~/.cursor/hooks/log-mcp-calls.sh
+python3 - <<'PY'
+import json, os
+path = os.path.expanduser("~/.cursor/hooks.json")
+try:
+    hooks = json.load(open(path))
+except (OSError, ValueError):
+    exit()
+changed = False
+for key, value in list(hooks.items()):
+    entries = value if isinstance(value, list) else [value]
+    kept = [e for e in entries if "log-mcp-calls" not in json.dumps(e)]
+    if kept or not isinstance(value, list):
+        if len(kept) != len(entries):
+            hooks[key] = kept if isinstance(value, list) else kept[0] if kept else None
+            changed = True
+    if not kept:
+        del hooks[key]
+        changed = True
+if changed:
+    json.dump(hooks, open(path, "w"), indent=2)
+PY
 
 ```

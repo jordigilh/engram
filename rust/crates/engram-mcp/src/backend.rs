@@ -914,7 +914,7 @@ fn valid_model_id(value: &str) -> bool {
         })
 }
 
-const READ_ONLY_TOOLS: [&str; 38] = [
+const READ_ONLY_TOOLS: [&str; 37] = [
     "recall",
     "list_mental_models",
     "get_mental_model",
@@ -944,7 +944,6 @@ const READ_ONLY_TOOLS: [&str; 38] = [
     "list_dir",
     "get_current_config",
     "search_for_pattern",
-    "kuadrant_code_search",
     "get_evidence",
     "get_related_events",
     "get_failure_history",
@@ -1346,7 +1345,6 @@ mod tests {
             "recall",
             "find_symbol",
             "zvec_grep_search",
-            "kuadrant_code_search",
             "get_evidence",
             "get_related_events",
             "get_failure_history",

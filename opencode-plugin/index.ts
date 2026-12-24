@@ -742,8 +742,13 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => Promise<voi
       loadSessionStores: async () => {
         // The scan/prune schedule lives in the testable scanSessionStores
         // helper: mutation-free read, dead-key retention until entries age
-        // out, live-owner keys never scan-pruned (owners remove their own
-        // empty store on write), a truncated page cap fails the refresh.
+        // out, live-owner keys never scan-pruned. A same-PID
+        // different-generation key is pruned ONLY when the generation is
+        // provably not live (isGenerationLive against this process's live
+        // setup generations; no callback or a live sibling fails closed —
+        // a sibling's fresh writes can race the deferred remove); owners
+        // remove their own empty store on write; a truncated page cap
+        // fails the refresh.
         return scanSessionStores({
           prefix: sessionStorePrefix,
           ownPid: process.pid,
@@ -850,17 +855,27 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => Promise<voi
   return async () => {
     controller.abort()
     worktreeIndexer?.dispose()
-    if (sessionGeneration) liveSetupGenerations.delete(sessionGeneration)
-    // Await the cleaner's teardown so in-flight persistence (including the
-    // flush of the pending trailing write) lands before the storage port is
-    // torn down. The SDK Cleanup contract is `() => Promise<void> | void`;
-    // a host that invokes this fire-and-forget still gets the synchronous
-    // prefix (abort, indexer dispose, disposed-flag, timer clears), and the
-    // flush is best-effort — the same residual as any host-not-awaiting
-    // teardown.
-    await worktreeCleaner?.dispose()
-    readySessions.clear()
-    pendingSessionReadiness.clear()
+    // Await the cleaner's teardown FIRST: dispose awaits an in-flight
+    // evaluation, and a sibling scanning while that evaluation finishes must
+    // still see THIS generation as live (isGenerationLive) — unregistering
+    // the token before dispose completes could let a sibling prune this
+    // instance's session-store key mid-teardown. try/finally keeps the
+    // unregister (and the readiness clears) running even when dispose
+    // rejects — a leaked 'live' generation token would block sibling
+    // scan-pruning of this instance's key for the process lifetime.
+    try {
+      await worktreeCleaner?.dispose()
+    } catch (error) {
+      // A dispose rejection must not vanish: log it (the module's log
+      // convention) so the failure is observable even though the teardown
+      // continues — the finally block must still run regardless.
+      const message = error instanceof Error ? error.message : String(error)
+      console.error(`[engram-plugin] worktree cleaner disposal failed: ${message}`)
+    } finally {
+      if (sessionGeneration) liveSetupGenerations.delete(sessionGeneration)
+      readySessions.clear()
+      pendingSessionReadiness.clear()
+    }
   }
 }
 

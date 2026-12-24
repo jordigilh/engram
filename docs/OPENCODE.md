@@ -511,7 +511,17 @@ coordinate with each other — run one revision per repository): each
 holder owns an entry named for its PID, process start hash,
 and an instance nonce under `worktree-cleanup-<hash>.d/`, and a contender
 sweeps an entry only when its holder is provably dead or PID-reused — a
-live or paused holder's entry is never touched. Evaluations trigger on startup, on
+live or paused holder's entry is never touched. Mixed-version scope: the
+tombstone coordinates fully with pre-generations builds that use the same
+filename (`worktree-cleanup-<hash>.lock`), and the current build also
+DEFERS to a live holder of the earlier intermediate filename form
+(`<sanitized-anchor>-<hash>.lock`, PR revision 49df4b9) by probing it
+before every acquire and capture-sweeping only provably stale ones. The
+reverse direction is impossible to fix from the new build (an old build
+cannot see the new filename), but no such build has ever shipped — the
+cleanup module first appears in this PR — so the old form can exist only
+in hand-built deployments of intermediate PR revisions; operators running
+one must stop it before deploying the new build. Evaluations trigger on startup, on
 `session.idle`/`worktree.updated` events (debounced), and on a periodic
 reconcile, so correctness never depends on cross-directory event routing.
 

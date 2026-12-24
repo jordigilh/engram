@@ -148,7 +148,37 @@ export function validateWorktreeIndexPolicy(
   return validated
 }
 
-/** Validate the cleanup policy before it reaches the evaluator (#356). */
+// Every policy key this validator admits; the known-key loop and the
+// operative-key guard below both derive from it so the lists can never
+// drift apart.
+const WORKTREE_CLEANUP_POLICY_KEYS = [
+  "enabled",
+  "apply",
+  "removeForeignRepositories",
+  "projects",
+  "poolDirectories",
+  "recentSessionWindowHours",
+  "reconcileIntervalMinutes",
+  "trashRetentionDays",
+] as const satisfies { [K in keyof WorktreeCleanupPolicy]: K }[keyof WorktreeCleanupPolicy][]
+
+// Operative policy keys that only take effect behind an opt-in surface
+// (`enabled: true` or a non-empty `projects` list — shouldCleanupWorktrees
+// mirrors this): every admitted key except the opt-in surfaces themselves.
+// Single source for both the inert-config guard's condition and its error
+// message so the two can never drift apart either.
+const WORKTREE_CLEANUP_OPERATIVE_KEYS = WORKTREE_CLEANUP_POLICY_KEYS.filter(
+  (key) => key !== "enabled" && key !== "projects",
+)
+
+/**
+ * Validate the cleanup policy before it reaches the evaluator (#356).
+ * The inert-config guard lives in the MERGED policy (mergeEngramOptions),
+ * not here: an operative key and its opt-in surface may live in different
+ * config sources (file fragment + explicit plugin options), so rejecting
+ * a fragment in isolation would abort load for a functional split-source
+ * configuration.
+ */
 export function validateWorktreeCleanupPolicy(
   value: unknown,
   label = "worktreeCleanup",
@@ -189,19 +219,40 @@ export function validateWorktreeCleanupPolicy(
   // Build the validated object explicitly so unknown keys never leak into
   // the policy.
   const known: WorktreeCleanupPolicy = {}
-  for (const key of [
-    "enabled",
-    "apply",
-    "removeForeignRepositories",
-    "projects",
-    "poolDirectories",
-    "recentSessionWindowHours",
-    "reconcileIntervalMinutes",
-    "trashRetentionDays",
-  ] as const) {
+  for (const key of WORKTREE_CLEANUP_POLICY_KEYS) {
     if (validated[key] !== undefined) known[key] = validated[key]
   }
   return known
+}
+
+/**
+ * Surface the silently-inert merged cleanup policy at load time: the
+ * evaluator requires an opt-in surface (`enabled: true` or a non-empty
+ * `projects` list — shouldCleanupWorktrees mirrors this), so a MERGED
+ * policy that carries operative keys without one would never run.
+ * `enabled: false` is an EXPLICIT opt-out and stays silent; only the
+ * ambiguous absent-enabled case is rejected. Runs on the merged policy
+ * (mergeEngramOptions) so split-source configurations that combine an
+ * operative-key fragment with an explicit opt-in merge cleanly.
+ */
+export function assertWorktreeCleanupOptIn(
+  policy: WorktreeCleanupPolicy | undefined,
+  label = "worktreeCleanup",
+): void {
+  if (!policy) return
+  const optedIn = policy.enabled === true || (policy.projects?.length ?? 0) > 0
+  const carriesOperativeKeys = WORKTREE_CLEANUP_OPERATIVE_KEYS.some(
+    (key) => policy[key] !== undefined,
+  )
+  if (carriesOperativeKeys && !optedIn && policy.enabled === undefined) {
+    const present = WORKTREE_CLEANUP_OPERATIVE_KEYS.filter((key) => policy[key] !== undefined)
+    throw new EngramConfigValidationError(
+      `${label} sets an operative key (${present.join("/")}) ` +
+        `but no opt-in surface: set ${label}.enabled to true, or list at least one ` +
+        `project in ${label}.projects, or set ${label}.enabled to false to explicitly ` +
+        `disable (evaluated on the deployment config combined with plugin options)`,
+    )
+  }
 }
 
 export function validateEngramOptions(value: unknown, label: string): Partial<EngramPluginOptions> {
@@ -322,6 +373,14 @@ export function mergeEngramOptions(
   merged.pluginArtifact = mergePluginArtifact(configured.pluginArtifact, explicit.pluginArtifact)
   merged.worktreeIndex = mergeWorktreeIndex(configured.worktreeIndex, explicit.worktreeIndex)
   merged.worktreeCleanup = mergeWorktreeCleanup(configured.worktreeCleanup, explicit.worktreeCleanup)
+  // The inert-policy guard runs on the MERGED policy: an operative key and
+  // its opt-in surface may arrive from different sources, so rejecting a
+  // fragment in isolation would abort load for a functional split-source
+  // configuration.
+  // The guard's label stays the plain config key: the message interpolates
+  // ${label}.enabled/.projects, so a parenthetical label would mangle the
+  // advice text; the combined-config context is stated in prose instead.
+  assertWorktreeCleanupOptIn(merged.worktreeCleanup)
   return merged
 }
 

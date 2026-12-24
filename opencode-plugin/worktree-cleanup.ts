@@ -22,6 +22,7 @@
 import { execFile } from "node:child_process"
 import { createHash, randomBytes } from "node:crypto"
 import { link, lstat, mkdir, readFile, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises"
+import { AsyncLocalStorage } from "node:async_hooks"
 import { homedir } from "node:os"
 import * as path from "node:path"
 import type { CleanupMetricEvent } from "./metrics"
@@ -602,9 +603,18 @@ export async function takeOverStaleLock(input: LockTakeoverInput): Promise<boole
         restore = true
       }
     }
-  } catch {
-    // Unreadable renamed lock (malformed-record path): the atomic rename
-    // already won; staleness was verified before it.
+  } catch (error) {
+    // Validation of the captured copy FAILED (EIO/EMFILE...): the copy may
+    // be a contender's LIVE replacement that landed between the staleness
+    // verdict and the rename. The pre-rename verdict cannot be trusted for
+    // a record we could not re-verify — destroying it would delete a live
+    // holder's lock and let two evaluators proceed. Treat it as a
+    // replacement: restore below and report failed recovery.
+    restore = true
+    const message = error instanceof Error ? error.message : String(error)
+    ;(input.log || (() => {}))(
+      `[engram-plugin] worktree-cleanup could not validate captured lock ${stalePath}: ${message}`,
+    )
   }
   if (restore) {
     try {
@@ -712,8 +722,10 @@ export interface GenerationsLockHandle {
  * winner election), re-verify staleness on the captured copy (mtime survives
  * rename), then either discard it (stale) or restore it via link() — which
  * refuses to clobber a successor — and back off (fresh). Used by the
- * malformed-ENTRY sweep in acquireGenerationsLock; the legacy-file sweep
- * uses takeOverStaleLock instead. A live or fresh path is never destroyed.
+ * malformed-ENTRY sweep in acquireGenerationsLock AND by the pre-generations
+ * old-form single-file sweep (legacyLockFilename path); the NEW-form legacy
+ * tombstone at `lockPath` uses takeOverStaleLock instead. A live or fresh
+ * path is never destroyed.
  *
  * Returns "swept" (stale confirmed, copy discarded), "contender" (the copy
  * was fresh or replaced mid-window, a successor occupies the target, or the
@@ -754,9 +766,17 @@ export async function captureSweepStale(input: {
       const raw = await ops.readFile(claimPath)
       if (raw !== expectedRaw) stale = false // replaced between read and rename
     }
-  } catch {
-    // Unreadable captured copy: the atomic rename already won; the
-    // staleness verdict came from the pre-capture stat.
+  } catch (error) {
+    // Validation of the captured copy FAILED (EIO/EMFILE...): the copy may
+    // be a contender's LIVE record that replaced the target between the
+    // pre-capture read and the rename. The pre-capture staleness verdict
+    // cannot be trusted for a record we could not re-verify — deleting the
+    // copy would destroy a live holder's lock (its next ownership check
+    // aborts the evaluation, but the lock is already gone). Treat the copy
+    // as NOT stale so it is restored/retained below and report contender.
+    stale = false
+    const message = error instanceof Error ? error.message : String(error)
+    log(`[engram-plugin] worktree-cleanup could not validate captured lock ${claimPath}: ${message}`)
   }
   if (!stale) {
     // Restore without clobbering: link() fails EEXIST when a successor
@@ -786,6 +806,80 @@ export async function captureSweepStale(input: {
     log(`[engram-plugin] worktree-cleanup could not remove captured lock copy ${claimPath}: ${message}`)
   })
   return "swept"
+}
+
+/**
+ * Filename of the pre-generations single-file lock: revision 49df4b9's
+ * construction, byte-identical BY CONTRACT (a drift would make this build
+ * silently stop finding a live old-form holder's lock, failing coordination
+ * open in the dangerous direction). Exported so the tests pin it against a
+ * literal expected filename instead of duplicating the formula.
+ */
+export function legacyLockFilename(anchor: string): string {
+  return `${anchor.replace(/[^a-z0-9-]/gi, "-").slice(0, 48)}-${createHash("sha256")
+    .update(anchor)
+    .digest("hex")
+    .slice(0, 16)}.lock`
+}
+
+/**
+ * Sweep one capture-claim sidecar (`.stale-<pid>` / `.release-<pid>`). The
+ * suffix embeds the CAPTURER's pid, not the record owner's, so an own-pid
+ * claim is not necessarily own-record debris: captureSweepStale and
+ * removeOwnRecordAt RETAIN a captured FOREIGN record when its restoration
+ * fails, and deleting that as debris would destroy a live contender's lock.
+ * Removable: a claim whose content is provably the owner's own record, a
+ * malformed one (that is what the capture protocol was sweeping), or a
+ * foreign one successfully recovered to its base path (restored, or a
+ * successor already occupies the base). Retained: a foreign record whose
+ * recovery failed, and any unreadable claim (fail closed).
+ */
+export async function sweepCaptureClaim(input: {
+  claimPath: string
+  ownerPid: number
+  ops: Pick<GenerationsLockOps, "readFile" | "rm" | "link">
+  log?: (message: string) => void
+}): Promise<void> {
+  const { claimPath, ownerPid, ops } = input
+  const log = input.log || (() => {})
+  let raw: string | undefined
+  try {
+    raw = await ops.readFile(claimPath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return // vanished: nothing to sweep
+    // Unreadable claim may be a retained foreign record: fail closed.
+    const message = error instanceof Error ? error.message : String(error)
+    log(`[engram-plugin] worktree-cleanup retained unreadable lock claim ${claimPath}: ${message}`)
+    return
+  }
+  const parsed = parseLockRecord(raw)
+  if (parsed === undefined || parsed.pid === ownerPid) {
+    // Malformed capture debris, or provably our own record: removable.
+    await ops.rm(claimPath).catch(() => {})
+    return
+  }
+  // Retained FOREIGN record: recover it to the base path without
+  // clobbering; a successor at the base means the claim is spent.
+  const base = claimPath.replace(/\.(?:stale|release)-\d+$/, "")
+  try {
+    await ops.link(claimPath, base)
+    await ops.rm(claimPath).catch(() => {})
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === "ENOENT") {
+      // The claim vanished between the read and the link (a concurrent
+      // sweeper took it): nothing is retained and the base was never
+      // probed — returning silently avoids a misleading "retained" log.
+      return
+    }
+    if (code === "EEXIST") {
+      // A successor already holds the base: the record is not lost.
+      await ops.rm(claimPath).catch(() => {})
+    } else {
+      const message = error instanceof Error ? error.message : String(error)
+      log(`[engram-plugin] worktree-cleanup retained foreign lock claim ${claimPath}: ${message}`)
+    }
+  }
 }
 
 /**
@@ -1053,15 +1147,15 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
         }
         continue
       }
-      // Crash-orphaned capture claims (`.stale-<pid>`): same rule — dead
-      // pids are swept, and our OWN claims are always removable debris
-      // (a retained claim from a failed restore would otherwise sit in the
-      // directory for this process's whole lifetime).
+      // Crash-orphaned capture claims (`.stale-<pid>`): dead pids are swept,
+      // and our OWN claims go through sweepCaptureClaim — an own-named
+      // claim can hold a retained FOREIGN record (a failed restore), which
+      // must be recovered, not deleted as debris.
       const claimMatch = /\.stale-(\d+)$/.exec(name)
       if (claimMatch) {
         const pid = Number(claimMatch[1])
         if (Number.isInteger(pid) && pid > 0 && (pid === record.pid || probeHolder(pid) === "dead")) {
-          await ops.rm(target).catch(() => {})
+          await sweepCaptureClaim({ claimPath: target, ownerPid: record.pid, ops, log }).catch(() => {})
         }
         continue
       }
@@ -1290,8 +1384,9 @@ export interface SessionStoreScanInput {
   prefix: string
   ownPid: number
   /** This instance's generation token: same-PID keys from PREVIOUS
-   * incarnations (different generation) are prunable once their entries
-   * age out, since only the current generation's writer exists. */
+   * incarnations (different generation) are prunable ONLY when
+   * isGenerationLive proves the generation is not live; without the
+   * callback the branch fails closed (never dead). */
   ownGeneration?: string
   now: () => number
   recencyWindowMs: number
@@ -1317,14 +1412,15 @@ function entryRecencyMs(session: StoredSession | undefined): number {
  * Scan every per-instance session store under the prefix and decide which
  * dead-instance keys to prune. Mutation-free read path: dead keys are
  * collected during the scan and removed only after the pagination loop.
- * A key is pruned ONLY when its owning PID is provably dead (ESRCH, or a
- * previous same-PID incarnation whose generation token differs) and its
- * entries have crossed the plain recency horizon — live-owner keys are
- * never pruned (the owner prunes its own store when it writes;
- * foreign-UID or zombie PIDs count as live, so their keys linger at scan
- * cost only). Dead-PID keys have no writers (a PID-reusing successor
- * writes a new generation key), so the get→remove window carries no
- * destructive risk; the coordinated-deletion re-read remains as
+ * A key is pruned ONLY when its owning PID is provably dead (ESRCH) — or,
+ * for a same-PID different-generation key, ONLY when isGenerationLive
+ * proves no live setup owns that generation (no callback: never dead) —
+ * and its entries have crossed the plain recency horizon — live-owner
+ * keys are never pruned (the owner prunes its own store when it writes;
+ * foreign-UID or zombie PIDs count as live, so their keys
+ * linger at scan cost only). Dead keys have no writers (a PID-reusing
+ * successor writes a new generation key), so the get→remove window carries
+ * no destructive risk; the coordinated-deletion re-read remains as
  * belt-and-suspenders and fails closed on a read error. A dead key's
  * entries are still returned so a recently-dead instance's sessions keep
  * blocking removal.
@@ -1346,6 +1442,10 @@ export async function scanSessionStores(input: SessionStoreScanInput): Promise<R
       const segments = entry.key.slice(prefix.length).split(".")
       const pid = Number(segments[0])
       let dead = false
+      // Dead by ESRCH only for FOREIGN pids; the same-PID branch (below)
+      // requires positive proof the generation is not live — a sibling
+      // setup's fresh writes can land between the scan snapshot and the
+      // deferred remove, so a mismatched generation alone proves nothing.
       if (Number.isInteger(pid) && pid > 0 && pid !== ownPid) {
         try {
           process.kill(pid, 0)
@@ -1358,6 +1458,13 @@ export async function scanSessionStores(input: SessionStoreScanInput): Promise<R
         Number.isInteger(pid) &&
         pid === ownPid &&
         input.ownGeneration !== undefined &&
+        // Only a WELL-FORMED generation token (non-empty segment of a
+        // <pid>.<gen>.<hash> key) can prove a previous incarnation: a
+        // truncated or corrupted key has no generation evidence, and
+        // treating absence as "different generation" would prune a key
+        // whose writer may still be live.
+        segments.length >= 3 &&
+        segments[1] !== "" &&
         segments[1] !== input.ownGeneration
       ) {
         // Same PID, different generation: a PREVIOUS incarnation (its writer
@@ -1758,11 +1865,22 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           if (!match) continue
           const pid = Number(match[1])
           if (!Number.isInteger(pid) || pid <= 0) continue
-          // Own-pid sidecars are always removable: acquires (this sweep
-          // included) run under the instance mutex, so an own-named
-          // sidecar can only be debris from a previous failed run.
+          // Own-pid sidecars and dead capturers' sidecars go through
+          // sweepCaptureClaim: the suffix embeds the CAPTURER's pid, so an
+          // own-named claim can hold a retained FOREIGN record (a failed
+          // restore in captureSweepStale/removeOwnRecordAt) that must be
+          // recovered to its base path, not deleted as debris.
           if (pid === process.pid || probeLockHolder((target, signal) => process.kill(target, signal), pid) === "dead") {
-            await rm(path.join(lockDirectory, name), { force: true })
+            await sweepCaptureClaim({
+              claimPath: path.join(lockDirectory, name),
+              ownerPid: process.pid,
+              ops: {
+                readFile: (target) => readFile(target, "utf8"),
+                rm: (target) => rm(target, { force: true }),
+                link: (from, to) => link(from, to),
+              },
+              log,
+            }).catch(() => {})
           }
         }
       } catch {
@@ -1794,6 +1912,121 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         now,
         log,
         logMetric,
+      }
+      // Mixed-version coordination with the pre-generations single-file form
+      // (`<sanitized-anchor>-<hash>.lock`, revision 49df4b9): the new
+      // tombstone at `worktree-cleanup-<hash>.lock` cannot block that older
+      // build, so this build DEFERS to a live old-form holder itself. The
+      // old-form path is constructed in memory only (never logged; the
+      // anchor is credential-free because detectRemotes strips userinfo at
+      // parse time, and when remotes DID carry credentials the old build
+      // hashed a different anchor anyway — coordination was impossible
+      // there regardless). A stale old-form holder is capture-swept through
+      // the same atomic protocol; we never WRITE the old form (that would
+      // re-render anchor text into the filesystem). The reverse direction —
+      // an old build seeing THIS build's tombstone — is unfixable from
+      // here; the module has never shipped on main, so the old form exists
+      // only in hand-built deployments of this PR's intermediate revisions
+      // (documented in OPENCODE.md, flagged for the owner).
+      const oldFormPath = path.join(lockDirectory, legacyLockFilename(options.lockAnchor ?? project))
+      // The anchor's sanitized form can BE "worktree-cleanup" (the basename
+      // fallback in index.ts), making the old-form filename COLLIDE with
+      // the new tombstone path. The generations core already owns that
+      // path — it adopts this instance's own released tombstone and
+      // rejects foreign holders — so the old-form probe must not touch it:
+      // treating our own leftover tombstone as a live old-form holder
+      // would block every evaluation forever.
+      if (oldFormPath !== lockPath) {
+        let oldStats: Awaited<ReturnType<typeof stat>> | undefined
+        try {
+          oldStats = await stat(oldFormPath)
+        } catch (error) {
+          // Only ENOENT means no old-form lock stands; a transient EIO/EMFILE
+          // leaves an old-form holder's state UNKNOWN, and this build never
+          // writes that path, so there is no exclusive-write safety net after
+          // the probe — fail closed (finding-2's bug class).
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+            const message = error instanceof Error ? error.message : String(error)
+            log(`[engram-plugin] worktree-cleanup skipped evaluation: legacy-form lock stat unavailable: ${message}`)
+            return noLock
+          }
+        }
+        if (oldStats) {
+          let oldRaw: string | undefined
+          try {
+            oldRaw = await readFile(oldFormPath, "utf8")
+          } catch (error) {
+            // Same triage as classifyForeign: only ENOENT is absence; a
+            // transient read failure could be a live holder's record we
+            // could not read — misrouting it to the malformed sweep path
+            // could destroy it, so fail closed.
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+              const message = error instanceof Error ? error.message : String(error)
+              log(`[engram-plugin] worktree-cleanup skipped evaluation: legacy-form lock read unavailable: ${message}`)
+              return noLock
+            }
+            // ENOENT after a successful stat: the old-form holder released
+            // between the stat and the read. Absence of the old-form lock
+            // is the SAFE state — proceed (a fresh lock appearing later is
+            // a race the probe can never rule out, exactly like absence at
+            // the stat itself) instead of logging a misleading "fresh but
+            // unparseable" back-off.
+            oldStats = undefined
+          }
+          const oldParsed = parseLockRecord(oldRaw)
+          const oldPid = typeof oldParsed?.pid === "number" ? oldParsed.pid : NaN
+          const oldWellFormed = oldParsed !== undefined && Number.isInteger(oldPid) && oldPid > 0
+          const oldStale = now() - oldStats.mtimeMs >= lockStaleMs
+          let oldSweepable = false
+          if (oldWellFormed) {
+            const holderState = probeLockHolder(ops.kill, oldPid)
+            if (holderState === "dead") {
+              oldSweepable = true
+            } else if (holderState === "live") {
+              // PID reuse is the only proof the recorded holder is gone; a
+              // paused-but-live old holder (or an unprobable one) always
+              // backs us off, matching the generations-entry semantics.
+              const recordedStart = typeof oldParsed!.startedAt === "string" ? oldParsed!.startedAt : ""
+              const currentStart = await ops.ps(oldPid).catch(() => undefined)
+              const reused = recordedStart !== "" && currentStart !== undefined && currentStart !== recordedStart
+              if (reused) {
+                oldSweepable = true
+              } else {
+                log(
+                  `[engram-plugin] worktree-cleanup skipped evaluation: legacy-form lock held by live pid ${oldPid}`,
+                )
+                return noLock
+              }
+            } else {
+              // Unprovable holder state: fail closed.
+              log(`[engram-plugin] worktree-cleanup skipped evaluation: legacy-form lock holder state unknown`)
+              return noLock
+            }
+          } else {
+            // Malformed: only a STALE one is sweepable; a fresh one may be a
+            // live pre-generations holder mid-write.
+            if (oldStale) {
+              oldSweepable = true
+            } else {
+              log(`[engram-plugin] worktree-cleanup skipped evaluation: legacy-form lock fresh but unparseable`)
+              return noLock
+            }
+          }
+          if (oldSweepable) {
+            const outcome = await captureSweepStale({
+              target: oldFormPath,
+              claimPath: `${oldFormPath}.stale-${record.pid}`,
+              expectedRaw: oldRaw,
+              staleMs: lockStaleMs,
+              ops,
+              log,
+            })
+            if (outcome === "contender") {
+              log(`[engram-plugin] worktree-cleanup skipped evaluation: legacy-form lock not sweepable`)
+              return noLock
+            }
+          }
+        }
       }
       const handle = await acquireGenerationsLock({
         entriesDir: lockEntriesDir,
@@ -2075,16 +2308,20 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
    * idle/status events) persists synchronously; high-frequency events keep
    * the debounced trailing write.
    */
-  async function observeSession(sessionID: string, options?: { immediate?: boolean }): Promise<void> {
+  async function observeSession(
+    sessionID: string,
+    options?: { immediate?: boolean },
+  ): Promise<void> {
     if (disposed || !sessionID || !getSession) return
     // High-frequency events are throttled PER SESSION BEFORE the storage
     // round-trip: when the freshest evidence is inside the debounce window,
     // neither the session.get call nor the O(n) prune runs — streaming
     // bursts cost one refresh per session per second instead of one per
-    // chunk. Terminal events bypass this (immediate persistence is their
-    // whole point). The existing entry is untouched, so a quick
-    // session.moved after a recent observation keeps its prior directory
-    // until the window elapses — bounded by the debounce window.
+    // chunk. Terminal events and session.moved bypass this via `immediate`
+    // (the wiring sets it for them): immediate persistence is the terminal
+    // events' whole point, and a swallowed session.moved would leave the
+    // index at the OLD directory so the destination worktree loses
+    // liveness protection when no later event fires.
     if (!options?.immediate) {
       const existingEarly = sessionIndex.get(sessionID)
       if (
@@ -2122,7 +2359,12 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       observedAtMs: now(),
     })
     pruneSessionIndex()
-    persistSessionIndex(options)
+    // `immediate` (terminal events and session.moved) persists
+    // synchronously: the destination directory is liveness evidence for a
+    // worktree that may never emit another event — a debounced trailing
+    // write would leave the destination unprotected for the debounce
+    // window.
+    persistSessionIndex({ immediate: options?.immediate })
   }
 
   /**
@@ -2242,7 +2484,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       // (GitHub answers 404 for access-denied): keep them observable.
       logMetric({
         kind: "worktree_cleanup_gh_empty",
-        ts: new Date().toISOString(),
+        ts: new Date(now()).toISOString(),
         directory,
         emptyResults: github.emptyResults,
       })
@@ -2253,7 +2495,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
         // data: log it, but never advance the failure/backoff counter.
         logMetric({
           kind: "worktree_cleanup_gh_truncated",
-          ts: new Date().toISOString(),
+          ts: new Date(now()).toISOString(),
           directory,
           message: github.error,
         })
@@ -2265,7 +2507,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       }
       logMetric({
         kind: "worktree_cleanup_gh_error",
-        ts: new Date().toISOString(),
+        ts: new Date(now()).toISOString(),
         directory,
         message: github.error,
         consecutiveFailures: consecutiveGhFailures,
@@ -2735,6 +2977,9 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       }
       if (currentReal !== targetReal) continue
       if (!isPathInside(trashDir, currentReal) || currentReal === trashDir) continue
+      // Disposal can land during the realpath await above: no destructive
+      // purge outlives the teardown, so the boundary stays tight at the rm.
+      if (disposed) return
       try {
         await rm(targetReal, { recursive: true, force: true })
         log(`[engram-plugin] worktree-cleanup purged trash entry ${targetReal}`)
@@ -2940,12 +3185,53 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
     }
   }
 
-  async function evaluate(reason: string): Promise<void> {
+  /**
+   * In-flight evaluation tracking: dispose() awaits the running evaluation so
+   * no evaluation outlives the teardown that owns it. The AsyncLocalStorage
+   * context lets dispose detect the self-dispose case (a gate or injected
+   * hook calling dispose FROM INSIDE the evaluation must not deadlock on
+   * awaiting its own completion — the in-evaluation disposed checks abort
+   * it instead).
+   */
+  const evaluationContext = new AsyncLocalStorage<true>()
+  /** ALL in-flight evaluations: dispose() awaits every one, not just the
+   * latest (two can coexist — run1 holding the lock, run2 queued behind
+   * the instance mutex — and either may be mid-removal at teardown). */
+  const runningEvaluations = new Set<Promise<void>>()
+
+  /** Post-heartbeat liveness boundary shared by the remove and trash
+   * branches: the heartbeat's refreshLockMtime awaits are the last window
+   * before each destructive action, and a session persisted during them
+   * (or a failing store refresh) is invisible to every earlier gate.
+   * Returns true when the candidate must be KEPT. */
+  async function heartbeatBoundaryKeeps(candidateDir: string, finalReal: string): Promise<boolean> {
+    if (!(await mergeStoredSessions())) {
+      log(`[engram-plugin] worktree-cleanup kept ${candidateDir}: session-store refresh failed after the lock heartbeat`)
+      return true
+    }
+    pruneSessionIndex()
+    if (await liveSessionFor(finalReal)) {
+      log(`[engram-plugin] worktree-cleanup kept ${candidateDir}: a live session appeared during the lock heartbeat`)
+      return true
+    }
+    return false
+  }
+
+  async function runEvaluation(reason: string): Promise<void> {
     if (disposed || options.observeOnly) return
     const current = now()
     if (current - lastEvaluationAtMs < minEvaluationIntervalMs) return
     const acquired = await acquireLock()
     if (!acquired.held) return
+    // Re-check disposal and the interval AFTER the lock: a trigger whose
+    // pre-checks ran while a sibling evaluation still held this instance's
+    // mutex queued behind it against STALE state; without these re-checks
+    // it would run a full second evaluation back-to-back (defeating the
+    // minimum interval) — or proceed after its owner tore down.
+    if (disposed || now() - lastEvaluationAtMs < minEvaluationIntervalMs) {
+      await acquired.release()
+      return
+    }
     // The interval is recorded after the viability check below, so neither
     // a lock-contended cycle nor a transient git failure consumes it.
     const release = acquired.release
@@ -3117,24 +3403,33 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
             )
             continue
           }
-          // Post-cleanliness liveness boundary: the cache deletion above is
-          // asynchronous (git status + recursive rm), and a session event
-          // observed during it must still protect the worktree — Git does
-          // not enforce session liveness, only this check does. Order
-          // matches the confirmation boundary above: heartbeat first, then
-          // the tail-window re-read (a session event can resolve during
-          // the heartbeat's own awaits).
-          if (disposed) return
-          if (!(await keepLockOrAbort())) return
+          // Liveness recheck AFTER the cleanliness operation: its git-status
+          // and cache-deletion awaits are another window in which a session
+          // (or a sibling's observation of one) can land on this worktree.
+          // A FAILED merge keeps the candidate too — sibling liveness cannot
+          // be verified, so nothing is destroyed on stale evidence, exactly
+          // like the removal-boundary merge above.
           if (!(await mergeStoredSessions())) {
-            log(`[engram-plugin] worktree-cleanup kept ${candidate.directory}: session-store refresh failed after the cache cleanup`)
+            log(`[engram-plugin] worktree-cleanup kept ${candidate.directory}: session-store refresh failed after the removal-cleanliness check`)
             continue
           }
           pruneSessionIndex()
           if (await liveSessionFor(finalReal)) {
-            log(`[engram-plugin] worktree-cleanup kept ${candidate.directory}: a live session appeared during the cache cleanup`)
+            log(`[engram-plugin] worktree-cleanup kept ${candidate.directory}: a live session appeared during the removal-cleanliness check`)
             continue
           }
+          // The heartbeat runs here (the final lock-ownership gate), and
+          // its refreshLockMtime awaits are covered by the post-heartbeat
+          // boundary below: no destructive action outlives its owner.
+          if (disposed) return
+          if (!(await keepLockOrAbort())) return
+          // The heartbeat's refreshLockMtime awaits are the LAST window
+          // before the destructive action: a session observation (or a
+          // sibling's persisted one, or disposal) landing during them is
+          // invisible to every check above — the mutex covers only lock
+          // acquisition, and observeSession takes no lock.
+          if (await heartbeatBoundaryKeeps(candidate.directory, finalReal)) continue
+          if (disposed) return
           const removed = await runRemovalGit(["worktree", "remove", candidate.directory], canonicalDirectory)
           if (removed.ok) {
             removals += 1
@@ -3149,6 +3444,11 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
             )
           }
         } else {
+          // The shared heartbeat's refreshLockMtime awaits are a window
+          // here too (same class as the remove branch's post-heartbeat
+          // boundary): a session persisted during them must be merged and
+          // re-read before the destructive trash move.
+          if (await heartbeatBoundaryKeeps(candidate.directory, finalReal)) continue
           if (disposed) return
           const trashed = await trashEntry(candidate).catch((error: unknown) => {
             const message = error instanceof Error ? error.message : String(error)
@@ -3312,6 +3612,27 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
   }
 
   // -- triggers -----------------------------------------------------------
+  /**
+   * Public evaluation entry: tracks the in-flight run so dispose() can await
+   * it. Runs inside the AsyncLocalStorage context so a dispose() invoked from
+   * within the evaluation (gate or injected hook) recognizes itself and skips
+   * the await instead of deadlocking.
+   */
+  function evaluate(reason: string): Promise<void> {
+    if (disposed || options.observeOnly) return Promise.resolve()
+    const run = evaluationContext.run(true, () => runEvaluation(reason))
+    runningEvaluations.add(run)
+    // Both handlers, so this derived promise never rejects (the caller
+    // observes runEvaluation failures through `run` itself; a bare
+    // .finally() would surface the same rejection a second time as an
+    // unhandled rejection on the voided chain).
+    run.then(
+      () => runningEvaluations.delete(run),
+      () => runningEvaluations.delete(run),
+    )
+    return run
+  }
+
   function schedule(reason: string): void {
     if (disposed || pending || options.observeOnly) return
     pending = true
@@ -3338,6 +3659,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
   }
 
   async function dispose(): Promise<void> {
+    const selfDispose = evaluationContext.getStore() === true
     disposed = true
     if (scheduledTimer) clearTimeout(scheduledTimer)
     if (reconcileTimer) clearInterval(reconcileTimer)
@@ -3349,6 +3671,14 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       trackWrite(writeSessionIndex())
     }
     cache.clear()
+    // Await ALL in-flight evaluations so no evaluation — including a
+    // mid-`git worktree remove` (600s subprocess timeout) or mid-merge —
+    // outlives its owner's teardown. Skipped when dispose was called FROM
+    // INSIDE an evaluation: the in-evaluation disposed checks abort it,
+    // and awaiting its own completion would deadlock.
+    if (runningEvaluations.size > 0 && !selfDispose) {
+      await Promise.allSettled([...runningEvaluations])
+    }
     // Await in-flight persistence (including the flush above and any
     // observeSession that raced teardown) so the final terminal observation
     // lands before the storage port is torn down. Returns a promise; the

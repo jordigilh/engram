@@ -621,29 +621,33 @@ rm -rf ~/.engram ~/.pg0
 rm -f ~/.cursor/rules/hindsight-memory.mdc
 
 # Remove the retired observability hook an earlier install may have left:
-# delete the Engram hook script, and remove just the Engram entry from
-# ~/.cursor/hooks.json if it holds other hooks (a plain rm would break them).
+# delete the Engram hook script, and remove just the Engram entries from
+# ~/.cursor/hooks.json (event arrays), preserving unrelated hooks.
 rm -f ~/.cursor/hooks/log-mcp-calls.sh
 python3 - <<'PY'
 import json, os
 path = os.path.expanduser("~/.cursor/hooks.json")
 try:
-    hooks = json.load(open(path))
+    data = json.load(open(path))
 except (OSError, ValueError):
     exit()
+hooks = data.get("hooks")
+if not isinstance(hooks, dict):
+    exit()
 changed = False
-for key, value in list(hooks.items()):
-    entries = value if isinstance(value, list) else [value]
-    kept = [e for e in entries if "log-mcp-calls" not in json.dumps(e)]
-    if kept or not isinstance(value, list):
-        if len(kept) != len(entries):
-            hooks[key] = kept if isinstance(value, list) else kept[0] if kept else None
-            changed = True
-    if not kept:
-        del hooks[key]
+for event, entries in list(hooks.items()):
+    if not isinstance(entries, list):
+        continue
+    kept = [e for e in entries
+            if "log-mcp-calls" not in (e.get("command", "") if isinstance(e, dict) else "")]
+    if len(kept) != len(entries):
         changed = True
+        if kept:
+            hooks[event] = kept
+        else:
+            del hooks[event]
 if changed:
-    json.dump(hooks, open(path, "w"), indent=2)
+    json.dump(data, open(path, "w"), indent=2)
 PY
 
 ```

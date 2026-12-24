@@ -160,7 +160,7 @@ const WORKTREE_CLEANUP_POLICY_KEYS = [
   "recentSessionWindowHours",
   "reconcileIntervalMinutes",
   "trashRetentionDays",
-] as const satisfies readonly (keyof WorktreeCleanupPolicy)[]
+] as const satisfies { [K in keyof WorktreeCleanupPolicy]: K }[keyof WorktreeCleanupPolicy][]
 
 // Operative policy keys that only take effect behind an opt-in surface
 // (`enabled: true` or a non-empty `projects` list — shouldCleanupWorktrees

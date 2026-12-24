@@ -7,7 +7,7 @@
       "options": {
         "pluginArtifact": {
           "package": "engram-opencode-plugin",
-          "version": "0.1.4",
+          "version": "0.1.5",
           "revision": "development",
           "source": "local-checkout"
         }

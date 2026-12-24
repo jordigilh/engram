@@ -84,7 +84,7 @@ graph TB
     subgraph client["OpenCode / OpenChamber"]
         mcp_cfg["~/.engram/opencode.json"]
         plugin["Engram V2 plugin"]
-        rule["hindsight-memory.mdc"]
+        guidance["plugin TOOL_GUIDANCE_LINES (prompt guidance)"]
         hooks["hooks.json"]
         engram_mcp["one Engram MCP route"]
     end
@@ -143,11 +143,9 @@ graph TB
 | Hindsight process | `~/.engram/hindsight-venv/bin/hindsight-api` or Podman Quadlet | Third-party memory service, native macOS or containerized Linux |
 | MCP config | OpenCode plugin + `~/.engram/opencode.json` | Derives the project route and connects to the unified Engram gateway |
 | Serena | [oraios/serena](https://github.com/oraios/serena) behind the gateway | Type-aware code intelligence — `find_symbol`/`find_referencing_symbols`/`get_symbols_overview`/diagnostics, backed by the real per-language LSP — see [Division of Labor](#hindsight-vs-engram-ingest-vs-zvec-grep-vs-serena-division-of-labor) below |
-| Behavioral rule | `cursor/examples/*.mdc` or the OpenCode plugin | Instructs the agent to recall and follow project methodology |
-| Example rules | `cursor/examples/*.mdc` | Ready-made rules for Go, Python, Rust, TypeScript, minimal |
+| Behavioral guidance | OpenCode plugin (`TOOL_GUIDANCE_LINES`) | Instructs the agent to recall and follow project methodology; injected every prompt |
 | Doc/issue/transcript ingestion | `engram-ingest` (Rust) | Native docs, PDF, issue, discussion, board, and transcript ingestion |
 | Mental models | `docs_manual_mental_model` / `issues_manual_mental_model` | Store complete agent-generated Markdown replacements |
-| MCP hook | `cursor/hooks.json` + `cursor/hooks/log-mcp-calls.sh` | Optional real-time MCP call logging with hit/miss |
 | Code search | zvec-grep daemon behind the gateway | Semantic/regex code search, call graph, code graph, and managed ripgrep over per-workspace indexes |
 | Gateway | `engram-mcp` (Rust) | Sole client-facing MCP route; aggregates Hindsight, zvec-grep, Serena, and optional backends |
 | Hindsight proxy | `engram-proxy` (Rust) | Sole owner of port 8888; blue/green API restarts happen behind it |

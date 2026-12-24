@@ -253,20 +253,14 @@ Configure the OpenCode plugin and unified Engram gateway as described in
 [`OPENCODE.md`](OPENCODE.md). Keep one project-scoped gateway route and let the
 plugin own the backend connections.
 
-## 8. Install Cursor rule
+## 8. Prompt-time guidance (plugin-owned)
 
-```bash
-mkdir -p ~/.cursor/rules
-cp cursor/hindsight-memory.mdc ~/.cursor/rules/
-```
-
-The included rule is tuned for kubernaut/Go development. For other projects,
-customize it — see [Customizing the Rule](#customizing-the-rule) below.
-
-Because this copy step is manual, the deployed `~/.cursor/rules/hindsight-memory.mdc`
-and this repo's `cursor/hindsight-memory.mdc` can silently drift apart if one is
-edited without the other. The old `check-rule-sync.py` drift checker was removed
-with the Python package in #308; redeploy the canonical file after editing it.
+Cursor is no longer a supported client, and the `cursor/` rules tree was retired
+(#370). Prompt-time methodology guidance ships in the OpenCode plugin
+(`buildSystemRecall`/`buildCompactionContext`, the shared `TOOL_GUIDANCE_LINES`)
+and in the tool descriptions the gateway serves; there is no rule file to
+install or sync. Deployed `~/.cursor/rules/` copies, if any remain, are stale
+and receive no further updates.
 
 ## 9. Install the native Engram binaries
 
@@ -371,18 +365,7 @@ Type-aware code intelligence is provided by the gateway's Serena backend through
 the OpenCode plugin. Do not configure a separate `gopls` entry; see
 [OpenCode Integration](OPENCODE.md).
 
-## 15. Install the observability hook
-
-This hook logs MCP calls through the Engram gateway for effectiveness monitoring:
-
-```bash
-mkdir -p ~/.cursor/hooks
-cp cursor/hooks/log-mcp-calls.sh ~/.cursor/hooks/
-chmod +x ~/.cursor/hooks/log-mcp-calls.sh
-sed "s|__HOME__|$HOME|g" cursor/hooks.json > ~/.cursor/hooks.json
-```
-
-## 16. Native ingestion Setup (macOS launchd)
+## 15. Native ingestion Setup (macOS launchd)
 
 Native `engram-ingest` replaces the retired Python/CocoIndex flows for docs,
 PDFs, issues, discussions, boards, and transcripts. Code search is zvec-grep.
@@ -442,7 +425,7 @@ per-stream issue poll results. See
 > branches. See [NEW_PROJECT_SETUP.md](NEW_PROJECT_SETUP.md) for the full
 > walkthrough.
 
-## 17. Install the OpenCode/OpenChamber plugin
+## 16. Install the OpenCode/OpenChamber plugin
 
 The production plugin is a pinned, self-contained GitHub Release artifact. Do
 not point production OpenCode at the Engram checkout.
@@ -479,7 +462,7 @@ scripts/opencode-plugin-dev
 
 This sets `source: "local-checkout"` and must not replace the production path.
 
-## 18. Reload the client
+## 17. Reload the client
 
 Reload the OpenCode/OpenChamber host after changing the gateway route, plugin,
 rule, or hook configuration.
@@ -589,72 +572,13 @@ curl -s http://localhost:8888/health | python3 -m json.tool
 
 ---
 
-## Customizing the Rule
+## Customizing the guidance
 
-The included `hindsight-memory.mdc` rule is tailored for kubernaut (a Go operator
-project with zvec-grep search and gateway-provided Serena). Adapt it for your own project
-by copying one of the ready-made examples below and tweaking the domain triggers.
-
-### Ready-made examples
-
-Example rules live in `cursor/examples/`. Each is a complete, copy-ready `.mdc`
-file with the planning gate, mid-session re-recall, and phase-based triggers
-already wired in:
-
-| Example | Stack | File |
-|---------|-------|------|
-| Go operator | Go, K8s, CRDs, Serena, zvec-grep | [`cursor/examples/go-operator.mdc`](../cursor/examples/go-operator.mdc) |
-| Python web app | Python, Django/Flask/FastAPI, zvec-grep | [`cursor/examples/python-web.mdc`](../cursor/examples/python-web.mdc) |
-| Rust systems | Rust, unsafe, traits, crates, zvec-grep | [`cursor/examples/rust-systems.mdc`](../cursor/examples/rust-systems.mdc) |
-| TypeScript/React | TS, React, components, hooks, zvec-grep | [`cursor/examples/typescript-react.mdc`](../cursor/examples/typescript-react.mdc) |
-| Minimal | Any stack (language-agnostic), zvec-grep | [`cursor/examples/minimal.mdc`](../cursor/examples/minimal.mdc) |
-
-**To install an example:**
-
-```bash
-# Copy to your global Cursor rules (applies to all projects)
-cp cursor/examples/python-web.mdc ~/.cursor/rules/hindsight-memory.mdc
-
-# Or copy to a specific project (applies only to that repo)
-mkdir -p /path/to/your/project/.cursor/rules
-cp cursor/examples/python-web.mdc /path/to/your/project/.cursor/rules/hindsight-memory.mdc
-```
-
-### What each example includes
-
-Every example rule has these sections, which reflect empirical findings from
-the kubernaut project:
-
-1. **When to recall (MUST)** — domain-specific triggers for first-turn recall
-2. **Before planning or implementing (MANDATORY GATE)** — forces a recall of
-   project methodology before any plan is proposed. This prevents the agent from
-   defaulting to generic patterns instead of your established conventions
-3. **Mid-session re-recall** — triggered after ~20 agent turns or after context
-   summarization. Empirical data showed 61% of corrections occur in the second
-   half of sessions, largely due to summarization silently dropping recalled
-   conventions
-4. **Code search via zvec-grep** — directs the agent to use `zvec_grep_search`
-   for semantic code exploration (finding code by concept/meaning) instead of
-   relying on Grep/SemanticSearch. engram-ingest is ingestion-only.
-5. **Phase-based triggers** — recall the right bank or call `zvec_grep_search`
-   when transitioning to a new phase (planning, testing, API design, debugging,
-   code exploration, refactoring)
-6. **Skip criteria** — prevents recall spam on trivial follow-ups
-7. **Do NOT retain** — blocks in-session retain calls (extraction is an explicit maintenance action)
-
-### Adapting an example
-
-When customizing, change:
-
-1. **Domain triggers** — replace language/framework mentions with your stack
-2. **Banks** — adjust the project banks configured in `projects.toml`
-   (`<project>-docs` and `<project>-issues` when those sources are enabled)
-3. **Phase-based queries** — tailor query focus to your project's terminology
-   (e.g., "pytest fixtures" vs "table-driven tests")
-4. **Language tooling** — select the project language for the gateway's Serena
-   backend; do not add a separate client MCP entry
-
-### Key principles
+Guidance text is code now: it lives in `opencode-plugin/system-recall.ts` and
+`opencode-plugin/compaction.ts` (the shared `TOOL_GUIDANCE_LINES` constant),
+is re-applied on every prompt, survives compaction, and is pinned by unit
+tests. The principles below, established while the rule files existed, still
+apply when editing it:
 
 - **Be specific about triggers** — generic rules get ignored; domain-specific
   triggers (language, framework, problem type) get followed
@@ -663,8 +587,6 @@ When customizing, change:
 - **Include mid-session re-recall** — long sessions lose context to
   summarization; re-recalling counteracts this
 - **Include skip criteria** — prevents recall spam on trivial interactions
-- **One rule file** — don't split across multiple `.mdc` files; `alwaysApply: true`
-  means it's always loaded
 
 ---
 
@@ -692,12 +614,42 @@ rm ~/Library/LaunchAgents/io.vectorize.engram-*.plist
 # workspaces.json, backups and indexes are preserved; the command prints them.
 engram-zvec-grep-native uninstall
 
-# Remove data and runtime
+# Remove the retired observability hook FIRST, before the data removal:
+# a Cursor MCP call between the steps would otherwise run the hook and
+# recreate ~/.engram/logs. Delete the Engram hook script and remove just
+# the Engram entries from ~/.cursor/hooks.json (event arrays), preserving
+# unrelated hooks.
+rm -f ~/.cursor/hooks/log-mcp-calls.sh
+python3 - <<'PY'
+import json, os
+path = os.path.expanduser("~/.cursor/hooks.json")
+try:
+    data = json.load(open(path))
+except (OSError, ValueError):
+    exit()
+hooks = data.get("hooks")
+if not isinstance(hooks, dict):
+    exit()
+changed = False
+for event, entries in list(hooks.items()):
+    if not isinstance(entries, list):
+        continue
+    kept = [e for e in entries
+            if "log-mcp-calls" not in (e.get("command", "") if isinstance(e, dict) else "")]
+    if len(kept) != len(entries):
+        changed = True
+        if kept:
+            hooks[event] = kept
+        else:
+            del hooks[event]
+if changed:
+    json.dump(data, open(path, "w"), indent=2)
+PY
+
+# Now that no hook can recreate logs, remove data and runtime
 rm -rf ~/.engram ~/.pg0
 
-# Remove optional Cursor rule/hook integration
-rm ~/.cursor/rules/hindsight-memory.mdc
-rm ~/.cursor/hooks.json
-rm -rf ~/.cursor/hooks/log-mcp-calls.sh
+# Remove the retired Cursor rule copies if any remain (unsupported since #370)
+rm -f ~/.cursor/rules/hindsight-memory.mdc
 
 ```

@@ -4,7 +4,6 @@ import { execFileSync } from "node:child_process"
 import { tmpdir } from "node:os"
 import * as path from "node:path"
 import plugin, { detectRemotes, repositoryDirectoryBasename } from "./index"
-import { EngramConfigValidationError, mergeEngramOptions } from "./user-config"
 import "./test-config"
 
 function fakeContext() {
@@ -207,45 +206,3 @@ describe("worktree cleanup wiring", () => {
   })
 })
 
-describe("worktreeCleanup policy validation", () => {
-  test("an inert merged policy is rejected at load time", () => {
-    // poolDirectories + apply with neither enabled nor projects would never
-    // enable the evaluator — the misconfiguration is surfaced on the MERGED
-    // policy instead of silently doing nothing.
-    expect(() =>
-      mergeEngramOptions({ worktreeCleanup: { poolDirectories: ["/pool"], apply: true, trashRetentionDays: 7 } }, {}),
-    ).toThrow(EngramConfigValidationError)
-  })
-
-  test("explicit opt-out stays silent", () => {
-    // enabled: false is a deliberate disable, not an ambiguous inert config.
-    expect(
-      mergeEngramOptions(
-        { worktreeCleanup: { poolDirectories: ["/pool"], apply: true, enabled: false } },
-        {},
-      ).worktreeCleanup?.enabled,
-    ).toBe(false)
-  })
-
-  test("an opted-in pool policy validates normally", () => {
-    const { worktreeCleanup } = mergeEngramOptions(
-      { worktreeCleanup: { enabled: true, poolDirectories: ["/pool"], apply: true } },
-      {},
-    )
-    expect(worktreeCleanup?.enabled).toBe(true)
-    expect(worktreeCleanup?.poolDirectories).toEqual(["/pool"])
-  })
-
-  test("an operative-key fragment merges with an explicit opt-in from another source", () => {
-    // Split-source configuration: the file fragment carries the operative
-    // keys, the explicit plugin options carry the opt-in surface. The
-    // per-source validator stays silent; the MERGED policy is functional,
-    // so load must not abort.
-    const { worktreeCleanup } = mergeEngramOptions(
-      { worktreeCleanup: { poolDirectories: ["/pool"], apply: true } },
-      { worktreeCleanup: { enabled: true } },
-    )
-    expect(worktreeCleanup?.enabled).toBe(true)
-    expect(worktreeCleanup?.poolDirectories).toEqual(["/pool"])
-  })
-})

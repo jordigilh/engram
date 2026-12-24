@@ -865,6 +865,12 @@ async function setupEngramPlugin(ctx: PluginContext): Promise<(() => Promise<voi
     // scan-pruning of this instance's key for the process lifetime.
     try {
       await worktreeCleaner?.dispose()
+    } catch (error) {
+      // A dispose rejection must not vanish: log it (the module's log
+      // convention) so the failure is observable even though the teardown
+      // continues — the finally block must still run regardless.
+      const message = error instanceof Error ? error.message : String(error)
+      console.error(`[engram-plugin] worktree cleaner disposal failed: ${message}`)
     } finally {
       if (sessionGeneration) liveSetupGenerations.delete(sessionGeneration)
       readySessions.clear()

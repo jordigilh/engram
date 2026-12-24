@@ -160,7 +160,7 @@ const WORKTREE_CLEANUP_POLICY_KEYS = [
   "recentSessionWindowHours",
   "reconcileIntervalMinutes",
   "trashRetentionDays",
-] as const
+] as const satisfies readonly (keyof WorktreeCleanupPolicy)[]
 
 // Operative policy keys that only take effect behind an opt-in surface
 // (`enabled: true` or a non-empty `projects` list — shouldCleanupWorktrees
@@ -248,8 +248,9 @@ export function assertWorktreeCleanupOptIn(
     const present = WORKTREE_CLEANUP_OPERATIVE_KEYS.filter((key) => policy[key] !== undefined)
     throw new EngramConfigValidationError(
       `${label} sets an operative key (${present.join("/")}) ` +
-        `but no opt-in surface: set ${label}.enabled to true or list projects, ` +
-        `or set enabled to false to explicitly disable`,
+        `but no opt-in surface: set ${label}.enabled to true, or list at least one ` +
+        `project in ${label}.projects, or set ${label}.enabled to false to explicitly ` +
+        `disable (evaluated on the deployment config combined with plugin options)`,
     )
   }
 }
@@ -376,13 +377,10 @@ export function mergeEngramOptions(
   // its opt-in surface may arrive from different sources, so rejecting a
   // fragment in isolation would abort load for a functional split-source
   // configuration.
-  // User-facing label: the guard fires at plugin load on the COMBINED
-  // policy, so the error names the config surface, not internal merge
-  // terminology.
-  assertWorktreeCleanupOptIn(
-    merged.worktreeCleanup,
-    "worktreeCleanup (deployment config combined with plugin options)",
-  )
+  // The guard's label stays the plain config key: the message interpolates
+  // ${label}.enabled/.projects, so a parenthetical label would mangle the
+  // advice text; the combined-config context is stated in prose instead.
+  assertWorktreeCleanupOptIn(merged.worktreeCleanup)
   return merged
 }
 

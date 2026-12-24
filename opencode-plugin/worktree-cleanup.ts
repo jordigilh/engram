@@ -865,7 +865,14 @@ export async function sweepCaptureClaim(input: {
     await ops.link(claimPath, base)
     await ops.rm(claimPath).catch(() => {})
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === "ENOENT") {
+      // The claim vanished between the read and the link (a concurrent
+      // sweeper took it): nothing is retained and the base was never
+      // probed — returning silently avoids a misleading "retained" log.
+      return
+    }
+    if (code === "EEXIST") {
       // A successor already holds the base: the record is not lost.
       await ops.rm(claimPath).catch(() => {})
     } else {
@@ -1958,6 +1965,13 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
               log(`[engram-plugin] worktree-cleanup skipped evaluation: legacy-form lock read unavailable: ${message}`)
               return noLock
             }
+            // ENOENT after a successful stat: the old-form holder released
+            // between the stat and the read. Absence of the old-form lock
+            // is the SAFE state — proceed (a fresh lock appearing later is
+            // a race the probe can never rule out, exactly like absence at
+            // the stat itself) instead of logging a misleading "fresh but
+            // unparseable" back-off.
+            oldStats = undefined
           }
           const oldParsed = parseLockRecord(oldRaw)
           const oldPid = typeof oldParsed?.pid === "number" ? oldParsed.pid : NaN
@@ -3185,6 +3199,24 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
    * the instance mutex — and either may be mid-removal at teardown). */
   const runningEvaluations = new Set<Promise<void>>()
 
+  /** Post-heartbeat liveness boundary shared by the remove and trash
+   * branches: the heartbeat's refreshLockMtime awaits are the last window
+   * before each destructive action, and a session persisted during them
+   * (or a failing store refresh) is invisible to every earlier gate.
+   * Returns true when the candidate must be KEPT. */
+  async function heartbeatBoundaryKeeps(candidateDir: string, finalReal: string): Promise<boolean> {
+    if (!(await mergeStoredSessions())) {
+      log(`[engram-plugin] worktree-cleanup kept ${candidateDir}: session-store refresh failed after the lock heartbeat`)
+      return true
+    }
+    pruneSessionIndex()
+    if (await liveSessionFor(finalReal)) {
+      log(`[engram-plugin] worktree-cleanup kept ${candidateDir}: a live session appeared during the lock heartbeat`)
+      return true
+    }
+    return false
+  }
+
   async function runEvaluation(reason: string): Promise<void> {
     if (disposed || options.observeOnly) return
     const current = now()
@@ -3395,19 +3427,8 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           // before the destructive action: a session observation (or a
           // sibling's persisted one, or disposal) landing during them is
           // invisible to every check above — the mutex covers only lock
-          // acquisition, and observeSession takes no lock. Re-merge the
-          // persisted stores and re-read liveness immediately before the
-          // removal — the same fail-closed pattern as the post-cleanliness
-          // recheck, extended past the heartbeat awaits.
-          if (!(await mergeStoredSessions())) {
-            log(`[engram-plugin] worktree-cleanup kept ${candidate.directory}: session-store refresh failed after the lock heartbeat`)
-            continue
-          }
-          pruneSessionIndex()
-          if (await liveSessionFor(finalReal)) {
-            log(`[engram-plugin] worktree-cleanup kept ${candidate.directory}: a live session appeared during the lock heartbeat`)
-            continue
-          }
+          // acquisition, and observeSession takes no lock.
+          if (await heartbeatBoundaryKeeps(candidate.directory, finalReal)) continue
           if (disposed) return
           const removed = await runRemovalGit(["worktree", "remove", candidate.directory], canonicalDirectory)
           if (removed.ok) {
@@ -3427,15 +3448,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           // here too (same class as the remove branch's post-heartbeat
           // boundary): a session persisted during them must be merged and
           // re-read before the destructive trash move.
-          if (!(await mergeStoredSessions())) {
-            log(`[engram-plugin] worktree-cleanup kept ${candidate.directory}: session-store refresh failed after the lock heartbeat`)
-            continue
-          }
-          pruneSessionIndex()
-          if (await liveSessionFor(finalReal)) {
-            log(`[engram-plugin] worktree-cleanup kept ${candidate.directory}: a live session appeared during the lock heartbeat`)
-            continue
-          }
+          if (await heartbeatBoundaryKeeps(candidate.directory, finalReal)) continue
           if (disposed) return
           const trashed = await trashEntry(candidate).catch((error: unknown) => {
             const message = error instanceof Error ? error.message : String(error)

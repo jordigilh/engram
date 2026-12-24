@@ -614,15 +614,11 @@ rm ~/Library/LaunchAgents/io.vectorize.engram-*.plist
 # workspaces.json, backups and indexes are preserved; the command prints them.
 engram-zvec-grep-native uninstall
 
-# Remove data and runtime
-rm -rf ~/.engram ~/.pg0
-
-# Remove the retired Cursor rule copies if any remain (unsupported since #370)
-rm -f ~/.cursor/rules/hindsight-memory.mdc
-
-# Remove the retired observability hook an earlier install may have left:
-# delete the Engram hook script, and remove just the Engram entries from
-# ~/.cursor/hooks.json (event arrays), preserving unrelated hooks.
+# Remove the retired observability hook FIRST, before the data removal:
+# a Cursor MCP call between the steps would otherwise run the hook and
+# recreate ~/.engram/logs. Delete the Engram hook script and remove just
+# the Engram entries from ~/.cursor/hooks.json (event arrays), preserving
+# unrelated hooks.
 rm -f ~/.cursor/hooks/log-mcp-calls.sh
 python3 - <<'PY'
 import json, os
@@ -649,5 +645,11 @@ for event, entries in list(hooks.items()):
 if changed:
     json.dump(data, open(path, "w"), indent=2)
 PY
+
+# Now that no hook can recreate logs, remove data and runtime
+rm -rf ~/.engram ~/.pg0
+
+# Remove the retired Cursor rule copies if any remain (unsupported since #370)
+rm -f ~/.cursor/rules/hindsight-memory.mdc
 
 ```

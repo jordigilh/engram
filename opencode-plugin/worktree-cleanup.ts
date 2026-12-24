@@ -757,9 +757,17 @@ export async function captureSweepStale(input: {
       const raw = await ops.readFile(claimPath)
       if (raw !== expectedRaw) stale = false // replaced between read and rename
     }
-  } catch {
-    // Unreadable captured copy: the atomic rename already won; the
-    // staleness verdict came from the pre-capture stat.
+  } catch (error) {
+    // Validation of the captured copy FAILED (EIO/EMFILE...): the copy may
+    // be a contender's LIVE record that replaced the target between the
+    // pre-capture read and the rename. The pre-capture staleness verdict
+    // cannot be trusted for a record we could not re-verify — deleting the
+    // copy would destroy a live holder's lock (its next ownership check
+    // aborts the evaluation, but the lock is already gone). Treat the copy
+    // as NOT stale so it is restored/retained below and report contender.
+    stale = false
+    const message = error instanceof Error ? error.message : String(error)
+    log(`[engram-plugin] worktree-cleanup could not validate captured lock ${claimPath}: ${message}`)
   }
   if (!stale) {
     // Restore without clobbering: link() fails EEXIST when a successor
@@ -803,6 +811,59 @@ export function legacyLockFilename(anchor: string): string {
     .update(anchor)
     .digest("hex")
     .slice(0, 16)}.lock`
+}
+
+/**
+ * Sweep one capture-claim sidecar (`.stale-<pid>` / `.release-<pid>`). The
+ * suffix embeds the CAPTURER's pid, not the record owner's, so an own-pid
+ * claim is not necessarily own-record debris: captureSweepStale and
+ * removeOwnRecordAt RETAIN a captured FOREIGN record when its restoration
+ * fails, and deleting that as debris would destroy a live contender's lock.
+ * Removable: a claim whose content is provably the owner's own record, a
+ * malformed one (that is what the capture protocol was sweeping), or a
+ * foreign one successfully recovered to its base path (restored, or a
+ * successor already occupies the base). Retained: a foreign record whose
+ * recovery failed, and any unreadable claim (fail closed).
+ */
+export async function sweepCaptureClaim(input: {
+  claimPath: string
+  ownerPid: number
+  ops: Pick<GenerationsLockOps, "readFile" | "rm" | "link">
+  log?: (message: string) => void
+}): Promise<void> {
+  const { claimPath, ownerPid, ops } = input
+  const log = input.log || (() => {})
+  let raw: string | undefined
+  try {
+    raw = await ops.readFile(claimPath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return // vanished: nothing to sweep
+    // Unreadable claim may be a retained foreign record: fail closed.
+    const message = error instanceof Error ? error.message : String(error)
+    log(`[engram-plugin] worktree-cleanup retained unreadable lock claim ${claimPath}: ${message}`)
+    return
+  }
+  const parsed = parseLockRecord(raw)
+  if (parsed === undefined || parsed.pid === ownerPid) {
+    // Malformed capture debris, or provably our own record: removable.
+    await ops.rm(claimPath).catch(() => {})
+    return
+  }
+  // Retained FOREIGN record: recover it to the base path without
+  // clobbering; a successor at the base means the claim is spent.
+  const base = claimPath.replace(/\.(?:stale|release)-\d+$/, "")
+  try {
+    await ops.link(claimPath, base)
+    await ops.rm(claimPath).catch(() => {})
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      // A successor already holds the base: the record is not lost.
+      await ops.rm(claimPath).catch(() => {})
+    } else {
+      const message = error instanceof Error ? error.message : String(error)
+      log(`[engram-plugin] worktree-cleanup retained foreign lock claim ${claimPath}: ${message}`)
+    }
+  }
 }
 
 /**
@@ -1070,15 +1131,15 @@ export async function acquireGenerationsLock(input: GenerationsLockInput): Promi
         }
         continue
       }
-      // Crash-orphaned capture claims (`.stale-<pid>`): same rule — dead
-      // pids are swept, and our OWN claims are always removable debris
-      // (a retained claim from a failed restore would otherwise sit in the
-      // directory for this process's whole lifetime).
+      // Crash-orphaned capture claims (`.stale-<pid>`): dead pids are swept,
+      // and our OWN claims go through sweepCaptureClaim — an own-named
+      // claim can hold a retained FOREIGN record (a failed restore), which
+      // must be recovered, not deleted as debris.
       const claimMatch = /\.stale-(\d+)$/.exec(name)
       if (claimMatch) {
         const pid = Number(claimMatch[1])
         if (Number.isInteger(pid) && pid > 0 && (pid === record.pid || probeHolder(pid) === "dead")) {
-          await ops.rm(target).catch(() => {})
+          await sweepCaptureClaim({ claimPath: target, ownerPid: record.pid, ops, log }).catch(() => {})
         }
         continue
       }
@@ -1788,11 +1849,22 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
           if (!match) continue
           const pid = Number(match[1])
           if (!Number.isInteger(pid) || pid <= 0) continue
-          // Own-pid sidecars are always removable: acquires (this sweep
-          // included) run under the instance mutex, so an own-named
-          // sidecar can only be debris from a previous failed run.
+          // Own-pid sidecars and dead capturers' sidecars go through
+          // sweepCaptureClaim: the suffix embeds the CAPTURER's pid, so an
+          // own-named claim can hold a retained FOREIGN record (a failed
+          // restore in captureSweepStale/removeOwnRecordAt) that must be
+          // recovered to its base path, not deleted as debris.
           if (pid === process.pid || probeLockHolder((target, signal) => process.kill(target, signal), pid) === "dead") {
-            await rm(path.join(lockDirectory, name), { force: true })
+            await sweepCaptureClaim({
+              claimPath: path.join(lockDirectory, name),
+              ownerPid: process.pid,
+              ops: {
+                readFile: (target) => readFile(target, "utf8"),
+                rm: (target) => rm(target, { force: true }),
+                link: (from, to) => link(from, to),
+              },
+              log,
+            }).catch(() => {})
           }
         }
       } catch {
@@ -1841,6 +1913,14 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
       // only in hand-built deployments of this PR's intermediate revisions
       // (documented in OPENCODE.md, flagged for the owner).
       const oldFormPath = path.join(lockDirectory, legacyLockFilename(options.lockAnchor ?? project))
+      // The anchor's sanitized form can BE "worktree-cleanup" (the basename
+      // fallback in index.ts), making the old-form filename COLLIDE with
+      // the new tombstone path. The generations core already owns that
+      // path — it adopts this instance's own released tombstone and
+      // rejects foreign holders — so the old-form probe must not touch it:
+      // treating our own leftover tombstone as a live old-form holder
+      // would block every evaluation forever.
+      if (oldFormPath !== lockPath) {
       let oldStats: Awaited<ReturnType<typeof stat>> | undefined
       try {
         oldStats = await stat(oldFormPath)
@@ -1923,6 +2003,7 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
             return noLock
           }
         }
+      }
       }
       const handle = await acquireGenerationsLock({
         entriesDir: lockEntriesDir,
@@ -3293,13 +3374,29 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
             log(`[engram-plugin] worktree-cleanup kept ${candidate.directory}: a live session appeared during the removal-cleanliness check`)
             continue
           }
-          // The cleanliness window is the longest await stretch in the loop
-          // (recursive cache deletion + two git statuses + the storage
-          // merge): disposal and lock ownership are re-checked HERE so no
-          // destructive action outlives its owner and the heartbeat stays
-          // immediately before the removal, as keepLockOrAbort documents.
+          // The heartbeat runs here (the final lock-ownership gate), and
+          // its refreshLockMtime awaits are covered by the post-heartbeat
+          // boundary below: no destructive action outlives its owner.
           if (disposed) return
           if (!(await keepLockOrAbort())) return
+          // The heartbeat's refreshLockMtime awaits are the LAST window
+          // before the destructive action: a session observation (or a
+          // sibling's persisted one, or disposal) landing during them is
+          // invisible to every check above — the mutex covers only lock
+          // acquisition, and observeSession takes no lock. Re-merge the
+          // persisted stores and re-read liveness immediately before the
+          // removal — the same fail-closed pattern as the post-cleanliness
+          // recheck, extended past the heartbeat awaits.
+          if (!(await mergeStoredSessions())) {
+            log(`[engram-plugin] worktree-cleanup kept ${candidate.directory}: session-store refresh failed after the lock heartbeat`)
+            continue
+          }
+          pruneSessionIndex()
+          if (await liveSessionFor(finalReal)) {
+            log(`[engram-plugin] worktree-cleanup kept ${candidate.directory}: a live session appeared during the lock heartbeat`)
+            continue
+          }
+          if (disposed) return
           const removed = await runRemovalGit(["worktree", "remove", candidate.directory], canonicalDirectory)
           if (removed.ok) {
             removals += 1
@@ -3314,6 +3411,19 @@ export function createWorktreeCleaner(options: WorktreeCleanerOptions) {
             )
           }
         } else {
+          // The shared heartbeat's refreshLockMtime awaits are a window
+          // here too (same class as the remove branch's post-heartbeat
+          // boundary): a session persisted during them must be merged and
+          // re-read before the destructive trash move.
+          if (!(await mergeStoredSessions())) {
+            log(`[engram-plugin] worktree-cleanup kept ${candidate.directory}: session-store refresh failed after the lock heartbeat`)
+            continue
+          }
+          pruneSessionIndex()
+          if (await liveSessionFor(finalReal)) {
+            log(`[engram-plugin] worktree-cleanup kept ${candidate.directory}: a live session appeared during the lock heartbeat`)
+            continue
+          }
           if (disposed) return
           const trashed = await trashEntry(candidate).catch((error: unknown) => {
             const message = error instanceof Error ? error.message : String(error)

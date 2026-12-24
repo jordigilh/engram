@@ -5,7 +5,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test"
 import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { mkdir, mkdtemp, readdir, rm, stat, utimes, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import * as path from "node:path"
 import {
@@ -27,6 +27,7 @@ import {
   shouldCleanupWorktrees,
   shouldStealLock,
   stripRemoteCredentials,
+  sweepCaptureClaim,
   takeOverStaleLock,
   toEpochMs,
   type GithubFacts,
@@ -1071,6 +1072,138 @@ describe("helpers", () => {
       // is observable.
       expect(files.has(claim)).toBe(true)
       expect(logs.some((line) => line.includes("could not restore captured lock"))).toBe(true)
+    })
+
+    test("captureSweepStale treats a captured-copy validation failure as a contender", async () => {
+      // A contender replaced the target between the pre-capture read and
+      // the rename; stat(claimPath) then throws EIO so the replacement
+      // cannot be re-verified. The captured LIVE record must be RESTORED,
+      // not deleted as "swept" on the strength of the pre-capture stat.
+      const files = new Map([
+        ["/locks/x.lock", { content: "replaced-live-record", mtimeMs: 0 }],
+      ])
+      const claim = "/locks/x.lock.stale-222"
+      const logs: string[] = []
+      const ops = {
+        rename: async (from: string, to: string) => {
+          const file = files.get(from)
+          files.delete(from)
+          files.set(to, file!)
+        },
+        readFile: async (target: string) => (files.get(target)?.content ?? ""),
+        stat: async (target: string) => {
+          if (target === claim) {
+            const io = new Error("EIO stat")
+            ;(io as NodeJS.ErrnoException).code = "EIO"
+            throw io
+          }
+          return { mtimeMs: files.get(target)?.mtimeMs ?? 0 }
+        },
+        rm: async (target: string) => {
+          files.delete(target)
+        },
+        link: async (from: string, to: string) => {
+          const file = files.get(from)
+          files.delete(from)
+          files.set(to, file!)
+        },
+        now: () => 10_000,
+      }
+      const outcome = await captureSweepStale({
+        target: "/locks/x.lock",
+        claimPath: claim,
+        expectedRaw: "original-stale-record",
+        staleMs: 1_000,
+        ops,
+        log: (message: string) => logs.push(message),
+      })
+      expect(outcome).toBe("contender")
+      // The captured record was RESTORED at the target, not deleted.
+      expect(files.get("/locks/x.lock")?.content).toBe("replaced-live-record")
+      expect(files.has(claim)).toBe(false)
+      expect(logs.some((line) => line.includes("could not validate captured lock"))).toBe(true)
+    })
+
+    test("sweepCaptureClaim recovers retained foreign records and keeps unreadable ones", async () => {
+      // The claim suffix embeds the CAPTURER's pid, so an own-pid claim can
+      // hold a retained FOREIGN record. Own-record and malformed claims are
+      // debris; foreign ones are recovered to the base path (or kept when
+      // recovery fails); unreadable ones fail closed.
+      const mk = (files: Map<string, { content?: string; mtimeMs: number }>) => ({
+        readFile: async (target: string) => {
+          const file = files.get(target)
+          if (!file) {
+            const missing = new Error("ENOENT")
+            ;(missing as NodeJS.ErrnoException).code = "ENOENT"
+            throw missing
+          }
+          return file.content ?? ""
+        },
+        rm: async (target: string) => {
+          files.delete(target)
+        },
+        link: async (from: string, to: string) => {
+          const file = files.get(from)
+          files.delete(from)
+          files.set(to, file!)
+        },
+      })
+      const ownRecord = `${JSON.stringify({ pid: 222, startedAt: "start-b", nonce: "bbbb" })}\n`
+      const foreignRecord = `${JSON.stringify({ pid: 999, startedAt: "foreign" })}\n`
+
+      // Own record: removable debris.
+      const own = new Map([["/locks/c1.lock.stale-222", { content: ownRecord, mtimeMs: 0 }]])
+      await sweepCaptureClaim({ claimPath: "/locks/c1.lock.stale-222", ownerPid: 222, ops: mk(own) })
+      expect(own.has("/locks/c1.lock.stale-222")).toBe(false)
+
+      // Malformed: removable debris.
+      const malformed = new Map([["/locks/c2.lock.stale-222", { content: "not json", mtimeMs: 0 }]])
+      await sweepCaptureClaim({ claimPath: "/locks/c2.lock.stale-222", ownerPid: 222, ops: mk(malformed) })
+      expect(malformed.has("/locks/c2.lock.stale-222")).toBe(false)
+
+      // Foreign record, base vacant: RECOVERED to the base path.
+      const recover = new Map([["/locks/c3.lock.stale-222", { content: foreignRecord, mtimeMs: 0 }]])
+      await sweepCaptureClaim({ claimPath: "/locks/c3.lock.stale-222", ownerPid: 222, ops: mk(recover) })
+      expect(recover.get("/locks/c3.lock")?.content).toBe(foreignRecord)
+      expect(recover.has("/locks/c3.lock.stale-222")).toBe(false)
+
+      // Foreign record, link fails non-EEXIST: RETAINED (observable).
+      const retained = new Map([["/locks/c4.lock.stale-222", { content: foreignRecord, mtimeMs: 0 }]])
+      const logs: string[] = []
+      await sweepCaptureClaim({
+        claimPath: "/locks/c4.lock.stale-222",
+        ownerPid: 222,
+        ops: {
+          ...mk(retained),
+          link: async () => {
+            const perm = new Error("EPERM link")
+            ;(perm as NodeJS.ErrnoException).code = "EPERM"
+            throw perm
+          },
+        },
+        log: (message: string) => logs.push(message),
+      })
+      expect(retained.get("/locks/c4.lock.stale-222")?.content).toBe(foreignRecord)
+      expect(logs.some((line) => line.includes("retained foreign lock claim"))).toBe(true)
+
+      // Unreadable claim: RETAINED (fail closed).
+      const unreadable = new Map([["/locks/c5.lock.stale-222", { content: foreignRecord, mtimeMs: 0 }]])
+      const unreadableLogs: string[] = []
+      await sweepCaptureClaim({
+        claimPath: "/locks/c5.lock.stale-222",
+        ownerPid: 222,
+        ops: {
+          ...mk(unreadable),
+          readFile: async () => {
+            const io = new Error("EIO read")
+            ;(io as NodeJS.ErrnoException).code = "EIO"
+            throw io
+          },
+        },
+        log: (message: string) => unreadableLogs.push(message),
+      })
+      expect(unreadable.has("/locks/c5.lock.stale-222")).toBe(true)
+      expect(unreadableLogs.some((line) => line.includes("retained unreadable lock claim"))).toBe(true)
     })
 
     test("a nonce-less record is assigned a generated nonce and never matches foreign nonce-less tombstones", async () => {
@@ -3166,15 +3299,25 @@ describe("worktree cleaner lifecycle", () => {
     setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "401-dispose-tail-window", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
     setGhState(["issue", "view", "401", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 401 }))
     let cleanerRef: ReturnType<typeof createWorktreeCleaner> | undefined
+    let cleanStatusCalls = 0
+    let injectedAtFinalCleanliness = false
     const cleaner = harness.cleaner(
       { projects: ["engram"], apply: true },
       {
         runGit: async (args, cwd) => {
-          // Dispose lands INSIDE the final cleanliness operation (the
-          // longest await window), after the last pre-existing disposed
-          // check — only the post-recheck re-check can abort the removal.
+          // The 6-arg status form is isRemovalClean's; gitIsDirty's carries
+          // environment exclusions. Call #1 is the report-only
+          // (cleanCaches=false) check inside confirmation; #2/#3 are the
+          // FINAL (cleanCaches=true) cleanliness operation. Dispose only
+          // at #2 so the abort can only come from a guard INSIDE or AFTER
+          // the final cleanliness operation (disposing at #1 would pass
+          // even with the post-cleanliness guard absent).
           if (args[0] === "status" && args.length === 6 && cwd === dir) {
-            cleanerRef?.dispose()
+            cleanStatusCalls += 1
+            if (cleanStatusCalls === 2) {
+              injectedAtFinalCleanliness = true
+              cleanerRef?.dispose()
+            }
           }
           return execGit(args, cwd ?? harness.canonical)
         },
@@ -3182,6 +3325,9 @@ describe("worktree cleaner lifecycle", () => {
     )
     cleanerRef = cleaner
     await cleaner.evaluate("test-dispose-tail")
+    // The intended injection point was reached (guards the hook against
+    // silently never firing).
+    expect(injectedAtFinalCleanliness).toBe(true)
     expect(await pathExists(dir)).toBe(true)
     expect(harness.logs.some((line) => line.includes(`removed worktree ${dir}`))).toBe(false)
   }, 30_000)
@@ -3228,6 +3374,162 @@ describe("worktree cleaner lifecycle", () => {
     // mid-flight.
     expect(order.indexOf("evaluation-done")).toBeLessThan(order.indexOf("dispose-done"))
     expect(await pathExists(dir)).toBe(true)
+  }, 30_000)
+
+  test("a session persisted during the lock heartbeat blocks the removal", async () => {
+    // The heartbeat's refreshLockMtime awaits are the LAST window before
+    // the destructive action; a sibling's persist landing there is
+    // invisible to every earlier gate. The post-heartbeat boundary re-merges
+    // and re-reads liveness (merge #4; pre-fix there is no #4, the persist
+    // is invisible, and the removal proceeds).
+    const dir = await harness.makeWorktree("406-heartbeat", "406-heartbeat-session")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "406-heartbeat-session", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "406", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 406 }))
+    let mergeCalls = 0
+    let injectedAtHeartbeatBoundary = false
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true },
+      {
+        loadSessionStores: async () => {
+          mergeCalls += 1
+          if (mergeCalls === 4) {
+            // The sibling's persist, materialized at the first read after
+            // the heartbeat: fresh liveness evidence for THIS candidate.
+            injectedAtHeartbeatBoundary = true
+            return [{ ses_hb: { directory: dir, updatedAtMs: Date.now(), observedAtMs: Date.now() } }]
+          }
+          return harness.storedSessions ? [harness.storedSessions as Record<string, never>] : []
+        },
+      },
+    )
+    await cleaner.evaluate("test-heartbeat-session")
+    cleaner.dispose()
+    expect(injectedAtHeartbeatBoundary).toBe(true)
+    expect(mergeCalls).toBe(4)
+    expect(await pathExists(dir)).toBe(true)
+    expect(
+      harness.logs.some((line) => line.includes("a live session appeared during the lock heartbeat")),
+    ).toBe(true)
+  }, 30_000)
+
+  test("disposal during the lock heartbeat aborts the removal", async () => {
+    const dir = await harness.makeWorktree("407-hb-dispose", "407-heartbeat-dispose")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "407-heartbeat-dispose", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "407", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 407 }))
+    let cleanerRef: ReturnType<typeof createWorktreeCleaner> | undefined
+    let mergeCalls = 0
+    let injectedAtHeartbeatBoundary = false
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true },
+      {
+        loadSessionStores: async () => {
+          mergeCalls += 1
+          if (mergeCalls === 4) {
+            // Disposal lands after the heartbeat's file I/O awaits, past
+            // every pre-existing disposed check; only the post-heartbeat
+            // re-check can abort the removal.
+            injectedAtHeartbeatBoundary = true
+            cleanerRef?.dispose()
+          }
+          return harness.storedSessions ? [harness.storedSessions as Record<string, never>] : []
+        },
+      },
+    )
+    cleanerRef = cleaner
+    await cleaner.evaluate("test-heartbeat-dispose")
+    expect(injectedAtHeartbeatBoundary).toBe(true)
+    expect(await pathExists(dir)).toBe(true)
+    expect(harness.logs.some((line) => line.includes(`removed worktree ${dir}`))).toBe(false)
+  }, 30_000)
+
+  test("a colliding anchor basename does not strand the tombstone as a fake old-form holder", async () => {
+    // Anchor "worktree-cleanup" (the basename fallback): the old-form
+    // filename EQUALS the new tombstone path. A release that left OUR OWN
+    // tombstone behind must be adopted by the generations core, not probed
+    // as a live old-form holder (pre-fix: every subsequent evaluation
+    // backs off forever with "legacy-form lock held by live pid").
+    const dir = await harness.makeWorktree("405-collide", "405-anchor-collision")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    const prArgs = ["pr", "list", "--repo", "jordigilh/engram", "--head", "405-anchor-collision", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"]
+    const issueArgs = ["issue", "view", "405", "--repo", "jordigilh/engram", "--json", "state,number"]
+    // Both evaluations see MERGED/CLOSED; evaluation 1 is kept by planted
+    // NON-TOOL dirt (the gh facts cache would otherwise serve evaluation
+    // 1's verdict to evaluation 2).
+    setGhState(prArgs, JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(issueArgs, JSON.stringify({ state: "CLOSED", number: 405 }))
+    await writeFile(path.join(dir, "user-work.txt"), "uncommitted user work\n")
+    let stashedTombstone: string | undefined
+    const cleaner = harness.cleaner(
+      { projects: ["engram"], apply: true },
+      {
+        lockAnchor: "worktree-cleanup",
+        runGit: async (args, cwd) => {
+          // The worktree enumeration runs while the lock is HELD: capture
+          // the live tombstone content (our full record incl. the secret
+          // nonce) at the colliding path.
+          if (stashedTombstone === undefined && args[0] === "worktree" && args[1] === "list") {
+            stashedTombstone = await readFile(cleaner.lockPath, "utf8").catch(() => undefined)
+          }
+          return execGit(args, cwd ?? harness.canonical)
+        },
+      },
+    )
+    await cleaner.evaluate("test-collide-1")
+    expect(stashedTombstone).toBeDefined()
+    // The user's dirt is resolved; a release whose tombstone removal failed
+    // leaves OUR OWN record (pid+start+nonce) standing at the colliding
+    // path.
+    await rm(path.join(dir, "user-work.txt"), { force: true })
+    await writeFile(cleaner.lockPath, stashedTombstone!)
+    // Evaluation 2: the leftover tombstone must be adopted, not probed as a
+    // live old-form holder.
+    await cleaner.evaluate("test-collide-2")
+    cleaner.dispose()
+    expect(harness.logs.some((line) => line.includes("legacy-form lock held by live pid"))).toBe(false)
+    // The generations core adopted our own tombstone and the removal
+    // proceeded (pre-fix: the probe backs off forever, dir kept).
+    expect(await pathExists(dir)).toBe(false)
+  }, 30_000)
+
+  test("a retained foreign claim is recovered, not deleted as debris", async () => {
+    // captureSweepStale retains a FOREIGN record under an own-pid claim
+    // when its restoration fails. The next acquisition's debris sweep must
+    // recover it to the base path (the generations core then defers to the
+    // foreign tombstone holder) instead of deleting a live contender's
+    // record.
+    const dir = await harness.makeWorktree("408-claim", "408-retained-claim")
+    const sha = run("git", ["rev-parse", "HEAD"], dir).trim()
+    setGhState(["pr", "list", "--repo", "jordigilh/engram", "--head", "408-retained-claim", "--state", "all", "--json", "state,headRefName,headRefOid", "--limit", "100"], JSON.stringify([{ state: "MERGED", headRefOid: sha }]))
+    setGhState(["issue", "view", "408", "--repo", "jordigilh/engram", "--json", "state,number"], JSON.stringify({ state: "CLOSED", number: 408 }))
+    // A LIVE foreign pid with a MATCHING start time: the recovered
+    // tombstone must make the acquire back off (a dead pid or a start
+    // mismatch would be legitimately stealable).
+    const { spawn, execFileSync: ps } = await import("node:child_process")
+    const foreignPid = spawn("sleep", ["60"], { stdio: "ignore" }).pid
+    const foreignStart = ps("ps", ["-o", "lstart=", "-p", String(foreignPid)], { encoding: "utf8" }).trim()
+    const foreignRecord = `${JSON.stringify({ pid: foreignPid, startedAt: foreignStart })}\n`
+    try {
+      const cleaner = harness.cleaner({ projects: ["engram"], apply: true })
+      const claimPath = `${cleaner.lockPath}.stale-${process.pid}`
+      await writeFile(claimPath, foreignRecord)
+      await cleaner.evaluate("test-retained-claim")
+      cleaner.dispose()
+      // The foreign record was RECOVERED to the tombstone path (the
+      // evaluation deferred to it — the worktree is kept) — not destroyed.
+      expect(await pathExists(claimPath)).toBe(false)
+      const recovered = await readFile(cleaner.lockPath, "utf8").catch(() => undefined)
+      expect(recovered).toBe(foreignRecord)
+      expect(await pathExists(dir)).toBe(true)
+      await rm(cleaner.lockPath, { force: true })
+    } finally {
+      try {
+        process.kill(foreignPid, "SIGKILL")
+      } catch {
+        /* already gone */
+      }
+    }
   }, 30_000)
 
   test("a queued trigger does not run a second evaluation inside the minimum interval", async () => {

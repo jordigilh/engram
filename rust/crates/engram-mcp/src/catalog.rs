@@ -22,14 +22,7 @@ impl Catalog {
     }
 }
 
-pub const PREFIXED_BACKENDS: [&str; 6] = [
-    "docs",
-    "issues",
-    "docs_manual",
-    "issues_manual",
-    "kuadrant_docs",
-    "kuadrant_issues",
-];
+pub const PREFIXED_BACKENDS: [&str; 4] = ["docs", "issues", "docs_manual", "issues_manual"];
 
 pub fn prefixed_tool_name(backend_key: &str, raw_name: &str) -> String {
     if matches!(backend_key, "docs_manual" | "issues_manual") && raw_name == "manual_mental_model" {
@@ -152,10 +145,8 @@ const RELEVANT_HINDSIGHT: [&str; 5] = [
     "list_mental_models",
     "get_mental_model",
 ];
-const RECALL_ONLY_HINDSIGHT: [&str; 1] = ["recall"];
 const METHODOLOGY_HINDSIGHT: [&str; 2] = ["recall", "get_mental_model"];
 const MANUAL_TOOLS: [&str; 1] = ["manual_mental_model"];
-const RECALL_ONLY_CODE: [&str; 1] = ["kuadrant_code_search"];
 // 2026-12-24: zvec_grep_rg removed from this list. It is a read-only search
 // tool (also present in ZVEC_AGENT), and its presence here accidentally hid
 // it from every `code`-keyed backend (kubernaut, kubernaut-operator), giving
@@ -208,8 +199,11 @@ fn allowed_for(backend_key: &str) -> Option<&'static [&'static str]> {
         "serena" => Some(&SERENA_TOOLS),
         "zg" => Some(&ZVEC_AGENT),
         "docs_manual" | "issues_manual" => Some(&MANUAL_TOOLS),
-        "kuadrant_docs" | "kuadrant_issues" => Some(&RECALL_ONLY_HINDSIGHT),
-        "kuadrant_code" => Some(&RECALL_ONLY_CODE),
+        // Retired Kuadrant keys (2026-12-24 deprecation): if a stale registry
+        // entry still names one, expose nothing rather than passing every
+        // upstream tool through unfiltered — the registry parser accepts any
+        // backend key, and an unknown key must not widen into write tools.
+        "kuadrant_docs" | "kuadrant_issues" | "kuadrant_code" => Some(&[]),
         _ => None,
     }
 }
@@ -535,13 +529,10 @@ pub fn annotate_managed_freshness_timeout(result: &mut Value) -> bool {
     true
 }
 
-const HTTP_READ_ONLY_RETRYABLE: [&str; 8] = [
+const HTTP_READ_ONLY_RETRYABLE: [&str; 5] = [
     "recall",
     "docs_recall",
     "issues_recall",
-    "kuadrant_docs_recall",
-    "kuadrant_issues_recall",
-    "kuadrant_code_search",
     "list_mental_models",
     "get_mental_model",
 ];
@@ -587,10 +578,6 @@ mod tests {
     #[test]
     fn docs_and_issues_are_prefixed_and_manual_alias_is_compact() {
         assert_eq!(prefixed_tool_name("docs", "recall"), "docs_recall");
-        assert_eq!(
-            prefixed_tool_name("kuadrant_docs", "recall"),
-            "kuadrant_docs_recall"
-        );
         assert_eq!(
             prefixed_tool_name("docs_manual", "manual_mental_model"),
             "docs_manual_mental_model"
@@ -673,14 +660,6 @@ mod tests {
             filter_relevant_tools("hindsight", vec![tool("recall"), tool("retain")]).len(),
             1
         );
-        assert_eq!(
-            filter_relevant_tools(
-                "kuadrant_code",
-                vec![tool("kuadrant_code_search"), tool("other")]
-            )
-            .len(),
-            1
-        );
         assert!(filter_relevant_tools(
             "code",
             vec![
@@ -698,6 +677,16 @@ mod tests {
         )
         .iter()
         .any(|tool| tool["name"] == "search_for_pattern"));
+        assert!(
+            filter_relevant_tools("kuadrant_docs", vec![tool("recall"), tool("retain")]).is_empty()
+        );
+        assert!(
+            filter_relevant_tools("kuadrant_issues", vec![tool("recall"), tool("retain")])
+                .is_empty()
+        );
+        assert!(
+            filter_relevant_tools("kuadrant_code", vec![tool("kuadrant_code_search")]).is_empty()
+        );
         assert_eq!(
             filter_relevant_tools("unknown", vec![tool("anything")]).len(),
             1
@@ -1078,7 +1067,6 @@ mod tests {
     #[test]
     fn retryable_raw_tools_match_the_gateway_contract() {
         assert!(is_retryable_raw_tool("docs_recall"));
-        assert!(is_retryable_raw_tool("kuadrant_code_search"));
         assert!(!is_retryable_raw_tool("retain"));
     }
 

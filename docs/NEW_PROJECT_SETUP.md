@@ -63,9 +63,8 @@ new bank, no new ingestion service, no new launchd service — just:
    Hindsight's LLM-backed `create_mental_model`/`refresh_mental_model` tools.
 2. An optional `repo` parameter on the zvec-grep search tool, which scopes
    code search to a configured source tag or repository alias.
-3. A hand-authored `.cursor/rules/hindsight-memory.mdc` that defaults to the
-   repo's own tag/prefix for own-repo work, and explicitly drops the filter
-   for cross-repo/upstream triage (see `cursor/operator-hindsight-memory.mdc`).
+3. The OpenCode plugin's prompt-time guidance, which defaults recall to the
+   session's resolved project route (see [OpenCode Integration](OPENCODE.md)).
 
 Use the full pattern below when a sub-repo's content volume, access pattern,
 or lifecycle genuinely warrants isolation; use the tag-scoped variant when it
@@ -615,46 +614,15 @@ Cursor MCP configuration is retired. Do not create or commit
 `.cursor/mcp.json` or add Engram servers to `~/.cursor/mcp.json`; use the
 OpenCode plugin described in [OpenCode Integration](OPENCODE.md).
 
-### 10. Create Cursor Rule
+### 10. Prompt-time guidance (plugin-owned)
 
-Generate `.cursor/rules/hindsight-memory.mdc` from the template:
-
-#### a. Create a project vars file
-
-Create `cursor/projects/<project>.vars`:
-
-```bash
-DOMAIN_TRIGGERS="Go code, <project>, or any <domain-specific> work"
-DOCS_BANK="<project>-docs"
-DOCS_BANK_DESCRIPTION="<project> architecture, API/CRD contracts, operations"
-ISSUES_BANK="<project>-issues"
-CODE_SEARCH_TOOL="zvec_grep_search"
-CODE_SEARCH_SERVER="zvec-grep"
-EXAMPLE_CONCEPT_QUERY="how does <domain concept> work"
-EXAMPLE_SEMANTIC_QUERY_1="where do we handle <domain concept>?"
-EXAMPLE_SEMANTIC_QUERY_2="how does the <subsystem> pipeline work?"
-```
-
-#### b. Generate and deploy
-
-```bash
-cd cursor/
-./generate-mdc.sh projects/<project>.vars /tmp/<project>-hindsight.mdc
-
-for repo in ~/go/src/github.com/<org>/*/; do
-  mkdir -p "$repo/.cursor/rules"
-  \cp /tmp/<project>-hindsight.mdc "$repo/.cursor/rules/hindsight-memory.mdc"
-done
-```
-
-The template (`cursor/hindsight-memory.mdc.tmpl`) contains all the structural rules (recall gates, phase triggers, three-tier guidance, etc.). Only the project-specific variables differ.
-
-If the generated rule needs hand-editing beyond what the template variables
-cover (e.g. dropping a language-specific section, adding tag-scoped recall
-guidance — see `cursor/engram-hindsight-memory.mdc`/`cursor/console-hindsight-memory.mdc`
-for real examples), edit the canonical copy under `cursor/` and redeploy it
-with the same loop. The retired `check-rule-sync.py` drift checker was removed
-with the Python package.
+Cursor is no longer a supported client and the `cursor/` rules tree
+(`hindsight-memory.mdc.tmpl`, `generate-mdc.sh`, `projects/*.vars`) was
+retired (#370). There is no rule file to generate or deploy: the OpenCode
+plugin injects the methodology guidance on every prompt
+(`buildSystemRecall`/`buildCompactionContext`, the shared
+`TOOL_GUIDANCE_LINES`), and the gateway serves the tool descriptions.
+Configure the plugin per [OpenCode Integration](OPENCODE.md).
 
 ### 11. Reporting
 
@@ -789,9 +757,6 @@ self-healing to fire first. Use the **family** variant instead of generic
 | `docs/projects.toml.example` | Canonical configuration template |
 | `launchd/io.vectorize.engram-ingest.plist` | Per-project native ingestion template (render with `scripts/engram-ingest-cutover.sh`) |
 | `launchd/io.vectorize.engram-mcp.plist` | Native gateway service template |
-| `cursor/projects/<project>.vars` | Template variables for cursor rule generation |
-| `cursor/hindsight-memory.mdc.tmpl` | Shared template (do not edit per-project) |
-| `cursor/generate-mdc.sh` | Generates .mdc from template + vars |
 | `opencode.json` | OpenCode plugin and unified gateway routing |
 | Each repo's `.serena/project.yml` | Per-repo Serena language-server registration (step 7); cannot be shared/symlinked, keyed by absolute path |
 | `rust/crates/engram-ingest` | Native docs/issues/PDF/transcript ingestion |

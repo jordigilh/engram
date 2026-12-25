@@ -206,6 +206,9 @@ running developer code. Every startup reports a line like:
 The revision is embedded by the artifact build. It identifies the source commit
 that produced the release bundle even when the developer checkout has moved on.
 
+The deployment-local engram-first guard is documented separately under
+[Engram-first guard](#engram-first-guard-deployment-local).
+
 ### Publish, update, and rollback
 
 The release workflow runs on tags named `opencode-plugin-v<version>` after
@@ -711,6 +714,56 @@ connection. A subsequent `MCP server "engram" is not connected` or
 condition, not the original zvec-grep `backend 'host' failed:` result. First
 verify `POST /mcp/<project-route>` with `tools/list`, then reconnect the
 client.
+
+## Engram-first guard (deployment-local)
+
+The engram-first guard (`~/.config/opencode/plugins/engram-first-guard/index.mjs`)
+steers agents toward Engram retrieval before shell `grep`/`rg` fallbacks. It is
+deployment-local, not plugin-distributed. Issue
+[#376](https://github.com/jordigilh/engram/issues/376) fixed its worst failure
+mode — a wedged or saturated gateway blocking BOTH search paths at once — with
+a health check that skips the guard while the gateway is unreachable. The
+tested reference pattern for that health check lives in this repo at
+[`opencode-plugin/gateway-health.ts`](../opencode-plugin/gateway-health.ts);
+`gateway-health.test.ts` is its contract. The guard reproduces the module
+verbatim (it is a plain `.mjs` with no build step and does not import the
+plugin artifact).
+
+Guard configuration (read from the plugin `options` in the guard's `setup`):
+
+- `engramFirstGuardGatewayUrl` — gateway base URL, e.g. `http://127.0.0.1:8898`.
+  Combined with `engramFirstGuardProject` into `${gatewayUrl}/mcp/${project}`
+  (the same route shape `buildMcpServerConfigV2` generates). When absent, the
+  health check is skipped and the guard enforces as before — the feature
+  degrades to current behavior, it never disables the guard by default.
+
+Behavior:
+
+1. **Placement** — the probe runs only for a command that would otherwise be
+   denied: after `shouldNudge(...)` returns true and before the per-session
+   gate logic. Commands that pass earlier exits never pay the probe.
+2. **Probe** — a bare `initialize` JSON-RPC POST with a 2s timeout, cached for
+   60s in BOTH directions (healthy and unhealthy), with in-flight probes
+   shared. A warm cache answers with no I/O, so the per-tool-call dispatch
+   path stays fast. Verdict rule: HTTP ok AND a JSON-RPC `result` body — a
+   200 with a JSON-RPC `error` body counts as unhealthy.
+3. **Unreachable** — skip the guard with one log line; the shell fallback
+   runs. When the gateway recovers, the guard re-enforces within one TTL.
+4. **Saturation** — `initialize` detects gateway-process-down, NOT engine
+   saturation: the gateway answers `initialize` while zvec admission is
+   wedged (`ZG.ENGINE.RESOURCE_BUSY`). The guard therefore ALSO treats a
+   recent failed zvec retrieval call in the session (a tool part whose name
+   matches `zvec_grep`/`code_search` and whose state is a failure carrying
+   `retryable: true`) as bypass evidence for the evidence window, alongside
+   the completed-call evidence.
+5. **Rejection message** — the deny text additionally names the built-in
+   `read`/`edit` tools as a third path (they bypass the guard entirely).
+6. **Accepted overhead** — each probe creates one MCP session on the gateway
+   (never deleted); at one probe per 60s this is bounded by the gateway's
+   session sweep and eviction cap.
+
+The steering purpose is unchanged when the gateway is healthy: the guard
+still demands Engram-first retrieval evidence.
 
 ## Recall Output
 

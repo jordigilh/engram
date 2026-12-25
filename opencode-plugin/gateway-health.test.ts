@@ -59,16 +59,21 @@ describe("probeGatewayHealth", () => {
     expect(await probeGatewayHealth("http://x", fetchFn as never, 500)).toBe(false)
   })
 
-  test("unhealthy when the probe never resolves within the timeout, with no unhandled rejection from the late resolution", async () => {
+  test("unhealthy when the probe never resolves within the timeout, which aborts the in-flight fetch, with no unhandled rejection from the late resolution", async () => {
     const unhandled: unknown[] = []
     const onUnhandled = (reason: unknown) => unhandled.push(reason)
     process.once("unhandledRejection", onUnhandled)
     let lateResolve: ((v: unknown) => void) | undefined
-    const fetchFn = () =>
+    let aborted = false
+    const fetchFn = (_url: string, init: { signal: AbortSignal }) =>
       new Promise((resolve) => {
+        init.signal.addEventListener("abort", () => {
+          aborted = true
+        })
         lateResolve = resolve
       }) as Promise<unknown>
     expect(await probeGatewayHealth("http://x", fetchFn as never, 20)).toBe(false)
+    expect(aborted).toBe(true)
     // The losing fetch resolves afterwards; it must neither throw nor flip anything.
     lateResolve?.(mockRes({ result: {} }))
     await new Promise((r) => setTimeout(r, 10))

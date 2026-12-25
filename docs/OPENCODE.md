@@ -726,18 +726,119 @@ a health check that skips the guard while the gateway is unreachable. The
 owner deploys the guard; until applied, the guard enforces as before. The
 tested reference pattern for the health check lives in this repo at
 [`opencode-plugin/gateway-health.ts`](../opencode-plugin/gateway-health.ts);
-`gateway-health.test.ts` is its contract. The guard must reproduce the module
-verbatim, inlining the `readMcpJson` parser from `probe.ts` (it is a plain
-`.mjs` with no build step and does not import the plugin artifact).
+`gateway-health.test.ts` is its contract. The guard is a plain `.mjs` with no
+build step and does not import the plugin artifact, so the TypeScript module
+cannot be copied verbatim (`export type`, type annotations, and constructor
+parameter properties are not JavaScript). The JavaScript translation below is
+the copyable form; it inlines the `readMcpJson` parser from `probe.ts` and
+preserves the tested contract:
+
+```javascript
+// Health check for the engram-first guard (JavaScript translation of
+// opencode-plugin/gateway-health.ts; gateway-health.test.ts is the contract).
+export const HEALTH_TIMEOUT_MS = 2000
+export const HEALTH_TTL_MS = 60_000
+
+async function readMcpJson(res) {
+  const text = await res.text()
+  const t = text.trim()
+  if (!t) return null
+  if (!/^event:/m.test(t)) return JSON.parse(t)
+  const datas = t
+    .split("\n")
+    .filter((l) => l.startsWith("data:"))
+    .map((l) => l.slice(5).trim())
+    .filter(Boolean)
+  if (datas.length === 0) return null
+  return JSON.parse(datas[0])
+}
+
+// Healthy iff HTTP ok AND the JSON-RPC body carries a result, not an error.
+export async function probeGatewayHealth(gatewayUrl, fetchFn, timeoutMs = HEALTH_TIMEOUT_MS) {
+  const controller = new AbortController()
+  let timer
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      controller.abort()
+      resolve(false)
+    }, timeoutMs)
+  })
+
+  const attempt = (async () => {
+    try {
+      const res = await fetchFn(gatewayUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2024-11-05",
+            capabilities: {},
+            clientInfo: { name: "engram-first-guard-health", version: "0.0.0" },
+          },
+        }),
+        signal: controller.signal,
+      })
+      if (!res.ok) return false
+      const parsed = await readMcpJson(res)
+      if (!parsed || typeof parsed !== "object") return false
+      return parsed.error === undefined && parsed.result !== undefined
+    } catch {
+      return false
+    }
+  })()
+
+  const outcome = await Promise.race([attempt, timeout])
+  clearTimeout(timer)
+  return outcome
+}
+
+// Caches BOTH verdicts for the TTL so a wedged gateway is not re-probed on
+// every tool call, and a recovered gateway re-enforces the guard within one
+// TTL. In-flight probes are shared per URL.
+export class GatewayHealthCache {
+  constructor(ttlMs = HEALTH_TTL_MS, now = () => Date.now()) {
+    this.ttlMs = ttlMs
+    this.now = now
+    this.cache = new Map()
+    this.inflight = new Map()
+  }
+
+  async isReachable(url, fetchFn, timeoutMs = HEALTH_TIMEOUT_MS) {
+    const entry = this.cache.get(url)
+    if (entry && this.now() - entry.at <= this.ttlMs) return entry.healthy
+
+    const pending = this.inflight.get(url)
+    if (pending) return pending
+
+    const probe = probeGatewayHealth(url, fetchFn, timeoutMs)
+      .catch(() => false)
+      .then((healthy) => {
+        this.cache.set(url, { at: this.now(), healthy })
+        this.inflight.delete(url)
+        return healthy
+      })
+    this.inflight.set(url, probe)
+    return probe
+  }
+}
+```
 
 Guard configuration the updated guard must read from the plugin `options` in
 its `setup`:
 
 - `engramFirstGuardGatewayUrl` — gateway base URL, e.g. `http://127.0.0.1:8898`.
   Combined with `engramFirstGuardProject` into `${gatewayUrl}/mcp/${project}`
-  (the same route shape `buildMcpServerConfigV2` generates). When absent, the
-  health check is skipped and the guard enforces as before — the feature
-  degrades to current behavior, it never disables the guard by default.
+  (the same route shape `buildMcpServerConfigV2` generates). Normalize like
+  `buildMcpServerConfigV2` does (identity.ts): trim the value and strip its
+  trailing slash before appending the route — a raw
+  `http://127.0.0.1:8898/` would produce `//mcp/<project>`, which the gateway
+  does not register, misclassifying a healthy gateway as unreachable. When
+  absent, the health check is skipped and the guard enforces as before — the
+  feature degrades to current behavior, it never disables the guard by
+  default.
 
 Behavior:
 

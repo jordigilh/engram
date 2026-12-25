@@ -10,12 +10,9 @@
 // The guard's full degradation story — a recent failed zvec call as bypass
 // evidence — lives in docs/OPENCODE.md's guard section.
 
-import { readMcpJson } from "./probe"
+import { readMcpJson, MCP_POST_HEADERS, type FetchFn } from "./probe"
 
-export type HealthFetchFn = (
-  url: string,
-  init: Record<string, unknown>,
-) => Promise<{ ok: boolean; json(): Promise<unknown>; text(): Promise<string> }>
+export type HealthFetchFn = FetchFn
 
 export const HEALTH_TIMEOUT_MS = 2000
 export const HEALTH_TTL_MS = 60_000
@@ -39,7 +36,7 @@ export async function probeGatewayHealth(
     try {
       const res = await fetchFn(gatewayUrl, {
         method: "POST",
-        headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+        headers: MCP_POST_HEADERS,
         body: JSON.stringify({
           jsonrpc: "2.0",
           id: 1,
@@ -87,6 +84,8 @@ export class GatewayHealthCache {
     const pending = this.inflight.get(url)
     if (pending) return pending
 
+    // probeGatewayHealth never rejects (attempt catches all); this catch is
+    // belt-and-braces so a cache miss can never surface a rejection.
     const probe = probeGatewayHealth(url, fetchFn, timeoutMs)
       .catch(() => false)
       .then((healthy) => {

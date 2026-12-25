@@ -56,10 +56,16 @@ export class ProbeCache {
   }
 }
 
-type FetchFn = (
+export type FetchFn = (
   url: string,
   init: Record<string, unknown>,
 ) => Promise<{ ok: boolean; json(): Promise<unknown>; text(): Promise<string> }>
+
+/** Shared JSON-RPC POST headers; the gateway replies SSE, so dual accept. */
+export const MCP_POST_HEADERS = {
+  "content-type": "application/json",
+  accept: "application/json, text/event-stream",
+} as const
 
 function toolArgsFor(toolName: string, query: string): Array<Record<string, unknown>> {
   // Match the tool's required params first (live schemas: code_search wants
@@ -70,7 +76,7 @@ function toolArgsFor(toolName: string, query: string): Array<Record<string, unkn
 }
 
 /** Parse MCP JSON-RPC over plain JSON or SSE (`event: message` + `data:`). */
-async function readMcpJson(res: { json(): Promise<unknown>; text(): Promise<string> }): Promise<unknown> {
+export async function readMcpJson(res: { json(): Promise<unknown>; text(): Promise<string> }): Promise<unknown> {
   const text = await res.text()
   const t = text.trim()
   if (!t) return null
@@ -109,7 +115,7 @@ export async function probeGateway(
     const listBody = { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }
     const listRes = await fetchFn(gatewayUrl, {
       method: "POST",
-      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      headers: MCP_POST_HEADERS,
       body: JSON.stringify(listBody),
     })
     if (!listRes.ok) return { ok: false, hits: 0 }
@@ -130,7 +136,7 @@ export async function probeGateway(
         try {
           const callRes = await fetchFn(gatewayUrl, {
             method: "POST",
-            headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+            headers: MCP_POST_HEADERS,
             body: JSON.stringify({
               jsonrpc: "2.0",
               id: 2,

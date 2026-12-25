@@ -206,6 +206,9 @@ running developer code. Every startup reports a line like:
 The revision is embedded by the artifact build. It identifies the source commit
 that produced the release bundle even when the developer checkout has moved on.
 
+The deployment-local engram-first guard is documented separately under
+[Engram-first guard](#engram-first-guard-deployment-local).
+
 ### Publish, update, and rollback
 
 The release workflow runs on tags named `opencode-plugin-v<version>` after
@@ -711,6 +714,161 @@ connection. A subsequent `MCP server "engram" is not connected` or
 condition, not the original zvec-grep `backend 'host' failed:` result. First
 verify `POST /mcp/<project-route>` with `tools/list`, then reconnect the
 client.
+
+## Engram-first guard (deployment-local)
+
+The engram-first guard (`~/.config/opencode/plugins/engram-first-guard/index.mjs`)
+steers agents toward Engram retrieval before shell `grep`/`rg` fallbacks. It is
+deployment-local, not plugin-distributed. Issue
+[#376](https://github.com/jordigilh/engram/issues/376) fixes its worst failure
+mode — a wedged or saturated gateway blocking BOTH search paths at once — with
+a health check that skips the guard while the gateway is unreachable. The
+owner deploys the guard; until applied, the guard enforces as before. The
+tested reference pattern for the health check lives in this repo at
+[`opencode-plugin/gateway-health.ts`](../opencode-plugin/gateway-health.ts);
+`gateway-health.test.ts` is its contract. The guard is a plain `.mjs` with no
+build step and does not import the plugin artifact, so the TypeScript module
+cannot be copied verbatim (`export type`, type annotations, and constructor
+parameter properties are not JavaScript). The JavaScript translation below is
+the copyable form; it inlines the `readMcpJson` parser from `probe.ts` and
+preserves the tested contract:
+
+```javascript
+// Health check for the engram-first guard (JavaScript translation of
+// opencode-plugin/gateway-health.ts; gateway-health.test.ts is the contract).
+export const HEALTH_TIMEOUT_MS = 2000
+export const HEALTH_TTL_MS = 60_000
+
+async function readMcpJson(res) {
+  const text = await res.text()
+  const t = text.trim()
+  if (!t) return null
+  if (!/^event:/m.test(t)) return JSON.parse(t)
+  const datas = t
+    .split("\n")
+    .filter((l) => l.startsWith("data:"))
+    .map((l) => l.slice(5).trim())
+    .filter(Boolean)
+  if (datas.length === 0) return null
+  return JSON.parse(datas[0])
+}
+
+// Healthy iff HTTP ok AND the JSON-RPC body carries a result, not an error.
+export async function probeGatewayHealth(gatewayUrl, fetchFn, timeoutMs = HEALTH_TIMEOUT_MS) {
+  const controller = new AbortController()
+  let timer
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      controller.abort()
+      resolve(false)
+    }, timeoutMs)
+  })
+
+  const attempt = (async () => {
+    try {
+      const res = await fetchFn(gatewayUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2024-11-05",
+            capabilities: {},
+            clientInfo: { name: "engram-first-guard-health", version: "0.0.0" },
+          },
+        }),
+        signal: controller.signal,
+      })
+      if (!res.ok) return false
+      const parsed = await readMcpJson(res)
+      if (!parsed || typeof parsed !== "object") return false
+      return parsed.error === undefined && parsed.result !== undefined
+    } catch {
+      return false
+    }
+  })()
+
+  const outcome = await Promise.race([attempt, timeout])
+  clearTimeout(timer)
+  return outcome
+}
+
+// Caches BOTH verdicts for the TTL so a wedged gateway is not re-probed on
+// every tool call, and a recovered gateway re-enforces the guard within one
+// TTL. In-flight probes are shared per URL.
+export class GatewayHealthCache {
+  constructor(ttlMs = HEALTH_TTL_MS, now = () => Date.now()) {
+    this.ttlMs = ttlMs
+    this.now = now
+    this.cache = new Map()
+    this.inflight = new Map()
+  }
+
+  async isReachable(url, fetchFn, timeoutMs = HEALTH_TIMEOUT_MS) {
+    const entry = this.cache.get(url)
+    if (entry && this.now() - entry.at <= this.ttlMs) return entry.healthy
+
+    const pending = this.inflight.get(url)
+    if (pending) return pending
+
+    const probe = probeGatewayHealth(url, fetchFn, timeoutMs)
+      .catch(() => false)
+      .then((healthy) => {
+        this.cache.set(url, { at: this.now(), healthy })
+        this.inflight.delete(url)
+        return healthy
+      })
+    this.inflight.set(url, probe)
+    return probe
+  }
+}
+```
+
+Guard configuration the updated guard must read from the plugin `options` in
+its `setup`:
+
+- `engramFirstGuardGatewayUrl` — gateway base URL, e.g. `http://127.0.0.1:8898`.
+  Combined with `engramFirstGuardProject` into `${gatewayUrl}/mcp/${project}`
+  (the same route shape `buildMcpServerConfigV2` generates). Normalize like
+  `buildMcpServerConfigV2` does (identity.ts): trim the value and strip its
+  trailing slash before appending the route — a raw
+  `http://127.0.0.1:8898/` would produce `//mcp/<project>`, which the gateway
+  does not register, misclassifying a healthy gateway as unreachable. When
+  absent, the health check is skipped and the guard enforces as before — the
+  feature degrades to current behavior, it never disables the guard by
+  default.
+
+Behavior:
+
+1. **Placement** — the probe runs only for a command that would otherwise be
+   denied: after `shouldNudge(...)` returns true and before the per-session
+   gate logic. Commands that pass earlier exits never pay the probe.
+2. **Probe** — a bare `initialize` JSON-RPC POST with a 2s timeout, cached for
+   60s in BOTH directions (healthy and unhealthy), with in-flight probes
+   shared. A warm cache answers with no I/O, so the per-tool-call dispatch
+   path stays fast. Verdict rule: HTTP ok AND a JSON-RPC `result` body — a
+   200 with a JSON-RPC `error` body counts as unhealthy.
+3. **Unreachable** — skip the guard with one log line; the shell fallback
+   runs. When the gateway recovers, the guard re-enforces within one TTL.
+4. **Saturation** — `initialize` detects gateway-process-down, NOT engine
+   saturation: the gateway answers `initialize` while zvec admission is
+   wedged (`ZG.ENGINE.RESOURCE_BUSY`). The guard therefore ALSO treats a
+   recent failed zvec retrieval call in the session as bypass evidence for
+   the evidence window, alongside the completed-call evidence: a tool part
+   whose name matches `zvec_grep`/`code_search` and whose `state.status`
+   is an error whose error/output text matches `retryable:\s*true`
+   (the flag is embedded in the JSON-RPC error text, not a structured
+   field — see the `retryable: true` string match in `compaction.ts`).
+5. **Rejection message** — the deny text additionally names the built-in
+   `read`/`edit` tools as a third path (they bypass the guard entirely).
+6. **Accepted overhead** — each probe creates one MCP session on the gateway
+   (never deleted); at one probe per 60s this is bounded by the gateway's
+   session sweep and eviction cap.
+
+The steering purpose is unchanged when the gateway is healthy: the guard
+still demands Engram-first retrieval evidence.
 
 ## Recall Output
 

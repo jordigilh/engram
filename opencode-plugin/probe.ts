@@ -70,7 +70,7 @@ function toolArgsFor(toolName: string, query: string): Array<Record<string, unkn
 }
 
 /** Parse MCP JSON-RPC over plain JSON or SSE (`event: message` + `data:`). */
-async function readMcpJson(res: { json(): Promise<unknown>; text(): Promise<string> }): Promise<unknown> {
+export async function readMcpJson(res: { json(): Promise<unknown>; text(): Promise<string> }): Promise<unknown> {
   const text = await res.text()
   const t = text.trim()
   if (!t) return null

@@ -25,6 +25,7 @@ describe("probeGatewayHealth", () => {
     expect(body.method).toBe("initialize")
     expect(body.jsonrpc).toBe("2.0")
     expect(body.params?.protocolVersion).toBe("2024-11-05")
+    expect(captured!.signal).toBeInstanceOf(AbortSignal)
   })
 
   test("healthy on plain-JSON 200 result", async () => {
@@ -58,18 +59,21 @@ describe("probeGatewayHealth", () => {
     expect(await probeGatewayHealth("http://x", fetchFn as never, 500)).toBe(false)
   })
 
-  test("unhealthy when the probe never resolves within the timeout, and the late resolution never flips it", async () => {
+  test("unhealthy when the probe never resolves within the timeout, with no unhandled rejection from the late resolution", async () => {
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => unhandled.push(reason)
+    process.once("unhandledRejection", onUnhandled)
     let lateResolve: ((v: unknown) => void) | undefined
     const fetchFn = () =>
       new Promise((resolve) => {
         lateResolve = resolve
       }) as Promise<unknown>
-    const pending = probeGatewayHealth("http://x", fetchFn as never, 20)
-    expect(await pending).toBe(false)
-    // The losing fetch resolves afterwards; nothing may change.
-    lateResolve?.(mockRes({ result: {} }))
-    await new Promise((r) => setTimeout(r, 5))
     expect(await probeGatewayHealth("http://x", fetchFn as never, 20)).toBe(false)
+    // The losing fetch resolves afterwards; it must neither throw nor flip anything.
+    lateResolve?.(mockRes({ result: {} }))
+    await new Promise((r) => setTimeout(r, 10))
+    process.removeListener("unhandledRejection", onUnhandled)
+    expect(unhandled).toEqual([])
   })
 })
 
@@ -78,22 +82,27 @@ describe("GatewayHealthCache", () => {
   const down = async () => ({ ok: false, json: async () => ({}), text: async () => "" })
 
   test("warm cache answers without a second fetch (healthy and unhealthy verdicts)", async () => {
-    let calls = 0
-    const fetchFn = async () => {
-      calls++
+    let healthyCalls = 0
+    const healthy = async () => {
+      healthyCalls++
       return mockRes({ jsonrpc: "2.0", id: 1, result: {} })
+    }
+    let downCalls = 0
+    const down = async () => {
+      downCalls++
+      return { ok: false, json: async () => ({}), text: async () => "" }
     }
     let now = 1_000
     const cache = new GatewayHealthCache(60_000, () => now)
-    expect(await cache.isReachable("http://x", fetchFn as never, 100)).toBe(true)
+    expect(await cache.isReachable("http://x", healthy as never, 100)).toBe(true)
     now += 30_000
-    expect(await cache.isReachable("http://x", fetchFn as never, 100)).toBe(true)
-    expect(calls).toBe(1)
+    expect(await cache.isReachable("http://x", healthy as never, 100)).toBe(true)
+    expect(healthyCalls).toBe(1)
 
     const downCache = new GatewayHealthCache(60_000, () => now)
     expect(await downCache.isReachable("http://y", down as never, 100)).toBe(false)
     expect(await downCache.isReachable("http://y", down as never, 100)).toBe(false)
-    expect(calls).toBe(1) // down fetch never hit fetchFn; separate URL
+    expect(downCalls).toBe(1) // negative verdicts are cached too
   })
 
   test("TTL expiry re-probes: recovery re-enforces within 60s", async () => {

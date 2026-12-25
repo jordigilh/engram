@@ -720,16 +720,18 @@ client.
 The engram-first guard (`~/.config/opencode/plugins/engram-first-guard/index.mjs`)
 steers agents toward Engram retrieval before shell `grep`/`rg` fallbacks. It is
 deployment-local, not plugin-distributed. Issue
-[#376](https://github.com/jordigilh/engram/issues/376) fixed its worst failure
+[#376](https://github.com/jordigilh/engram/issues/376) fixes its worst failure
 mode — a wedged or saturated gateway blocking BOTH search paths at once — with
 a health check that skips the guard while the gateway is unreachable. The
-tested reference pattern for that health check lives in this repo at
+owner deploys the guard; until applied, the guard enforces as before. The
+tested reference pattern for the health check lives in this repo at
 [`opencode-plugin/gateway-health.ts`](../opencode-plugin/gateway-health.ts);
-`gateway-health.test.ts` is its contract. The guard reproduces the module
-verbatim (it is a plain `.mjs` with no build step and does not import the
-plugin artifact).
+`gateway-health.test.ts` is its contract. The guard must reproduce the module
+verbatim, inlining the `readMcpJson` parser from `probe.ts` (it is a plain
+`.mjs` with no build step and does not import the plugin artifact).
 
-Guard configuration (read from the plugin `options` in the guard's `setup`):
+Guard configuration the updated guard must read from the plugin `options` in
+its `setup`:
 
 - `engramFirstGuardGatewayUrl` — gateway base URL, e.g. `http://127.0.0.1:8898`.
   Combined with `engramFirstGuardProject` into `${gatewayUrl}/mcp/${project}`
@@ -752,10 +754,12 @@ Behavior:
 4. **Saturation** — `initialize` detects gateway-process-down, NOT engine
    saturation: the gateway answers `initialize` while zvec admission is
    wedged (`ZG.ENGINE.RESOURCE_BUSY`). The guard therefore ALSO treats a
-   recent failed zvec retrieval call in the session (a tool part whose name
-   matches `zvec_grep`/`code_search` and whose state is a failure carrying
-   `retryable: true`) as bypass evidence for the evidence window, alongside
-   the completed-call evidence.
+   recent failed zvec retrieval call in the session as bypass evidence for
+   the evidence window, alongside the completed-call evidence: a tool part
+   whose name matches `zvec_grep`/`code_search` and whose `state.status`
+   is an error whose error/output text matches `retryable:\s*true`
+   (the flag is embedded in the JSON-RPC error text, not a structured
+   field — see the `retryable: true` string match in `compaction.ts`).
 5. **Rejection message** — the deny text additionally names the built-in
    `read`/`edit` tools as a third path (they bypass the guard entirely).
 6. **Accepted overhead** — each probe creates one MCP session on the gateway

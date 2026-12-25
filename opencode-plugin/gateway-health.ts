@@ -15,7 +15,7 @@ import { readMcpJson } from "./probe"
 export type HealthFetchFn = (
   url: string,
   init: Record<string, unknown>,
-) => Promise<{ ok: boolean; text(): Promise<string> }>
+) => Promise<{ ok: boolean; json(): Promise<unknown>; text(): Promise<string> }>
 
 export const HEALTH_TIMEOUT_MS = 2000
 export const HEALTH_TTL_MS = 60_000

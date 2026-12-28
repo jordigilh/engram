@@ -22,7 +22,7 @@ engine was retired, and no current gateway route reads that table.
 | Docs/PDF, issue, discussion, board, and transcript polling/scanning | Rust `engram-ingest` |
 | Incremental state and job bookkeeping | `engram_ingest` Postgres ledger, manifests, leases, and cursors |
 | Semantic code search, call graph, code graph | zvec-grep (:7999) |
-| Literal/regex text search | `search_for_pattern` — Serena's tool when that backend exposes it; otherwise a gateway-injected zvec-grep managed-ripgrep alias. `zvec_grep_rg` is available only when the registry exposes it and the gateway does not filter it. |
+| Literal/regex text search | `search_for_pattern` — Serena's tool when that backend exposes it; otherwise a gateway-injected managed-ripgrep alias over raw `zvec_grep_rg`. Since the 2026-12-27 agnostic-surface change the raw rg tool is never advertised: its route survives as the alias backing. |
 | Structural pattern search | Accepted drop (#259 / G4); no replacement |
 | Exact symbols, references, diagnostics, and safe edits | Serena behind the Rust gateway |
 | Hindsight front door | Rust `engram-proxy` (:8888) |

@@ -43,7 +43,9 @@ pub fn build_catalog(per_backend_tools: Vec<(String, Vec<Value>)>) -> Catalog {
 /// Build a catalog while preserving public-name reservations across refreshes.
 /// A name stays bound to its original `(backend, raw_tool)` even when that
 /// backend is temporarily absent, so a surviving backend cannot silently take
-/// over a name a client already cached.
+/// over a name a client already cached. This covers both naming layers: the
+/// pre-rename keys minted here, and the agentic public names recorded by
+/// `apply_public_tool_names` (which feeds its mints back into this map).
 pub fn build_catalog_reserved(
     per_backend_tools: Vec<(String, Vec<Value>)>,
     reservations: &BTreeMap<String, Route>,
@@ -239,7 +241,7 @@ pub fn filter_relevant_tools(backend_key: &str, tools: Vec<Value>) -> Vec<Value>
 pub fn search_for_pattern_tool() -> Value {
     json!({
         "name": "search_for_pattern",
-        "description": "Search project files with a regular expression across the workspace. Backed by zvec-grep's managed ripgrep (no LSP process). Accepts the same arguments as the historical Serena tool; returns file-grouped matches with line numbers. Prefer `find_symbol` for symbol definitions and `find_referencing_symbols` for callers/references. Use this tool for literal or regex text searches. `substring_pattern` is a regex; with multiline matching, `.` can cross lines and `|` needs grouping. Prefer anchored patterns and narrow path/context filters; split broad alternatives into focused searches and reduce scope or context before raising `max_answer_chars`. If the answer limit is exceeded, Engram returns the available matches grouped by file and line.",
+        "description": "Search project files with a regular expression across the workspace (no LSP process). Returns file-grouped matches with line numbers. Prefer `find_symbol` for symbol definitions and `find_referencing_symbols` for callers/references. Use this tool for literal or regex text searches. `substring_pattern` is a regex; with multiline matching, `.` can cross lines and `|` needs grouping. Prefer anchored patterns and narrow path/context filters; split broad alternatives into focused searches and reduce scope or context before raising `max_answer_chars`. If the answer limit is exceeded, Engram returns the available matches grouped by file and line.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -257,7 +259,7 @@ pub fn search_for_pattern_tool() -> Value {
             "required": ["substring_pattern"]
         },
         "annotations": {
-            "title": "Search with managed ripgrep",
+            "title": "Search project files with a regex",
             "readOnlyHint": true,
             "destructiveHint": false,
             "idempotentHint": true,
@@ -567,6 +569,176 @@ pub fn inject_search_for_pattern(catalog: &mut Catalog) -> Option<String> {
     Some(owner)
 }
 
+/// Agent-facing names for the zvec-grep raw tools. The backing engine is an
+/// implementation detail: routes keep raw names for dispatch, and only the
+/// advertised names, tool definitions, and description cross-references
+/// change. 2026-12-27 agnostic-surface decision: models name-matched the
+/// rg-branded tool (7,409 direct `zvec_grep_rg` calls vs 100 through the
+/// identical `search_for_pattern` alias, December 2026 gateway log), starving
+/// the semantic layer. `zvec_grep_rg` is deliberately unmapped:
+/// `apply_public_tool_names` drops its advertisement so the alias is the only
+/// literal-search surface, while its route survives for alias dispatch and
+/// in-flight callers that cached the old name.
+const ZVEC_PUBLIC_NAMES: [(&str, &str); 16] = [
+    ("zvec_grep_search", "search_code"),
+    ("zvec_search_code", "search_code"),
+    ("zvec_grep_callgraph_blast_radius", "callgraph_blast_radius"),
+    (
+        "zvec_grep_callgraph_shortest_path",
+        "callgraph_shortest_path",
+    ),
+    ("zvec_grep_callgraph_cluster", "callgraph_cluster"),
+    ("zvec_grep_callgraph_communities", "callgraph_communities"),
+    ("zvec_grep_codegraph_affected", "codegraph_affected"),
+    ("zvec_grep_codegraph_node", "codegraph_node"),
+    ("zvec_grep_codegraph_neighbors", "codegraph_neighbors"),
+    (
+        "zvec_grep_codegraph_relation_path",
+        "codegraph_relation_path",
+    ),
+    ("zvec_grep_codegraph_explain", "codegraph_explain"),
+    ("zvec_grep_codegraph_capabilities", "codegraph_capabilities"),
+    ("zvec_grep_index", "search_index"),
+    ("zvec_grep_index_drop", "search_index_drop"),
+    ("zvec_grep_index_status", "search_index_status"),
+    ("zvec_grep_server_status", "search_server_status"),
+];
+
+fn zvec_public_name(raw_name: &str) -> Option<&'static str> {
+    ZVEC_PUBLIC_NAMES
+        .iter()
+        .find(|(raw, _)| *raw == raw_name)
+        .map(|(_, public)| *public)
+}
+
+/// Rewrite implementation names in a description: the hidden managed-rg tool
+/// is referenced by its `search_for_pattern` alias, and mapped raw names
+/// become their public names. Longest raw names first so
+/// `zvec_grep_index` cannot corrupt `zvec_grep_index_status`.
+fn public_description(description: &str) -> String {
+    let mut text = description.replace("zvec_grep_rg", "search_for_pattern");
+    let mut replacements = ZVEC_PUBLIC_NAMES;
+    replacements.sort_by_key(|(raw, _)| std::cmp::Reverse(raw.len()));
+    for (raw, public) in replacements {
+        text = text.replace(raw, public);
+    }
+    // Brand prose: the engine stays unnamed on the agent surface.
+    // Exact-case by contract: lowercase brand words survive.
+    text = text.replace("zvec-grep", "the workspace index");
+    text = text.replace("Serena", "the language server");
+    text = text.replace("Hindsight", "the memory bank");
+    text = text.replace("ripgrep", "the regex engine");
+    text
+}
+
+/// Rewrite brand prose and stale raw-name cross-references in every
+/// `description` and `title` string at any depth of a tool definition,
+/// including inputSchema property descriptions.
+fn scrub_definition_strings(object: &mut Map<String, Value>) {
+    for (key, value) in object.iter_mut() {
+        match value {
+            Value::String(text) => {
+                if key == "description" || key == "title" {
+                    let rewritten = public_description(text);
+                    if rewritten != *text {
+                        *text = rewritten;
+                    }
+                }
+            }
+            Value::Object(nested) => scrub_definition_strings(nested),
+            Value::Array(items) => {
+                for item in items.iter_mut() {
+                    if let Value::Object(nested) = item {
+                        scrub_definition_strings(nested);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Apply engine-agnostic public names to the aggregated catalog:
+/// - routes backed by a mapped raw tool are re-keyed under the public name
+///   (dispatch is unchanged; routes carry the raw name);
+/// - every `zvec_grep_rg` route's tool definition is dropped — keyed by raw
+///   name, so a disambiguated duplicate (`code_zvec_grep_rg`) hides too —
+///   while the routes survive for the `search_for_pattern` alias and
+///   in-flight callers that cached the old name;
+/// - description and title strings are scrubbed at every depth.
+///
+/// Minted public names are reservation-backed: each mint records
+/// `public_name -> route identity` in `reservations`, and a name reserved by
+/// a different identity can never be minted, so a surviving backend keeps
+/// the public name it already served across refreshes — the same contract
+/// `build_catalog_reserved` gives pre-rename names. Apply inserts a public
+/// name only for an identity whose raw maps to that name, which is what
+/// makes build-side reuse of a public key converge instead of colliding.
+pub fn apply_public_tool_names(catalog: &mut Catalog, reservations: &mut BTreeMap<String, Route>) {
+    // First pass: partition the pre-rename keys. Unmapped keys (including
+    // the rg routes) stay bound to their existing names, so a minted public
+    // name can never take one; rg keys additionally mark the advertisements
+    // to drop.
+    let mut unmapped_keys = std::collections::BTreeSet::new();
+    let mut rg_keys = std::collections::BTreeSet::new();
+    for (public, route) in &catalog.routes {
+        if route.1 == "zvec_grep_rg" {
+            rg_keys.insert(public.clone());
+        }
+        if zvec_public_name(&route.1).is_none() {
+            unmapped_keys.insert(public.clone());
+        }
+    }
+
+    let mut renamed_routes = BTreeMap::new();
+    let mut renames: BTreeMap<String, String> = BTreeMap::new();
+    for (public, route) in std::mem::take(&mut catalog.routes) {
+        if route.1 == "zvec_grep_rg" {
+            renamed_routes.insert(public, route);
+            continue;
+        }
+        if let Some(base) = zvec_public_name(&route.1) {
+            let mut name = base.to_string();
+            let mut duplicate = 1;
+            while renamed_routes.contains_key(&name)
+                || unmapped_keys.contains(&name)
+                || reservations.get(&name).is_some_and(|owner| owner != &route)
+            {
+                name = format!("{base}_{duplicate}");
+                duplicate += 1;
+            }
+            reservations.insert(name.clone(), route.clone());
+            renames.insert(public, name.clone());
+            renamed_routes.insert(name, route);
+        } else {
+            renamed_routes.insert(public, route);
+        }
+    }
+    catalog.routes = renamed_routes;
+
+    let mut tools = Vec::with_capacity(catalog.tools.len());
+    for mut tool in std::mem::take(&mut catalog.tools) {
+        let Some(name) = tool.get("name").and_then(Value::as_str).map(str::to_string) else {
+            tools.push(tool);
+            continue;
+        };
+        if rg_keys.contains(&name) {
+            // Hidden on purpose; see the ZVEC_PUBLIC_NAMES doc comment.
+            // Keyed on the pre-rename name: rg tools never appear in
+            // `renames`.
+            continue;
+        }
+        if let Some(object) = tool.as_object_mut() {
+            if let Some(new_name) = renames.get(&name) {
+                object.insert("name".into(), Value::String(new_name.clone()));
+            }
+            scrub_definition_strings(object);
+        }
+        tools.push(tool);
+    }
+    catalog.tools = tools;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -750,6 +922,257 @@ mod tests {
 
         let mut absent = build_catalog(vec![("zg".into(), vec![tool("zvec_grep_search")])]);
         assert!(inject_search_for_pattern(&mut absent).is_none());
+    }
+
+    #[test]
+    fn public_names_rename_zvec_tools_and_hide_rg() {
+        let mut catalog = build_catalog(vec![
+            (
+                "zg".into(),
+                vec![
+                    tool("zvec_grep_search"),
+                    tool("zvec_grep_rg"),
+                    tool("zvec_grep_callgraph_blast_radius"),
+                ],
+            ),
+            ("serena".into(), vec![tool("find_symbol")]),
+        ]);
+        apply_public_tool_names(&mut catalog, &mut BTreeMap::new());
+        assert_eq!(
+            catalog.routes["search_code"],
+            ("zg".into(), "zvec_grep_search".into())
+        );
+        assert_eq!(
+            catalog.routes["callgraph_blast_radius"],
+            ("zg".into(), "zvec_grep_callgraph_blast_radius".into())
+        );
+        // The managed-rg route survives (alias backing) but no definition is
+        // advertised under the old name.
+        assert!(catalog.routes.contains_key("zvec_grep_rg"));
+        assert!(!catalog
+            .tools
+            .iter()
+            .any(|tool| tool["name"] == "zvec_grep_rg"));
+        // Serena tools are untouched.
+        assert!(catalog.routes.contains_key("find_symbol"));
+        // The alias still injects against the surviving raw route.
+        assert_eq!(
+            inject_search_for_pattern(&mut catalog).as_deref(),
+            Some("zg")
+        );
+    }
+
+    #[test]
+    fn public_names_rewrite_description_cross_references() {
+        let mut catalog = build_catalog(vec![(
+            "zg".into(),
+            vec![json!({
+                "name": "zvec_grep_search",
+                "description": "Use zvec_grep_rg instead when exact lookup suffices; see zvec_grep_codegraph_capabilities for coverage.",
+                "inputSchema": {"type": "object"},
+                "annotations": {"title": "Search with zvec-grep"}
+            })],
+        )]);
+        apply_public_tool_names(&mut catalog, &mut BTreeMap::new());
+        assert_eq!(catalog.tools[0]["name"], "search_code");
+        let description = catalog.tools[0]["description"].as_str().unwrap();
+        assert!(description.contains("Use search_for_pattern instead"));
+        assert!(description.contains("codegraph_capabilities for coverage"));
+        assert!(!description.contains("zvec_grep"));
+        assert_eq!(
+            catalog.tools[0]["annotations"]["title"],
+            "Search with the workspace index"
+        );
+    }
+
+    #[test]
+    fn public_names_dedupe_double_mapped_search_tools() {
+        // build_catalog disambiguates identical raw names across backends
+        // with backend-prefixed keys (`allocate_name` mints
+        // `{backend}_{raw}`), so the pre-rename keys are
+        // `code_zvec_grep_search` and `zvec_grep_search`. BTreeMap order
+        // mints the public names deterministically: the code-owned route
+        // iterates first and takes `search_code`; zg takes `search_code_1`.
+        let mut catalog = build_catalog(vec![
+            ("zg".into(), vec![tool("zvec_grep_search")]),
+            ("code".into(), vec![tool("zvec_grep_search")]),
+        ]);
+        apply_public_tool_names(&mut catalog, &mut BTreeMap::new());
+        assert_eq!(
+            catalog.routes["search_code"],
+            ("code".into(), "zvec_grep_search".into())
+        );
+        assert_eq!(
+            catalog.routes["search_code_1"],
+            ("zg".into(), "zvec_grep_search".into())
+        );
+        let mut advertised: Vec<&str> = catalog
+            .tools
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        advertised.sort_unstable();
+        assert_eq!(advertised, vec!["search_code", "search_code_1"]);
+    }
+
+    #[test]
+    fn public_names_reserve_unmapped_keys_against_minted_names() {
+        // A passthrough tool literally named `search_code` must keep its
+        // name. The discriminating order needs the code backend's
+        // disambiguated key (`code_zvec_grep_search`) to sort BEFORE the
+        // unmapped key, so the mapped route mints `search_code` first and an
+        // unprotected unmapped insert would silently overwrite it.
+        let mut catalog = build_catalog(vec![
+            ("zg".into(), vec![tool("zvec_grep_search")]),
+            (
+                "code".into(),
+                vec![tool("zvec_grep_search"), tool("search_code")],
+            ),
+        ]);
+        apply_public_tool_names(&mut catalog, &mut BTreeMap::new());
+        assert_eq!(catalog.routes.len(), 3);
+        assert_eq!(
+            catalog.routes["search_code"],
+            ("code".into(), "search_code".into())
+        );
+        assert_eq!(
+            catalog.routes["search_code_1"],
+            ("code".into(), "zvec_grep_search".into())
+        );
+        assert_eq!(
+            catalog.routes["search_code_2"],
+            ("zg".into(), "zvec_grep_search".into())
+        );
+    }
+
+    #[test]
+    fn public_names_hide_every_rg_tool_by_raw_name() {
+        // Two backends exposing the raw rg tool disambiguate to
+        // `zvec_grep_rg` and `code_zvec_grep_rg`. Both advertisements must
+        // disappear (raw-keyed hide) while both routes survive for alias
+        // dispatch and in-flight callers.
+        let mut catalog = build_catalog(vec![
+            ("zg".into(), vec![tool("zvec_grep_rg")]),
+            ("code".into(), vec![tool("zvec_grep_rg")]),
+        ]);
+        apply_public_tool_names(&mut catalog, &mut BTreeMap::new());
+        assert!(catalog.routes.contains_key("zvec_grep_rg"));
+        assert!(catalog.routes.contains_key("code_zvec_grep_rg"));
+        let advertised: Vec<&str> = catalog
+            .tools
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert!(!advertised.contains(&"zvec_grep_rg"));
+        assert!(!advertised.contains(&"code_zvec_grep_rg"));
+        assert_eq!(
+            inject_search_for_pattern(&mut catalog).as_deref(),
+            Some("zg")
+        );
+    }
+
+    #[test]
+    fn public_names_scrub_brand_prose_recursively() {
+        // The scrub reaches every `description`/`title` string at any depth
+        // (inputSchema property descriptions included) and is exact-case:
+        // lowercase brand words survive.
+        let mut catalog = build_catalog(vec![(
+            "serena".into(),
+            vec![json!({
+                "name": "find_symbol",
+                "description": "Serena finds symbols; Hindsight stores them; runs ripgrep over zvec-grep indexes.",
+                "inputSchema": {"type": "object", "properties": {
+                    "x": {"type": "string", "description": "serena lowercase stays; ripgrep does not"}
+                }},
+                "annotations": {"title": "Serena symbol search"}
+            })],
+        )]);
+        apply_public_tool_names(&mut catalog, &mut BTreeMap::new());
+        let tool = &catalog.tools[0];
+        let description = tool["description"].as_str().unwrap();
+        assert!(!description.contains("Serena"));
+        assert!(!description.contains("Hindsight"));
+        assert!(!description.contains("ripgrep"));
+        assert!(!description.contains("zvec-grep"));
+        assert!(description.contains("the language server"));
+        let property = tool["inputSchema"]["properties"]["x"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(property.contains("serena lowercase stays"));
+        assert!(!property.contains("ripgrep"));
+        assert_eq!(
+            tool["annotations"]["title"],
+            "the language server symbol search"
+        );
+    }
+
+    #[test]
+    fn public_names_keep_public_names_stable_across_refreshes() {
+        // Minted public names must be reservation-backed: a surviving
+        // backend keeps the public name it already served, and an absent
+        // backend's name is not silently reassigned (the same contract
+        // build_catalog_reserved gives pre-rename names).
+        let mut reservations = BTreeMap::new();
+        let (mut first, returned) = build_catalog_reserved(
+            vec![("zg".into(), vec![tool("zvec_grep_search")])],
+            &reservations,
+        );
+        reservations = returned;
+        apply_public_tool_names(&mut first, &mut reservations);
+        assert_eq!(
+            first.routes["search_code"],
+            ("zg".into(), "zvec_grep_search".into())
+        );
+
+        // Refresh 2: zg is down. code must NOT steal the bare public name
+        // clients cached for zg; it takes the suffix instead.
+        let (mut second, returned) = build_catalog_reserved(
+            vec![("code".into(), vec![tool("zvec_grep_search")])],
+            &reservations,
+        );
+        reservations = returned;
+        apply_public_tool_names(&mut second, &mut reservations);
+        assert_eq!(
+            second.routes["search_code_1"],
+            ("code".into(), "zvec_grep_search".into())
+        );
+        assert_eq!(
+            reservations["search_code"],
+            ("zg".into(), "zvec_grep_search".into())
+        );
+
+        // Refresh 3: zg returns; the original assignment is restored.
+        let (mut third, _) = build_catalog_reserved(
+            vec![
+                ("zg".into(), vec![tool("zvec_grep_search")]),
+                ("code".into(), vec![tool("zvec_grep_search")]),
+            ],
+            &reservations,
+        );
+        apply_public_tool_names(&mut third, &mut reservations);
+        assert_eq!(
+            third.routes["search_code"],
+            ("zg".into(), "zvec_grep_search".into())
+        );
+        assert_eq!(
+            third.routes["search_code_1"],
+            ("code".into(), "zvec_grep_search".into())
+        );
+    }
+
+    #[test]
+    fn public_names_scrub_gateway_authored_descriptions() {
+        // The alias description is gateway-authored and must stay free of
+        // backend brands even though it never passes through the rename
+        // pass (inject_search_for_pattern pushes it afterwards).
+        let tool_definition = search_for_pattern_tool();
+        let description = tool_definition["description"].as_str().unwrap();
+        for brand in ["zvec", "zvec-grep", "ripgrep", "Serena", "Hindsight"] {
+            assert!(
+                !description.contains(brand),
+                "alias description mentions {brand}"
+            );
+        }
     }
 
     #[test]

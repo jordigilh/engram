@@ -172,6 +172,7 @@ const ZVEC_WORKSPACE_READ_TOOLS = [
   "zvec_grep_search",
   "zvec_grep_rg",
   "search_for_pattern",
+  "search_code",
   "zvec_grep_callgraph_blast_radius",
   "zvec_grep_callgraph_shortest_path",
   "zvec_grep_callgraph_cluster",
@@ -183,6 +184,24 @@ const ZVEC_WORKSPACE_READ_TOOLS = [
   "zvec_grep_codegraph_explain",
   "zvec_grep_codegraph_capabilities",
   "zvec_search_code",
+  "callgraph_blast_radius",
+  "callgraph_shortest_path",
+  "callgraph_cluster",
+  "callgraph_communities",
+  "codegraph_affected",
+  "codegraph_node",
+  "codegraph_neighbors",
+  "codegraph_relation_path",
+  "codegraph_explain",
+  "codegraph_capabilities",
+  "search_index",
+  "search_index_drop",
+  "search_index_status",
+  "search_server_status",
+  "zvec_grep_index",
+  "zvec_grep_index_drop",
+  "zvec_grep_index_status",
+  "zvec_grep_server_status",
 ] as const
 
 /** Match native MCP names as well as OpenCode's server-qualified names. */
@@ -195,11 +214,21 @@ export function isZvecWorkspaceReadTool(tool: string): boolean {
 
 /**
  * The workspace-read tools that CONSUME the zvec index and therefore owe the
- * full `ensureIndexed` freshness gate (#358). Managed ripgrep
+ * full `ensureIndexed` freshness gate (#358). Literal/regex search
  * (`zvec_grep_rg` / `search_for_pattern`) is excluded: it scans the raw
  * workspace and never reads the index, so gating it on index freshness blocks
  * the one fallback that must stay available while the index queue is
  * saturated. It keeps the authorization gate via `ensureAuthorized`.
+ *
+ * Both the pre-rename raw names and the 2026-12-27 agentic public names
+ * (`search_code`, `callgraph_*`, `codegraph_*`) are listed: the gateway
+ * advertises only the public names, but in-flight client sessions may still
+ * call cached raw names until they reconnect. Lifecycle tools
+ * (`zvec_grep_index*`/`search_index*`, `zvec_grep_server_status`/
+ * `search_server_status`) are workspace-read but deliberately NOT
+ * index-read: they manage the index itself, and the plugin's own indexer
+ * bypasses the hook via its own client, so the authorization gate cannot
+ * deadlock the index build.
  */
 const ZVEC_INDEX_READ_TOOLS = [
   "zvec_grep_search",
@@ -214,6 +243,17 @@ const ZVEC_INDEX_READ_TOOLS = [
   "zvec_grep_codegraph_explain",
   "zvec_grep_codegraph_capabilities",
   "zvec_search_code",
+  "search_code",
+  "callgraph_blast_radius",
+  "callgraph_shortest_path",
+  "callgraph_cluster",
+  "callgraph_communities",
+  "codegraph_affected",
+  "codegraph_node",
+  "codegraph_neighbors",
+  "codegraph_relation_path",
+  "codegraph_explain",
+  "codegraph_capabilities",
 ] as const
 
 /** Whether a workspace-read tool owes the blocking index-freshness gate. */

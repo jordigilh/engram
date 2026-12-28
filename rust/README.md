@@ -98,8 +98,11 @@ Implemented:
   qualification, per-backend allowlists, Serena `search_for_pattern`
   passthrough, and managed zvec freshness arguments on schema-accepting search
   tools only (graph/lifecycle tools receive unchanged arguments). The internal
-  `zg` test backend still exercises the zvec-backed alias; live `code` routes
-  hide `zvec_grep_rg` exactly like Python.
+  `zg` test backend still exercises the zvec-backed alias. 2026-12-27: the
+  agent-visible catalog is engine-agnostic — `apply_public_tool_names`
+  renames `zvec_grep_search`→`search_code`, the graph tools to
+  `callgraph_*`/`codegraph_*`, and leaves raw `zvec_grep_rg` routable but
+  unadvertised so `search_for_pattern` is the only literal-search surface.
 - Hindsight scope enforcement, gateway-owned manual mental-model writer, and
   automatic `docs_manual`/`issues_manual` synthesis.
 - Best-effort concurrent catalog prewarm after the listener binds; `tools/list`

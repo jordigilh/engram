@@ -52,10 +52,15 @@ describe("worktree indexing policy", () => {
     expect(shouldGateSessions("service-api", { projects: ["service-api"], gateSessions: false })).toBe(false)
   })
 
-  test("recognizes zvec workspace reads without matching the explicit index tool", () => {
+  test("recognizes zvec workspace reads including lifecycle tools", () => {
     expect(isZvecWorkspaceReadTool("engram_zvec_grep_search")).toBe(true)
     expect(isZvecWorkspaceReadTool("mcp:engram:zvec_grep_callgraph_cluster")).toBe(true)
-    expect(isZvecWorkspaceReadTool("zvec_grep_index")).toBe(false)
+    // Lifecycle tools are workspace-read under BOTH spellings: on unfiltered
+    // backend routes the plugin gate is the only root authorization, and the
+    // plugin's own indexer bypasses the hook via its own client.
+    expect(isZvecWorkspaceReadTool("zvec_grep_index")).toBe(true)
+    expect(isZvecWorkspaceReadTool("zvec_grep_index_drop")).toBe(true)
+    expect(isZvecWorkspaceReadTool("engram_search_index_status")).toBe(true)
     expect(isZvecWorkspaceReadTool("grep")).toBe(false)
   })
 
@@ -69,9 +74,19 @@ describe("worktree indexing policy", () => {
     expect(isZvecIndexReadTool("zvec_grep_rg")).toBe(false)
     expect(isZvecIndexReadTool("engram_search_for_pattern")).toBe(false)
     expect(isZvecIndexReadTool("mcp:engram:zvec_grep_rg")).toBe(false)
-    // Non-workspace-read tools and lifecycle tools stay out of both lists.
+    // Lifecycle tools stay out of the INDEX-read list only (they manage the
+    // index itself); they are workspace-read for the authorization gate.
     expect(isZvecIndexReadTool("zvec_grep_index")).toBe(false)
     expect(isZvecIndexReadTool("grep")).toBe(false)
+    // 2026-12-27 agnostic public names: same classification as their raw
+    // counterparts, matched via OpenCode's server-qualified forms.
+    expect(isZvecIndexReadTool("search_code")).toBe(true)
+    expect(isZvecIndexReadTool("engram_search_code")).toBe(true)
+    expect(isZvecIndexReadTool("mcp:engram:callgraph_blast_radius")).toBe(true)
+    expect(isZvecIndexReadTool("engram_codegraph_capabilities")).toBe(true)
+    expect(isZvecIndexReadTool("search_index_status")).toBe(false)
+    expect(isZvecWorkspaceReadTool("engram_search_index")).toBe(true)
+    expect(isZvecWorkspaceReadTool("engram_search_server_status")).toBe(true)
     // The rg pair remains a workspace-read tool for the authorization gate.
     expect(isZvecWorkspaceReadTool("engram_zvec_grep_rg")).toBe(true)
     expect(isZvecWorkspaceReadTool("engram_search_for_pattern")).toBe(true)

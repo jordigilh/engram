@@ -649,29 +649,38 @@ fn public_description(description: &str) -> String {
 /// OpenAPI-dialect schemas.
 const SCHEMA_LITERAL_KEYS: [&str; 5] = ["default", "const", "enum", "examples", "example"];
 
-fn scrub_definition_strings(object: &mut Map<String, Value>) {
+/// Maps whose keys are user-chosen names, never schema keywords: the
+/// literal-key guard must not fire on them (a property named `enum` is a
+/// name; its subschema is still a schema).
+const SCHEMA_NAME_MAP_KEYS: [&str; 5] = [
+    "properties",
+    "patternProperties",
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+];
+
+fn scrub_definition_strings(object: &mut Map<String, Value>, keys_are_names: bool) {
     for (key, value) in object.iter_mut() {
-        let literal = SCHEMA_LITERAL_KEYS.contains(&key.as_str());
+        let literal = !keys_are_names && SCHEMA_LITERAL_KEYS.contains(&key.as_str());
+        let annotation = !keys_are_names && (key == "description" || key == "title");
         match value {
             Value::String(text) => {
-                if key == "description" || key == "title" {
+                if annotation {
                     let rewritten = public_description(text);
                     if rewritten != *text {
                         *text = rewritten;
                     }
                 }
             }
-            Value::Object(nested) => {
-                if !literal {
-                    scrub_definition_strings(nested);
-                }
+            Value::Object(nested) if !literal => {
+                let nested_names = !keys_are_names && SCHEMA_NAME_MAP_KEYS.contains(&key.as_str());
+                scrub_definition_strings(nested, nested_names);
             }
-            Value::Array(items) => {
-                if !literal {
-                    for item in items.iter_mut() {
-                        if let Value::Object(nested) = item {
-                            scrub_definition_strings(nested);
-                        }
+            Value::Array(items) if !literal => {
+                for item in items.iter_mut() {
+                    if let Value::Object(nested) = item {
+                        scrub_definition_strings(nested, false);
                     }
                 }
             }
@@ -771,7 +780,7 @@ pub fn apply_public_tool_names(catalog: &mut Catalog, reservations: &mut BTreeMa
             if let Some(new_name) = renames.get(&name) {
                 object.insert("name".into(), Value::String(new_name.clone()));
             }
-            scrub_definition_strings(object);
+            scrub_definition_strings(object, false);
         }
         tools.push(tool);
     }
@@ -1181,6 +1190,52 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("the language server"));
+    }
+
+    #[test]
+    fn scrub_rewrites_property_names_that_collide_with_literal_keywords() {
+        // A property NAMED `enum`/`default` is a name-map key, not a schema
+        // keyword: its subschema must still be scrubbed, while literal
+        // keywords in schema positions keep their protection.
+        let mut catalog = build_catalog(vec![(
+            "serena".into(),
+            vec![json!({
+                "name": "find_symbol",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "enum": {"type": "string", "description": "Serena selects."},
+                        "default": {
+                            "type": "string",
+                            "description": "Serena default param.",
+                            "enum": [{"title": "Serena"}]
+                        }
+                    },
+                    "$defs": {
+                        "default": {"type": "string", "description": "Serena def."}
+                    }
+                }
+            })],
+        )]);
+        apply_public_tool_names(&mut catalog, &mut BTreeMap::new());
+        let properties = &catalog.tools[0]["inputSchema"]["properties"];
+        // Name-map keys: their subschemas rewrite.
+        assert!(properties["enum"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("the language server"));
+        assert!(properties["default"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("the language server"));
+        assert!(
+            catalog.tools[0]["inputSchema"]["$defs"]["default"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("the language server")
+        );
+        // Literal keywords in schema positions stay protected.
+        assert_eq!(properties["default"]["enum"][0]["title"], "Serena");
     }
 
     #[test]

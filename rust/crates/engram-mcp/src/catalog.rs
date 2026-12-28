@@ -658,6 +658,25 @@ fn scrub_definition_strings(object: &mut Map<String, Value>) {
     }
 }
 
+/// A candidate public name is taken when another route already holds it in
+/// this pass, when an unmapped passthrough key owns it, or when a
+/// reservation binds it to a different identity. Evaluated per candidate
+/// inside the suffix loop: a single pre-check would mint a colliding `_1`
+/// when only `_2` is free.
+fn public_name_taken(
+    name: &str,
+    renamed_routes: &BTreeMap<String, Route>,
+    unmapped_keys: &std::collections::BTreeSet<String>,
+    reservations: &BTreeMap<String, Route>,
+    identity: &Route,
+) -> bool {
+    renamed_routes.contains_key(name)
+        || unmapped_keys.contains(name)
+        || reservations
+            .get(name)
+            .is_some_and(|owner| owner != identity)
+}
+
 /// Apply engine-agnostic public names to the aggregated catalog:
 /// - routes backed by a mapped raw tool are re-keyed under the public name
 ///   (dispatch is unchanged; routes carry the raw name);
@@ -700,10 +719,7 @@ pub fn apply_public_tool_names(catalog: &mut Catalog, reservations: &mut BTreeMa
         if let Some(base) = zvec_public_name(&route.1) {
             let mut name = base.to_string();
             let mut duplicate = 1;
-            while renamed_routes.contains_key(&name)
-                || unmapped_keys.contains(&name)
-                || reservations.get(&name).is_some_and(|owner| owner != &route)
-            {
+            while public_name_taken(&name, &renamed_routes, &unmapped_keys, reservations, &route) {
                 name = format!("{base}_{duplicate}");
                 duplicate += 1;
             }

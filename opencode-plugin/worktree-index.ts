@@ -206,21 +206,55 @@ const ZVEC_WORKSPACE_READ_TOOLS = [
 
 /** Match native MCP names as well as OpenCode's server-qualified names. */
 export function isZvecWorkspaceReadTool(tool: string): boolean {
+  return matchesZvecName(tool, ZVEC_WORKSPACE_READ_TOOLS)
+}
+
+/**
+ * Extract the tool segment of an OpenCode tool name when it is served by
+ * the engram MCP server, else "". OpenCode qualifies MCP tools as
+ * `mcp:<server>:<tool>`, `<transport>:<server>:<tool>`, `mcp_<server>_<tool>`,
+ * or `<server>_<tool>`; only the engram server exposes zvec-backed tools,
+ * so a same-named tool from any other server must not be gated. The server
+ * segment is the one before the last colon, hardcoded `engram`.
+ */
+function engramToolSegment(tool: string): string {
   const normalized = tool.trim().toLowerCase()
-  return ZVEC_WORKSPACE_READ_TOOLS.some((name) =>
-    normalized === name || normalized.endsWith(`_${name}`) || normalized.endsWith(`:${name}`),
-  )
+  const colon = normalized.lastIndexOf(":")
+  if (colon !== -1) {
+    const server = normalized.slice(0, colon).split(":").pop() ?? ""
+    return server === "engram" ? normalized.slice(colon + 1) : ""
+  }
+  for (const prefix of ["mcp_engram_", "engram_"]) {
+    if (normalized.startsWith(prefix)) return normalized.slice(prefix.length)
+  }
+  // A foreign server's `mcp_<server>_<tool>` form must not fall through to
+  // bare-name matching.
+  if (normalized.startsWith("mcp_")) return ""
+  return normalized
+}
+
+/**
+ * Match a tool against a zvec name list. The tool segment may carry a
+ * runtime-minted numeric duplicate suffix (`search_code_1`, minted when
+ * two backends expose the same mapped raw); one suffix group is stripped
+ * (`_1_2` is never minted).
+ */
+function matchesZvecName(tool: string, names: readonly string[]): boolean {
+  const bare = engramToolSegment(tool)
+  if (!bare) return false
+  const unsuffixed = bare.replace(/_[0-9]+$/, "")
+  return names.some((name) => bare === name || unsuffixed === name)
 }
 
 /**
  * The workspace-read tools that CONSUME the zvec index and therefore owe the
- * full `ensureIndexed` freshness gate (#358). Literal/regex search
+ * full `ensureIndexed` freshness gate. Literal/regex search
  * (`zvec_grep_rg` / `search_for_pattern`) is excluded: it scans the raw
  * workspace and never reads the index, so gating it on index freshness blocks
  * the one fallback that must stay available while the index queue is
  * saturated. It keeps the authorization gate via `ensureAuthorized`.
  *
- * Both the pre-rename raw names and the 2026-12-27 agentic public names
+ * Both the pre-rename raw names and the agentic public names
  * (`search_code`, `callgraph_*`, `codegraph_*`) are listed: the gateway
  * advertises only the public names, but in-flight client sessions may still
  * call cached raw names until they reconnect. Lifecycle tools
@@ -230,7 +264,7 @@ export function isZvecWorkspaceReadTool(tool: string): boolean {
  * bypasses the hook via its own client, so the authorization gate cannot
  * deadlock the index build.
  */
-const ZVEC_INDEX_READ_TOOLS = [
+export const ZVEC_INDEX_READ_TOOLS = [
   "zvec_grep_search",
   "zvec_grep_callgraph_blast_radius",
   "zvec_grep_callgraph_shortest_path",
@@ -258,10 +292,7 @@ const ZVEC_INDEX_READ_TOOLS = [
 
 /** Whether a workspace-read tool owes the blocking index-freshness gate. */
 export function isZvecIndexReadTool(tool: string): boolean {
-  const normalized = tool.trim().toLowerCase()
-  return ZVEC_INDEX_READ_TOOLS.some((name) =>
-    normalized === name || normalized.endsWith(`_${name}`) || normalized.endsWith(`:${name}`),
-  )
+  return matchesZvecName(tool, ZVEC_INDEX_READ_TOOLS)
 }
 
 /**

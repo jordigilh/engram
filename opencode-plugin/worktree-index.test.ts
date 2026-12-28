@@ -10,6 +10,7 @@ import {
   hasZvecManifest,
   isZvecIndexReadTool,
   isZvecWorkspaceReadTool,
+  ZVEC_INDEX_READ_TOOLS,
   readZvecProvenance,
   shouldGateSessions,
   shouldAutoIndexWorktrees,
@@ -64,6 +65,34 @@ describe("worktree indexing policy", () => {
     expect(isZvecWorkspaceReadTool("grep")).toBe(false)
   })
 
+  test("only the engram server's tools are gated", () => {
+    // A same-named tool from any other server must never hit the zvec
+    // gates, whatever its qualification form.
+    expect(isZvecIndexReadTool("mcp:github:search_code")).toBe(false)
+    expect(isZvecWorkspaceReadTool("mcp:github:search_code")).toBe(false)
+    expect(isZvecWorkspaceReadTool("github_search_code")).toBe(false)
+    expect(isZvecWorkspaceReadTool("mcp_github_search_code")).toBe(false)
+    expect(isZvecWorkspaceReadTool("mcp:Engram:search_code")).toBe(true)
+    expect(isZvecIndexReadTool("mcp_engram_zvec_grep_search")).toBe(true)
+    expect(isZvecWorkspaceReadTool("engram_")).toBe(false)
+  })
+
+  test("runtime-minted duplicate suffixes stay gated", () => {
+    expect(isZvecIndexReadTool("mcp:engram:search_code_1")).toBe(true)
+    expect(isZvecWorkspaceReadTool("search_code_2")).toBe(true)
+    expect(isZvecIndexReadTool("engram_search_code_1")).toBe(true)
+    expect(isZvecIndexReadTool("search_code_1_2")).toBe(false)
+  })
+
+  test("index-read tools are a subset of workspace-read tools", () => {
+    // The hook routes every workspace-read tool through ensureAuthorized and
+    // only index-read tools through ensureIndexed; an index-read entry
+    // missing from the workspace list would skip the authorization gate.
+    for (const name of ZVEC_INDEX_READ_TOOLS) {
+      expect(isZvecWorkspaceReadTool(name)).toBe(true)
+    }
+  })
+
   test("only index-consuming tools owe the freshness gate (#358)", () => {
     // Index consumers: the blocking ensureIndexed wait applies.
     expect(isZvecIndexReadTool("zvec_grep_search")).toBe(true)
@@ -78,8 +107,7 @@ describe("worktree indexing policy", () => {
     // index itself); they are workspace-read for the authorization gate.
     expect(isZvecIndexReadTool("zvec_grep_index")).toBe(false)
     expect(isZvecIndexReadTool("grep")).toBe(false)
-    // 2026-12-27 agnostic public names: same classification as their raw
-    // counterparts, matched via OpenCode's server-qualified forms.
+    // Public names get the same classification as their raw counterparts.
     expect(isZvecIndexReadTool("search_code")).toBe(true)
     expect(isZvecIndexReadTool("engram_search_code")).toBe(true)
     expect(isZvecIndexReadTool("mcp:engram:callgraph_blast_radius")).toBe(true)

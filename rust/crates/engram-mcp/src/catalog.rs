@@ -543,8 +543,15 @@ pub fn is_retryable_raw_tool(name: &str) -> bool {
     HTTP_READ_ONLY_RETRYABLE.contains(&name)
 }
 
-/// Add the public `search_for_pattern` alias when a zg/code catalog exposes
-/// `zvec_grep_rg`. Returns the backend key owning the alias.
+/// Add the public `search_for_pattern` alias when a catalog exposes the raw
+/// managed-rg tool. Contract: after this call, a route exposing the raw
+/// tool always has a `search_for_pattern` route — an existing one (e.g.
+/// Serena's, or a same-named passthrough tool whose semantics are not the
+/// gateway's to guarantee) or the injected alias. Prefers a `zg`- then
+/// `code`-owned route (the historical owners); any other backend key
+/// owning the raw tool is used as a fallback, first in route order, so
+/// the unconditional rg hide never strands an unfiltered key without
+/// literal search. Returns the backend key owning the alias.
 pub fn inject_search_for_pattern(catalog: &mut Catalog) -> Option<String> {
     if catalog.routes.contains_key("search_for_pattern") {
         return None;
@@ -556,11 +563,15 @@ pub fn inject_search_for_pattern(catalog: &mut Catalog) -> Option<String> {
                 .routes
                 .values()
                 .any(|(owner, raw)| owner == backend && raw == "zvec_grep_rg")
-        })?
-        .to_string();
-    if !matches!(owner.as_str(), "zg" | "code") {
-        return None;
-    }
+        })
+        .map(str::to_string)
+        .or_else(|| {
+            catalog
+                .routes
+                .values()
+                .find(|(_, raw)| raw == "zvec_grep_rg")
+                .map(|(owner, _)| owner.clone())
+        })?;
     catalog.routes.insert(
         "search_for_pattern".into(),
         (owner.clone(), "zvec_grep_rg".into()),
@@ -572,10 +583,7 @@ pub fn inject_search_for_pattern(catalog: &mut Catalog) -> Option<String> {
 /// Agent-facing names for the zvec-grep raw tools. The backing engine is an
 /// implementation detail: routes keep raw names for dispatch, and only the
 /// advertised names, tool definitions, and description cross-references
-/// change. 2026-12-27 agnostic-surface decision: models name-matched the
-/// rg-branded tool (7,409 direct `zvec_grep_rg` calls vs 100 through the
-/// identical `search_for_pattern` alias, December 2026 gateway log), starving
-/// the semantic layer. `zvec_grep_rg` is deliberately unmapped:
+/// change. `zvec_grep_rg` is deliberately unmapped:
 /// `apply_public_tool_names` drops its advertisement so the alias is the only
 /// literal-search surface, while its route survives for alias dispatch and
 /// in-flight callers that cached the old name.
@@ -683,7 +691,8 @@ fn public_name_taken(
 /// - every `zvec_grep_rg` route's tool definition is dropped — keyed by raw
 ///   name, so a disambiguated duplicate (`code_zvec_grep_rg`) hides too —
 ///   while the routes survive for the `search_for_pattern` alias and
-///   in-flight callers that cached the old name;
+///   in-flight callers that cached the old name (the literal-search
+///   guarantee afterwards is `inject_search_for_pattern`'s contract);
 /// - description and title strings are scrubbed at every depth.
 ///
 /// Minted public names are reservation-backed: each mint records
@@ -938,6 +947,26 @@ mod tests {
 
         let mut absent = build_catalog(vec![("zg".into(), vec![tool("zvec_grep_search")])]);
         assert!(inject_search_for_pattern(&mut absent).is_none());
+    }
+
+    #[test]
+    fn alias_covers_unfiltered_backend_keys_so_hide_never_strands_literal_search() {
+        // The rg hide is unconditional across backend keys, so the alias
+        // must reach every route exposing the raw rg tool: an unfiltered
+        // `zvec` key otherwise loses literal search entirely.
+        let mut catalog = build_catalog(vec![(
+            "zvec".into(),
+            vec![tool("zvec_grep_search"), tool("zvec_grep_rg")],
+        )]);
+        apply_public_tool_names(&mut catalog, &mut BTreeMap::new());
+        assert!(!catalog
+            .tools
+            .iter()
+            .any(|tool| tool["name"] == "zvec_grep_rg"));
+        assert_eq!(
+            inject_search_for_pattern(&mut catalog).as_deref(),
+            Some("zvec")
+        );
     }
 
     #[test]

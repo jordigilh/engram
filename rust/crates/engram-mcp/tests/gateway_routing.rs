@@ -723,6 +723,30 @@ async fn search_for_pattern_alias_translates_and_requires_workspace() {
         .map(|tool| tool["name"].as_str().unwrap().to_string())
         .collect();
     assert!(names.contains(&"search_for_pattern".to_string()));
+    // The agentic surface: renamed semantic search, no advertised managed rg.
+    assert!(names.contains(&"search_code".to_string()));
+    assert!(!names.contains(&"zvec_grep_rg".to_string()));
+    assert!(!names.contains(&"zvec_grep_search".to_string()));
+
+    // A cached raw mapped name no longer routes: apply re-keys it, and the
+    // call fails as an unknown tool.
+    let (_, body) = call(
+        &app,
+        "/mcp/alpha",
+        Some(&session),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {"name": "zvec_grep_search", "arguments": {"root": "/w", "query": "x"}}
+        }),
+    )
+    .await;
+    let stale = sse_data(&body);
+    assert!(
+        stale.get("error").is_some() || stale["result"]["isError"] == true,
+        "stale raw call must fail: {stale}"
+    );
 
     let (_, body) = call(
         &app,
@@ -805,7 +829,7 @@ async fn managed_zvec_search_gets_freshness_controls() {
             "jsonrpc": "2.0",
             "id": 8,
             "method": "tools/call",
-            "params": {"name": "zvec_grep_search", "arguments": {"query": "q"}}
+            "params": {"name": "search_code", "arguments": {"query": "q"}}
         }),
     )
     .await;
@@ -848,7 +872,7 @@ async fn managed_zvec_search_decodes_stringified_union_lists_end_to_end() {
             "id": 8,
             "method": "tools/call",
             "params": {
-                "name": "zvec_grep_search",
+                "name": "search_code",
                 "arguments": {
                     "root": "/w",
                     "globs": "[\"src/**/*.rs\"]",
@@ -895,7 +919,7 @@ async fn managed_zvec_search_preserves_explicit_freshness_controls() {
             "id": 9,
             "method": "tools/call",
             "params": {
-                "name": "zvec_grep_search",
+                "name": "search_code",
                 "arguments": {"query": "q", "freshness": "eventual", "autoUpdate": false}
             }
         }),
@@ -941,7 +965,7 @@ async fn managed_freshness_timeout_is_actionable() {
             "jsonrpc": "2.0",
             "id": 10,
             "method": "tools/call",
-            "params": {"name": "zvec_grep_search", "arguments": {"query": "q"}}
+            "params": {"name": "search_code", "arguments": {"query": "q"}}
         }),
     )
     .await;
@@ -992,7 +1016,7 @@ async fn managed_freshness_timeout_err_path_carries_the_escape_hatch() {
             "jsonrpc": "2.0",
             "id": 11,
             "method": "tools/call",
-            "params": {"name": "zvec_grep_search", "arguments": {"query": "q"}}
+            "params": {"name": "search_code", "arguments": {"query": "q"}}
         }),
     )
     .await;
@@ -1021,50 +1045,86 @@ async fn every_zvec_tool_relays_only_schema_accepting_freshness_fields() {
     // The exact forwarded-argument assertion below is the contract gate; the
     // mock does not validate schemas and only proves relay success.
     let cases = vec![
-        ("zvec_grep_search", json!({"root": "/w", "query": "q"})),
-        ("zvec_search_code", json!({"root": "/w", "query": "q"})),
-        ("zvec_grep_rg", json!({"root": "/w", "command": "rg x"})),
-        ("zvec_grep_index", json!({"root": "/w"})),
-        ("zvec_grep_index_drop", json!({"root": "/w"})),
-        ("zvec_grep_index_status", json!({"root": "/w"})),
-        ("zvec_grep_server_status", json!({})),
         (
+            "search_code",
+            "zvec_grep_search",
+            json!({"root": "/w", "query": "q"}),
+        ),
+        (
+            "search_code_1",
+            "zvec_search_code",
+            json!({"root": "/w", "query": "q"}),
+        ),
+        (
+            "zvec_grep_rg",
+            "zvec_grep_rg",
+            json!({"root": "/w", "command": "rg x"}),
+        ),
+        ("search_index", "zvec_grep_index", json!({"root": "/w"})),
+        (
+            "search_index_drop",
+            "zvec_grep_index_drop",
+            json!({"root": "/w"}),
+        ),
+        (
+            "search_index_status",
+            "zvec_grep_index_status",
+            json!({"root": "/w"}),
+        ),
+        ("search_server_status", "zvec_grep_server_status", json!({})),
+        (
+            "callgraph_blast_radius",
             "zvec_grep_callgraph_blast_radius",
             json!({"root": "/w", "function": "Reconcile"}),
         ),
         (
+            "callgraph_shortest_path",
             "zvec_grep_callgraph_shortest_path",
             json!({"root": "/w", "source": "a", "target": "b"}),
         ),
         (
+            "callgraph_cluster",
             "zvec_grep_callgraph_cluster",
             json!({"root": "/w", "function": "Reconcile"}),
         ),
-        ("zvec_grep_callgraph_communities", json!({"root": "/w"})),
         (
+            "callgraph_communities",
+            "zvec_grep_callgraph_communities",
+            json!({"root": "/w"}),
+        ),
+        (
+            "codegraph_affected",
             "zvec_grep_codegraph_affected",
             json!({"root": "/w", "query": "Reconcile"}),
         ),
         (
+            "codegraph_node",
             "zvec_grep_codegraph_node",
             json!({"root": "/w", "query": "Reconcile"}),
         ),
         (
+            "codegraph_neighbors",
             "zvec_grep_codegraph_neighbors",
             json!({"root": "/w", "query": "Reconcile"}),
         ),
         (
+            "codegraph_relation_path",
             "zvec_grep_codegraph_relation_path",
             json!({"root": "/w", "source": "a", "target": "b"}),
         ),
         (
+            "codegraph_explain",
             "zvec_grep_codegraph_explain",
             json!({"root": "/w", "query": "Reconcile"}),
         ),
-        ("zvec_grep_codegraph_capabilities", json!({"root": "/w"})),
+        (
+            "codegraph_capabilities",
+            "zvec_grep_codegraph_capabilities",
+            json!({"root": "/w"}),
+        ),
     ];
     let (url, zg) = spawn_mock(MockConfig {
-        tools: cases.iter().map(|(name, _)| tool(name)).collect(),
+        tools: cases.iter().map(|(_, raw, _)| tool(raw)).collect(),
         call_result: json!({"content": [{"type": "text", "text": "ok"}], "isError": false}),
         ..Default::default()
     })
@@ -1072,13 +1132,18 @@ async fn every_zvec_tool_relays_only_schema_accepting_freshness_fields() {
     let adapter: Arc<dyn BackendAdapter> =
         Arc::new(HttpRelayAdapter::new(&url, BTreeMap::new(), 5.0, false).unwrap());
     // An unfiltered backend key exposes the full upstream zvec catalog so this
-    // test can relay lifecycle tools as well as the agent-visible graph surface.
+    // test can relay lifecycle tools as well as the agent-visible graph
+    // surface. Cases carry (public, raw): the public name is what the client
+    // calls after `apply_public_tool_names`, the raw name is what the backend
+    // must receive. `zvec_grep_rg` keeps its raw name as the public one: it is
+    // deliberately unadvertised, but its route survives for in-flight callers
+    // and the `search_for_pattern` alias.
     let project = Project::with_backends("alpha", vec![("zvec".into(), adapter)]);
     project.prewarm().await;
     let app = router([project]);
     let session = initialize(&app, "alpha").await;
 
-    for (index, (name, arguments)) in cases.iter().enumerate() {
+    for (index, (name, _raw, arguments)) in cases.iter().enumerate() {
         let (status, body) = call(
             &app,
             "/mcp/alpha",
@@ -1106,10 +1171,10 @@ async fn every_zvec_tool_relays_only_schema_accepting_freshness_fields() {
         .filter(|record| record.method == "tools/call")
         .collect();
     assert_eq!(routed.len(), cases.len());
-    for ((name, arguments), record) in cases.iter().zip(routed) {
-        assert_eq!(record.tool.as_deref(), Some(*name));
+    for ((name, raw, arguments), record) in cases.iter().zip(routed) {
+        assert_eq!(record.tool.as_deref(), Some(*raw), "{name}");
         let forwarded = record.arguments.as_ref().expect("forwarded arguments");
-        if matches!(*name, "zvec_grep_search") {
+        if matches!(*raw, "zvec_grep_search") {
             assert_eq!(forwarded["root"], arguments["root"], "{name}");
             assert_eq!(forwarded["query"], arguments["query"], "{name}");
             assert_eq!(forwarded["autoUpdate"], true, "{name}");
@@ -1292,7 +1357,7 @@ async fn partial_backend_failure_keeps_survivors_and_projects_are_isolated() {
         .map(|tool| tool["name"].as_str().unwrap().to_string())
         .collect();
     assert!(names.contains(&"docs_recall".to_string()));
-    assert!(!names.contains(&"zvec_grep_search".to_string()));
+    assert!(!names.contains(&"search_code".to_string()));
 
     let (status, _) = call(
         &app,

@@ -8,7 +8,8 @@ use serde_json::Value;
 
 use crate::backend::BackendAdapter;
 use crate::catalog::{
-    build_catalog_reserved, filter_relevant_tools, inject_search_for_pattern, Catalog, Route,
+    apply_public_tool_names, build_catalog_reserved, filter_relevant_tools,
+    inject_search_for_pattern, Catalog, Route,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -42,7 +43,8 @@ pub async fn aggregate_tools_list(
         }
     }
 
-    let (mut catalog, reservations) = build_catalog_reserved(per_backend, reservations);
+    let (mut catalog, mut reservations) = build_catalog_reserved(per_backend, reservations);
+    apply_public_tool_names(&mut catalog, &mut reservations);
     inject_search_for_pattern(&mut catalog);
     Aggregation {
         catalog,
@@ -119,6 +121,19 @@ mod tests {
             .catalog
             .routes
             .contains_key("search_for_pattern"));
+        // The managed-rg tool stays routable (alias backing) but is never
+        // advertised, and the alias is injected in its place.
+        assert!(aggregation.catalog.routes.contains_key("zvec_grep_rg"));
+        assert!(!aggregation
+            .catalog
+            .tools
+            .iter()
+            .any(|tool| tool.get("name").and_then(Value::as_str) == Some("zvec_grep_rg")));
+        assert!(aggregation
+            .catalog
+            .tools
+            .iter()
+            .any(|tool| tool.get("name").and_then(Value::as_str) == Some("search_for_pattern")));
     }
 
     #[tokio::test]

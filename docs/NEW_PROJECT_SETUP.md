@@ -421,13 +421,21 @@ Every code repo must expose the same tool names through the gateway. The
 gateway normalizes the `code` and `zg` zvec backend keys to one agent-visible
 set; do not hand-tune per-repo subsets.
 
-- **zvec-grep (search and graph):** `zvec_grep_search`, `zvec_grep_rg`,
-  `search_for_pattern`, `zvec_grep_callgraph_*`, `zvec_grep_codegraph_*`.
+- **zvec-grep (search and graph):** the gateway advertises engine-agnostic
+  public names — `search_code`, `search_for_pattern`, `callgraph_*`,
+  `codegraph_*` — mapped at catalog assembly from the raw
+  `zvec_grep_search`/`zvec_search_code`/`zvec_grep_callgraph_*`/`zvec_grep_codegraph_*`
+  tools. Only the raw `zvec_grep_rg` route stays routable (it backs the
+  `search_for_pattern` alias); other mapped raw names stop routing at
+  deploy — a cached call fails with `Unknown tool` until the client
+  refreshes its catalog to the public names.
 - **Regex search:** `search_for_pattern` is the public, Serena-compatible
   tool backed by Serena when it exposes the name, otherwise by zvec-grep's
   managed ripgrep; it accepts `substring_pattern`.
-  `zvec_grep_rg` remains available for raw `rg` commands. Serena is not the
-  regex-search backend.
+  Raw `zvec_grep_rg` is deliberately unadvertised (2026-12-27
+  agnostic-surface decision: models name-matched the rg-branded tool and
+  starved the semantic layer); its route survives as the alias backing.
+  Serena is not the regex-search backend.
 - **Serena (exact symbols, diagnostics, edits):** `find_symbol`,
   `get_symbols_overview`, `find_declaration`, `find_referencing_symbols`,
   `find_implementations`, `get_diagnostics_for_file`, `replace_content`,

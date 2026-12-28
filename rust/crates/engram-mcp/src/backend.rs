@@ -970,7 +970,7 @@ pub fn tool_error(message: impl Into<String>) -> Value {
 pub fn manual_mental_model_tool() -> Value {
     json!({
         "name": "manual_mental_model",
-        "description": "Store caller-generated Markdown as a canonical replacement memory for a mental model. This does not refresh or overwrite Hindsight's pinned mental-model record; it replaces the previous manual document for the same model_id. The caller must provide the complete Markdown; the gateway does not invoke Hindsight's LLM-backed synthesis path.",
+        "description": "Store caller-generated Markdown as a canonical replacement memory for a mental model. This does not refresh or overwrite the pinned mental-model record; it replaces the previous manual document for the same model_id. The caller must provide the complete Markdown; the gateway does not invoke an LLM-backed synthesis path.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,

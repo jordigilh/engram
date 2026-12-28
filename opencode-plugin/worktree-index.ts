@@ -172,6 +172,7 @@ const ZVEC_WORKSPACE_READ_TOOLS = [
   "zvec_grep_search",
   "zvec_grep_rg",
   "search_for_pattern",
+  "search_code",
   "zvec_grep_callgraph_blast_radius",
   "zvec_grep_callgraph_shortest_path",
   "zvec_grep_callgraph_cluster",
@@ -183,25 +184,92 @@ const ZVEC_WORKSPACE_READ_TOOLS = [
   "zvec_grep_codegraph_explain",
   "zvec_grep_codegraph_capabilities",
   "zvec_search_code",
+  "callgraph_blast_radius",
+  "callgraph_shortest_path",
+  "callgraph_cluster",
+  "callgraph_communities",
+  "codegraph_affected",
+  "codegraph_node",
+  "codegraph_neighbors",
+  "codegraph_relation_path",
+  "codegraph_explain",
+  "codegraph_capabilities",
+  "search_index",
+  "search_index_drop",
+  "search_index_status",
+  "search_server_status",
+  "zvec_grep_index",
+  "zvec_grep_index_drop",
+  "zvec_grep_index_status",
+  "zvec_grep_server_status",
 ] as const
 
 /** Match native MCP names as well as OpenCode's server-qualified names. */
 export function isZvecWorkspaceReadTool(tool: string): boolean {
+  return matchesZvecName(tool, ZVEC_WORKSPACE_READ_TOOLS)
+}
+
+/**
+ * Extract the tool segment of an OpenCode tool name when it is served by
+ * the engram MCP server, else "". OpenCode qualifies MCP tools as
+ * `mcp:<server>:<tool>`, `<transport>:<server>:<tool>`, `mcp_<server>_<tool>`,
+ * or `<server>_<tool>`; only the engram server exposes zvec-backed tools,
+ * so a same-named tool from any other server must not be gated. The server
+ * segment is the one before the last colon, hardcoded `engram`.
+ */
+function engramToolSegment(tool: string): string {
   const normalized = tool.trim().toLowerCase()
-  return ZVEC_WORKSPACE_READ_TOOLS.some((name) =>
-    normalized === name || normalized.endsWith(`_${name}`) || normalized.endsWith(`:${name}`),
-  )
+  const colon = normalized.lastIndexOf(":")
+  if (colon !== -1) {
+    const server = normalized.slice(0, colon).split(":").pop() ?? ""
+    return server === "engram" ? normalized.slice(colon + 1) : ""
+  }
+  for (const prefix of ["mcp_engram_", "engram_"]) {
+    if (normalized.startsWith(prefix)) return normalized.slice(prefix.length)
+  }
+  // A foreign server's `mcp_<server>_<tool>` form must not fall through to
+  // bare-name matching.
+  if (normalized.startsWith("mcp_")) return ""
+  return normalized
+}
+
+/**
+ * Match a tool against a zvec name list. The tool segment may carry a
+ * runtime-minted numeric duplicate suffix (`search_code_1`, minted when
+ * two backends expose the same mapped raw); one suffix group is stripped
+ * (`_1_2` is never minted).
+ */
+function matchesZvecName(tool: string, names: readonly string[]): boolean {
+  const bare = engramToolSegment(tool)
+  if (!bare) return false
+  const unsuffixed = bare.replace(/_[0-9]+$/, "")
+  return names.some((name) => bare === name || unsuffixed === name)
 }
 
 /**
  * The workspace-read tools that CONSUME the zvec index and therefore owe the
- * full `ensureIndexed` freshness gate (#358). Managed ripgrep
+ * full `ensureIndexed` freshness gate. Literal/regex search
  * (`zvec_grep_rg` / `search_for_pattern`) is excluded: it scans the raw
  * workspace and never reads the index, so gating it on index freshness blocks
  * the one fallback that must stay available while the index queue is
  * saturated. It keeps the authorization gate via `ensureAuthorized`.
+ *
+ * Both the pre-rename raw names and the agentic public names
+ * (`search_code`, `callgraph_*`, `codegraph_*`) are listed: the gateway
+ * advertises only the public names, and only the raw `zvec_grep_rg` route
+ * stays routable. The raw entries exist for gateway-rollback skew — the
+ * plugin and the gateway release separately, and a rolled-back gateway
+ * routes bare raw names while this plugin still gates them
+ * (backend-qualified spellings a rolled-back dual-backend gateway would
+ * mint are out of scope; see the F2 disposition in the gate record).
+ * Lifecycle tools
+ * (`zvec_grep_index*`/`search_index*`, `zvec_grep_server_status`/
+ * `search_server_status`) are workspace-read but deliberately NOT
+ * index-read: they manage the index itself, and the plugin's own indexer
+ * bypasses the hook via its own client, so the authorization gate cannot
+ * deadlock the index build.
  */
-const ZVEC_INDEX_READ_TOOLS = [
+export const ZVEC_INDEX_READ_TOOLS = [
   "zvec_grep_search",
   "zvec_grep_callgraph_blast_radius",
   "zvec_grep_callgraph_shortest_path",
@@ -214,14 +282,22 @@ const ZVEC_INDEX_READ_TOOLS = [
   "zvec_grep_codegraph_explain",
   "zvec_grep_codegraph_capabilities",
   "zvec_search_code",
+  "search_code",
+  "callgraph_blast_radius",
+  "callgraph_shortest_path",
+  "callgraph_cluster",
+  "callgraph_communities",
+  "codegraph_affected",
+  "codegraph_node",
+  "codegraph_neighbors",
+  "codegraph_relation_path",
+  "codegraph_explain",
+  "codegraph_capabilities",
 ] as const
 
 /** Whether a workspace-read tool owes the blocking index-freshness gate. */
 export function isZvecIndexReadTool(tool: string): boolean {
-  const normalized = tool.trim().toLowerCase()
-  return ZVEC_INDEX_READ_TOOLS.some((name) =>
-    normalized === name || normalized.endsWith(`_${name}`) || normalized.endsWith(`:${name}`),
-  )
+  return matchesZvecName(tool, ZVEC_INDEX_READ_TOOLS)
 }
 
 /**

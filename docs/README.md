@@ -191,7 +191,7 @@ know the name or position of).
 |-------|------|--------|
 | **Hindsight** | `shared-memory`, `<project>-docs`, `<project>-issues` banks | `recall` — semantic vector search plus local reranker over distilled facts and mental models |
 | **engram-ingest** | Docs/PDF, issue, discussion, board, and transcript ingestion | Calls Hindsight's `retain` API; no code route |
-| **zvec-grep** | Per-workspace code indexes | `zvec_grep_search`, `zvec_grep_rg`, `search_for_pattern`, `zvec_grep_callgraph_*`, `zvec_grep_codegraph_*` |
+| **zvec-grep** | Per-workspace code indexes | `search_code` (raw `zvec_grep_search`), `search_for_pattern` (alias over raw `zvec_grep_rg`), `callgraph_*`, `codegraph_*` — public names hide the engine; see [`NEW_PROJECT_SETUP.md`](NEW_PROJECT_SETUP.md#normalized-mcp-tool-surface) |
 | **Serena** | No persisted index | LSP-backed `find_symbol`, references, diagnostics, rename, and body replacement against the live checkout |
 
 ### Historical: CocoIndex in the pre-#283 stack

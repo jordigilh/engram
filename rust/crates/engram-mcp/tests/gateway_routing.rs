@@ -728,6 +728,26 @@ async fn search_for_pattern_alias_translates_and_requires_workspace() {
     assert!(!names.contains(&"zvec_grep_rg".to_string()));
     assert!(!names.contains(&"zvec_grep_search".to_string()));
 
+    // A cached raw mapped name no longer routes: apply re-keys it, and the
+    // call fails as an unknown tool.
+    let (_, body) = call(
+        &app,
+        "/mcp/alpha",
+        Some(&session),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {"name": "zvec_grep_search", "arguments": {"root": "/w", "query": "x"}}
+        }),
+    )
+    .await;
+    let stale = sse_data(&body);
+    assert!(
+        stale.get("error").is_some() || stale["result"]["isError"] == true,
+        "stale raw call must fail: {stale}"
+    );
+
     let (_, body) = call(
         &app,
         "/mcp/alpha?workspace=%2Fworktree",

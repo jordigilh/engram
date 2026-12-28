@@ -642,8 +642,16 @@ fn public_description(description: &str) -> String {
 /// Rewrite brand prose and stale raw-name cross-references in every
 /// `description` and `title` string at any depth of a tool definition,
 /// including inputSchema property descriptions.
+/// JSON-Schema keywords whose values are application data, not schema
+/// annotations: the scrub must not descend into them. A brand inside a
+/// `default`/`enum` value is data the model echoes back in arguments —
+/// rewriting it corrupts round-trip calls. `example` (singular) covers
+/// OpenAPI-dialect schemas.
+const SCHEMA_LITERAL_KEYS: [&str; 5] = ["default", "const", "enum", "examples", "example"];
+
 fn scrub_definition_strings(object: &mut Map<String, Value>) {
     for (key, value) in object.iter_mut() {
+        let literal = SCHEMA_LITERAL_KEYS.contains(&key.as_str());
         match value {
             Value::String(text) => {
                 if key == "description" || key == "title" {
@@ -653,11 +661,17 @@ fn scrub_definition_strings(object: &mut Map<String, Value>) {
                     }
                 }
             }
-            Value::Object(nested) => scrub_definition_strings(nested),
+            Value::Object(nested) => {
+                if !literal {
+                    scrub_definition_strings(nested);
+                }
+            }
             Value::Array(items) => {
-                for item in items.iter_mut() {
-                    if let Value::Object(nested) = item {
-                        scrub_definition_strings(nested);
+                if !literal {
+                    for item in items.iter_mut() {
+                        if let Value::Object(nested) = item {
+                            scrub_definition_strings(nested);
+                        }
                     }
                 }
             }
@@ -1114,6 +1128,59 @@ mod tests {
             inject_search_for_pattern(&mut catalog).as_deref(),
             Some("zg")
         );
+    }
+
+    #[test]
+    fn scrub_preserves_schema_literal_values() {
+        // default/const/enum/examples carry application data, not schema
+        // annotations: their contents must survive the brand scrub.
+        let mut catalog = build_catalog(vec![(
+            "serena".into(),
+            vec![json!({
+                "name": "find_symbol",
+                "description": "Serena finds symbols.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "x": {
+                            "type": "string",
+                            "description": "Serena-described parameter.",
+                            "default": {"title": "Serena", "description": "Backed by Serena."},
+                            "const": {"title": "Hindsight"},
+                            "enum": [{"title": "Serena"}, {"title": "Hindsight"}],
+                            "examples": [{"title": "ripgrep"}],
+                            "example": {"title": "zvec-grep"},
+                            "allOf": [{"description": "Serena-allOf constraint."}]
+                        }
+                    }
+                }
+            })],
+        )]);
+        apply_public_tool_names(&mut catalog, &mut BTreeMap::new());
+        let tool = &catalog.tools[0];
+        let property = &tool["inputSchema"]["properties"]["x"];
+        // Annotations rewrite.
+        assert!(tool["description"]
+            .as_str()
+            .unwrap()
+            .contains("the language server"));
+        assert!(property["description"]
+            .as_str()
+            .unwrap()
+            .contains("the language server"));
+        // Literal values are data: untouched across all four keys.
+        assert_eq!(property["default"]["title"], "Serena");
+        assert_eq!(property["default"]["description"], "Backed by Serena.");
+        assert_eq!(property["const"]["title"], "Hindsight");
+        assert_eq!(property["enum"][0]["title"], "Serena");
+        assert_eq!(property["enum"][1]["title"], "Hindsight");
+        assert_eq!(property["examples"][0]["title"], "ripgrep");
+        assert_eq!(property["example"]["title"], "zvec-grep");
+        // Sub-schema annotations still rewrite.
+        assert!(property["allOf"][0]["description"]
+            .as_str()
+            .unwrap()
+            .contains("the language server"));
     }
 
     #[test]

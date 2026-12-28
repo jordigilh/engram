@@ -425,8 +425,10 @@ set; do not hand-tune per-repo subsets.
   public names — `search_code`, `search_for_pattern`, `callgraph_*`,
   `codegraph_*` — mapped at catalog assembly from the raw
   `zvec_grep_search`/`zvec_search_code`/`zvec_grep_callgraph_*`/`zvec_grep_codegraph_*`
-  tools. Raw names stay routable for in-flight clients but are not
-  advertised.
+  tools. Only the raw `zvec_grep_rg` route stays routable (it backs the
+  `search_for_pattern` alias); other mapped raw names stop routing at
+  deploy — a cached call fails with `Unknown tool` until the client
+  refreshes its catalog to the public names.
 - **Regex search:** `search_for_pattern` is the public, Serena-compatible
   tool backed by Serena when it exposes the name, otherwise by zvec-grep's
   managed ripgrep; it accepts `substring_pattern`.

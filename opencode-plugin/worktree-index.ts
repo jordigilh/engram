@@ -256,8 +256,13 @@ function matchesZvecName(tool: string, names: readonly string[]): boolean {
  *
  * Both the pre-rename raw names and the agentic public names
  * (`search_code`, `callgraph_*`, `codegraph_*`) are listed: the gateway
- * advertises only the public names, but in-flight client sessions may still
- * call cached raw names until they reconnect. Lifecycle tools
+ * advertises only the public names, and only the raw `zvec_grep_rg` route
+ * stays routable. The raw entries exist for gateway-rollback skew — the
+ * plugin and the gateway release separately, and a rolled-back gateway
+ * routes bare raw names while this plugin still gates them
+ * (backend-qualified spellings a rolled-back dual-backend gateway would
+ * mint are out of scope; see the F2 disposition in the gate record).
+ * Lifecycle tools
  * (`zvec_grep_index*`/`search_index*`, `zvec_grep_server_status`/
  * `search_server_status`) are workspace-read but deliberately NOT
  * index-read: they manage the index itself, and the plugin's own indexer

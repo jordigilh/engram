@@ -773,13 +773,16 @@ impl BackendAdapter for ScopedHindsightAdapter {
             let Some(mut forwarded) = arguments.as_object().cloned() else {
                 return Ok(tool_error("recall arguments must be an object"));
             };
-            forwarded.remove("tag_groups");
             if !self.scope_tags.is_empty() {
+                // Caller scoping cannot override the route scope; tag_groups
+                // would offer a second scoping mechanism that bypasses it.
+                forwarded.remove("tag_groups");
                 forwarded.insert("tags".into(), json!(self.scope_tags));
                 forwarded.insert("tags_match".into(), json!("any_strict"));
             } else if self.allow_unscoped {
-                forwarded.remove("tags");
-                forwarded.remove("tags_match");
+                // Unscoped route: caller tags/tags_match/tag_groups are a
+                // narrowing of an already-unscoped query, so they forward
+                // verbatim (#384).
             } else {
                 return Ok(tool_error(
                     "shared methodology recall requires a configured route scope",
@@ -1261,6 +1264,89 @@ mod tests {
         assert_eq!(calls[0].1["tags"], json!(["project"]));
         assert_eq!(calls[0].1["tags_match"], "any_strict");
         assert!(calls[0].1.get("tag_groups").is_none());
+    }
+
+    #[test]
+    fn recall_forwards_all_arguments_verbatim_on_unscoped_routes() {
+        let upstream = Arc::new(Fake::default());
+        let scoped = ScopedHindsightAdapter::new(upstream.clone(), vec![], true, vec![]);
+        let arguments = json!({
+            "query": "issue 464 completion receipt",
+            "max_tokens": 4096,
+            "tags": ["project:lightpath", "issue:464"],
+            "tags_match": "any_strict",
+            "tag_groups": [{"tags": ["project:engram"]}],
+        });
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime
+            .block_on(scoped.call_tool("recall", arguments.clone()))
+            .unwrap();
+        let calls = upstream.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "recall");
+        assert_eq!(calls[0].1, arguments);
+    }
+
+    #[test]
+    fn recall_unscoped_route_injects_no_scoping() {
+        let upstream = Arc::new(Fake::default());
+        let scoped = ScopedHindsightAdapter::new(upstream.clone(), vec![], true, vec![]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime
+            .block_on(scoped.call_tool("recall", json!({"query": "methodology"})))
+            .unwrap();
+        runtime
+            .block_on(scoped.call_tool("recall", json!({"query": "methodology", "tags": null})))
+            .unwrap();
+        let calls = upstream.calls.lock().unwrap();
+        let first = calls[0].1.as_object().unwrap();
+        assert!(!first.contains_key("tags"));
+        assert!(!first.contains_key("tags_match"));
+        assert!(!first.contains_key("tag_groups"));
+        let second = calls[1].1.as_object().unwrap();
+        assert!(second.contains_key("tags"));
+        assert!(calls[1].1["tags"].is_null());
+    }
+
+    #[test]
+    fn recall_scope_tags_win_over_allow_unscoped() {
+        let upstream = Arc::new(Fake::default());
+        let scoped =
+            ScopedHindsightAdapter::new(upstream.clone(), vec!["project".into()], true, vec![]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime
+            .block_on(scoped.call_tool(
+                "recall",
+                json!({
+                    "query": "methodology",
+                    "max_tokens": 2048,
+                    "tags": ["other"],
+                    "tags_match": "any",
+                    "tag_groups": [{"tags": ["x"]}],
+                }),
+            ))
+            .unwrap();
+        let calls = upstream.calls.lock().unwrap();
+        assert_eq!(calls[0].1["tags"], json!(["project"]));
+        assert_eq!(calls[0].1["tags_match"], "any_strict");
+        assert!(calls[0].1.get("tag_groups").is_none());
+        assert_eq!(calls[0].1["max_tokens"], 2048);
+    }
+
+    #[test]
+    fn recall_without_scope_or_unscoped_errors() {
+        let upstream = Arc::new(Fake::default());
+        let scoped = ScopedHindsightAdapter::new(upstream.clone(), vec![], false, vec![]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let result = runtime
+            .block_on(scoped.call_tool("recall", json!({"query": "methodology"})))
+            .unwrap();
+        assert_eq!(result["isError"], true);
+        assert_eq!(
+            result["content"][0]["text"],
+            "shared methodology recall requires a configured route scope"
+        );
+        assert!(upstream.calls.lock().unwrap().is_empty());
     }
 
     #[test]

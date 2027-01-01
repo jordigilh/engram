@@ -779,15 +779,14 @@ impl BackendAdapter for ScopedHindsightAdapter {
                 forwarded.remove("tag_groups");
                 forwarded.insert("tags".into(), json!(self.scope_tags));
                 forwarded.insert("tags_match".into(), json!("any_strict"));
-            } else if self.allow_unscoped {
-                // Unscoped route: caller tags/tags_match/tag_groups are a
-                // narrowing of an already-unscoped query, so they forward
-                // verbatim (#384).
-            } else {
+            } else if !self.allow_unscoped {
                 return Ok(tool_error(
                     "shared methodology recall requires a configured route scope",
                 ));
             }
+            // Unscoped route: caller tags/tags_match/tag_groups are a
+            // narrowing of an already-unscoped query, so they forward
+            // verbatim (#384).
             return self
                 .upstream
                 .call_tool(name, Value::Object(forwarded))

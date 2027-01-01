@@ -1297,7 +1297,14 @@ mod tests {
         runtime
             .block_on(scoped.call_tool("recall", json!({"query": "methodology", "tags": null})))
             .unwrap();
+        runtime
+            .block_on(scoped.call_tool(
+                "recall",
+                json!({"query": "methodology", "tags": [], "tag_groups": []}),
+            ))
+            .unwrap();
         let calls = upstream.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
         let first = calls[0].1.as_object().unwrap();
         assert!(!first.contains_key("tags"));
         assert!(!first.contains_key("tags_match"));
@@ -1305,6 +1312,10 @@ mod tests {
         let second = calls[1].1.as_object().unwrap();
         assert!(second.contains_key("tags"));
         assert!(calls[1].1["tags"].is_null());
+        let third = calls[2].1.as_object().unwrap();
+        assert!(third.contains_key("tags"));
+        assert_eq!(calls[2].1["tags"], json!([]));
+        assert_eq!(calls[2].1["tag_groups"], json!([]));
     }
 
     #[test]
@@ -1326,6 +1337,7 @@ mod tests {
             ))
             .unwrap();
         let calls = upstream.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].1["tags"], json!(["project"]));
         assert_eq!(calls[0].1["tags_match"], "any_strict");
         assert!(calls[0].1.get("tag_groups").is_none());

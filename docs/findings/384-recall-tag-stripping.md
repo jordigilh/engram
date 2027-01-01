@@ -19,8 +19,8 @@
 ## Design
 
 Single amendment in `ScopedHindsightAdapter::call_tool`
-(`rust/crates/engram-mcp/src/backend.rs:776-787`): in the `allow_unscoped`
-branch, stop removing `tags`/`tags_match`, and move the `tag_groups` removal
+(`rust/crates/engram-mcp/src/backend.rs:776-793`): in the `allow_unscoped`
+case, stop removing `tags`/`tags_match`, and move the `tag_groups` removal
 into the scoped branch only. No other statement changes. Caller scoping is a
 narrowing of an already-unscoped route relative to the pre-fix baseline, and
 the upstream bank is fixed by the backend URL, so forwarded scoping cannot
@@ -43,7 +43,7 @@ pinned by whole-object equality in the RED cell. Sibling mechanisms swept:
 tool visibility, not arguments; `ManualMentalModelAdapter` builds retain
 payloads, not recall; `prepare_arguments`/`managed_zvec_arguments` are gated
 on zvec freshness tools; `docs`/`issues` backends are plain
-`HttpRelayAdapter`s (backend.rs:1135 wraps only the `hindsight` key), which
+`HttpRelayAdapter`s (backend.rs:1137 wraps only the `hindsight` key), which
 is why `docs_recall` already honored tags.
 
 ## Acceptance cells
@@ -51,10 +51,10 @@ is why `docs_recall` already honored tags.
 | Cell | Tier | Verdict target |
 |---|---|---|
 | `recall_forwards_all_arguments_verbatim_on_unscoped_routes` | unit, RED first | whole-object equality: upstream arguments == caller arguments. The RED fixture's caller arguments must include `tags`, `tags_match`, `tag_groups`, and at least one non-scoping key (`query`, `max_tokens`) — with all three scoping keys absent the cell is vacuously green pre-fix. |
-| `recall_unscoped_route_injects_no_scoping` | unit | no scoping keys present when caller supplied none; explicit `tags: null` forwarded verbatim (null is a preserved map entry, distinct from absence) |
+| `recall_unscoped_route_injects_no_scoping` | unit | no scoping keys present when caller supplied none; explicit `tags: null` and empty `tags: []`/`tag_groups: []` forwarded verbatim (null is a preserved map entry, distinct from absence) |
 | `recall_scope_tags_win_over_allow_unscoped` | unit | with `scope_tags` AND `allow_unscoped=true`: tags force-replaced, `tags_match` = `any_strict`, `tag_groups` stripped; fixture includes a non-scoping key (`max_tokens`) asserted to survive, pinning the scoped branch's clone-and-mutate shape against rebuild-from-scratch mistakes |
 | `recall_without_scope_or_unscoped_errors` | unit | `vec![], false` adapter returns the "requires a configured route scope" tool error with `isError: true`; upstream recorded ZERO calls (guards against error-after-forward restructurings) |
-| existing `scoped_hindsight_overrides_recall_and_authorizes_models` pin (backend.rs:1238-1264) | unit, unchanged | scoped + `allow_unscoped=false` branch still force-replaces |
+| existing `scoped_hindsight_overrides_recall_and_authorizes_models` pin (backend.rs:1231-1266) | unit, unchanged | scoped + `allow_unscoped=false` branch still force-replaces |
 
 ## Probes
 

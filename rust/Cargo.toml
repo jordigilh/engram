@@ -13,10 +13,10 @@ async-trait = "0.1"
 axum = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4", features = ["derive"] }
-euclid = "0.20"
+euclid = "0.22"
 futures = "0.3"
 flate2 = "1"
-getrandom = "0.2"
+getrandom = "0.4"
 globset = "0.4"
 libc = "0.2"
 lopdf_047 = { package = "lopdf", version = "0.47", default-features = false }
@@ -28,14 +28,14 @@ rmcp = { version = "3.11", default-features = false, features = ["client", "tran
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha1 = "0.10"
-sha2 = "0.10"
-signal-hook = "0.3"
+sha1 = "0.11"
+sha2 = "0.11"
+signal-hook = "0.4"
 thiserror = "2"
 tiktoken-rs = "0.12"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "process"] }
 tokio-util = { version = "0.7", features = ["rt"] }
-toml = { version = "0.8", features = ["preserve_order"] }
+toml = { version = "1.2", features = ["preserve_order"] }
 url = "2"
 
 [profile.release]

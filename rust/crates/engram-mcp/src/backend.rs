@@ -784,9 +784,8 @@ impl BackendAdapter for ScopedHindsightAdapter {
                     "shared methodology recall requires a configured route scope",
                 ));
             }
-            // Unscoped route: caller tags/tags_match/tag_groups are a
-            // narrowing of an already-unscoped query, so they forward
-            // verbatim (#384).
+            // Unscoped route: caller tags/tags_match/tag_groups narrow an
+            // already-unscoped query, so the adapter mutates nothing here.
             return self
                 .upstream
                 .call_tool(name, Value::Object(forwarded))
